@@ -5,7 +5,7 @@ import { beforeEach, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parseCard } from '../src/config.js';
 import { readLedger } from '../src/ledger.js';
-import { describeStop, run } from '../src/run.js';
+import { baseRedOf, describeStop, run } from '../src/run.js';
 import { BUGGY, fixtureConfig, fixtureRepo, tmp } from './helpers.js';
 
 const FAKE = fileURLToPath(new URL('./fake-worker.js', import.meta.url));
@@ -85,4 +85,16 @@ test('REQ-RUN-74 with red base files inside and outside the card, base-red names
   assert.equal(calls().length, 1);
   assert.deepEqual(r.baseRed.files, ['test/b.test.js']);
   assert.match(r.failure.split('\n')[0], /^base-red: `test\/b\.test\.js` fails on `main`/);
+});
+
+test('REQ-RUN-74 a red base whose output names no file escalates as before: nothing shows it is outside the card', () => {
+  // A targeted baseline of the card's own proof files that timed out, say: baseline-not-green with no files (REQ-GATE-52).
+  const receipt = { results: [{ name: 'red-proof', pass: false, problems: [{ rule: 'baseline-not-green' }], output: 'timed out' }] };
+  assert.equal(baseRedOf(receipt, scoped('paths: src/add.js')), null);
+  assert.equal(
+    baseRedOf({ results: [{ ...receipt.results[0], problems: [{ rule: 'baseline-not-green', files: [] }] }] }, scoped('')),
+    null,
+  );
+  const outside = { results: [{ ...receipt.results[0], problems: [{ rule: 'baseline-not-green', files: ['test/b.test.js'] }] }] };
+  assert.deepEqual(baseRedOf(outside, scoped('paths: src/add.js')), { files: ['test/b.test.js'], output: 'timed out' });
 });

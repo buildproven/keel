@@ -964,7 +964,8 @@ export function retryReserved(tiers, lowest, reserved, log = () => {}) {
  * The base test files a receipt's red proof found failing outside the card (REQ-RUN-74, REQ-GATE-52), with the
  * baseline's output tail, or null when the red proof did not fail as `baseline-not-green` or every red file is the
  * card's own: one its `allowEdits` names, or, when it lists `paths`, one they cover. A stronger tier may fix those, so
- * the run escalates as before. A red base whose output names no file cannot be laid on the card, so it stops.
+ * the run escalates as before. So does a red base whose output names no file (a targeted baseline of the card's own
+ * proof files that timed out, say): nothing shows it is outside the card.
  */
 export function baseRedOf(receipt, card) {
   const proof = receipt?.results.find((r) => r.name === 'red-proof' && !r.pass);
@@ -973,7 +974,7 @@ export function baseRedOf(receipt, card) {
   const red = problem.files ?? [];
   const own = (p) => matchesAny(p, card.allowEdits) || (card.paths.length > 0 && matchesAny(p, card.paths));
   const files = red.filter((p) => !own(p));
-  return red.length && !files.length ? null : { files, output: proof.output ?? '' };
+  return files.length ? { files, output: proof.output ?? '' } : null;
 }
 
 /** The message `keel run` prints when it stops without a pass (REQ-RUN-13, REQ-RUN-49, REQ-RUN-74). */
