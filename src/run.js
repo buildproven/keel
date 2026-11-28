@@ -131,6 +131,11 @@ export function buildPrompt(card, config, failure, commits = '', carried = '') {
     `You are the builder for card ${card.id} in this git worktree. Work autonomously; do not ask questions.`,
     KIND_RULES[card.kind],
     scope,
+    // One allowEdits round per file stalled BUI-2095 three times and shipped nothing (REQ-RUN-72). A request of only
+    // existing test files goes to another model (REQ-RUN-30); any other file makes it a human's, so ask once for the set.
+    `First list every file you expect to change before you edit any: code, tests, docs, and config such as \`package.json\` scripts. If any of them is locked or outside the card's paths (locked: an existing test or a verification file the card's allowEdits does not name), write all of those files (never one the card already allows) in one ${BLOCKED_FILE}, one \`allowEdits: <path>\` line each, with the reason, and stop; do not ask for them one round at a time. When every one is an existing test file, another model may approve them and you continue; when any is not (\`package.json\`, a verification file, a source file outside the paths), a human must grant the set, so still list all of them at once.`,
+    // BSD sed on macOS broke files outside the card in BUI-2095 (REQ-RUN-73).
+    'Change files with your edit tool, not `sed -i` or other in-place shell rewrites, and re-read the file after each replace to confirm only the intended lines changed.',
     'Never delete, skip, or weaken existing tests. Never add lint, type, or hook bypasses. No TODO placeholders.',
     // A secret scan over history rejects such a literal for good, whatever a later edit does (REQ-RUN-71).
     'Test fixtures must not assign string literals to names containing `token`, `secret`, `password` or `api_key`: build the value from parts, read it from the environment, or give the name another word. A secret scan reads every commit.',
