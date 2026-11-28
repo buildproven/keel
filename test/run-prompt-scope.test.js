@@ -106,3 +106,12 @@ test('REQ-RUN-72 a one-round request with package.json or a source file reaches 
     for (const p of paths) assert.match(r.failure, new RegExp(`allowEdits: ${p.replaceAll('.', '\\.')}`), other);
   }
 });
+
+for (const kind of KINDS) {
+  test(`REQ-RUN-72 the ${kind} builder prompt has one trigger for allowEdits lines, not a second per-test one`, () => {
+    const text = prompt(kind);
+    assert.doesNotMatch(text, /if an existing test asserts behavior the card changes/i);
+    assert.doesNotMatch(text, /one line per such file/i);
+    assert.match(text, /follow the change-set rule above/i);
+  });
+}
