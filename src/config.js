@@ -169,6 +169,8 @@ export const DEFAULTS = {
   maxAttempts: 4,
   // Cores one gate of this repo uses (REQ-SLOT-4); null keeps the default of 2.
   gateCores: null,
+  // Awake-time limit of the test command (REQ-GATE-75); every other gate command keeps 900 s (REQ-GATE-67).
+  testTimeoutSec: 900,
   workerTimeoutSec: 1800,
   failureTailChars: 4000,
   claudePermissionMode: 'auto',
@@ -215,6 +217,7 @@ function validate(c) {
     if (!Array.isArray(c[k]) || !c[k].every((v) => typeof v === 'string')) bad(`"${k}" must be an array of strings`);
   if (!c.heldOutRequired.every((v) => SIZES.includes(v))) bad('"heldOutRequired" entries must be S, M, or L');
   if (!Number.isInteger(c.workerTimeoutSec) || c.workerTimeoutSec < 1) bad('"workerTimeoutSec" must be an integer ≥ 1');
+  if (!Number.isInteger(c.testTimeoutSec) || c.testTimeoutSec < 1) bad('"testTimeoutSec" must be an integer ≥ 1');
   if (!Number.isInteger(c.failureTailChars) || c.failureTailChars < 0) bad('"failureTailChars" must be an integer ≥ 0');
   if (!table(c.workerArgs) || !Object.values(c.workerArgs).every((a) => Array.isArray(a) && a.every((v) => typeof v === 'string')))
     bad('"workerArgs" must be a table of provider to an array of strings');
