@@ -1,12 +1,15 @@
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
+  closeSync,
   copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
+  readSync,
   readdirSync,
   realpathSync,
   rmSync,
@@ -410,8 +413,80 @@ export function staticStage({ repo, base, card, config }) {
  * Configured commands run without secret-looking (REQ-RUN-12) or coding-agent (REQ-GATE-51) environment variables. The
  * test command runs to `testTimeoutSec` of awake time, every other command to 900 s (REQ-GATE-75).
  */
-export const shell = (command, dir, config) =>
-  sh(command, dir, { env: checkEnv(process.env, config.workerEnvAllow), timeoutSec: commandLimitSec(command, config) });
+export function shell(command, dir, config) {
+  // REQ-GATE-74: the command writes its stdout and stderr straight to files, never to a pipe. A pipe holds only what
+  // its reader has taken; the rest waits in the writer's memory and is lost when the writer ends first (a runner's
+  // `process.exit`, `--test-force-exit`): on Linux CI the saved log kept 172 of 402 lines (BUI-2260). Node writes to a
+  // file at once. The launcher (LAUNCHER) runs the command and stops what it leaves behind, as a closed pipe did.
+  const files = mkdtempSync(join(tmpdir(), 'keel-out-'));
+  const [stdout, stderr] = [join(files, 'stdout'), join(files, 'stderr')];
+  try {
+    const launch = [process.execPath, '-e', LAUNCHER, stdout, stderr, String(OUTPUT_MAX), String(OUTPUT_POLL_MS), command];
+    const r = sh(`exec ${launch.map(quote).join(' ')}`, dir, {
+      env: checkEnv(process.env, config.workerEnvAllow),
+      timeoutSec: commandLimitSec(command, config),
+    });
+    // The pipes hold only what the launcher printed itself: a crash of it, shown, never lost.
+    return { ...r, out: `${readOutput(stdout)}${readOutput(stderr)}${r.out}` };
+  } finally {
+    rmSync(files, { recursive: true, force: true });
+  }
+}
+
+const OUTPUT_MAX = 64 * 1024 * 1024; // bytes kept of each output file, as the 64 MiB pipe buffer kept before (REQ-GATE-74)
+const OUTPUT_POLL_MS = 250; // how often the output files are measured; a runaway writes at most this long past the limit
+
+/**
+ * The launcher of a configured command (REQ-GATE-74), run as `node -e LAUNCHER <stdout> <stderr> <max> <pollMs>
+ * <command>` under the awake watchdog (REQ-GATE-67). It runs `/bin/sh -c <command>` in a process group of its own with
+ * stdout and stderr in the two files, and fd 3 (the watchdog's note pipe) closed, so nothing the command starts holds it.
+ * The whole group gets SIGTERM when a file passes `max` bytes (as the 64 MiB pipe buffer stopped a command before), when
+ * the watchdog forwards a signal (its timeout), and when the command ends, since a process it left behind would
+ * otherwise write to the file with no closed pipe to stop it. The launcher then exits as the command did.
+ */
+const LAUNCHER = `
+const { spawn } = require('node:child_process');
+const { fstatSync, openSync } = require('node:fs');
+const { constants } = require('node:os');
+const [outPath, errPath, max, pollMs, command] = process.argv.slice(1);
+const out = openSync(outPath, 'w');
+const err = openSync(errPath, 'w');
+const child = spawn('/bin/sh', ['-c', command], { stdio: ['inherit', out, err, 'ignore'], detached: true });
+const group = (signal) => {
+  try {
+    process.kill(-child.pid, signal);
+  } catch (e) {
+    if (e.code !== 'ESRCH') throw e; // the group is gone
+  }
+};
+const FORWARD = ['SIGTERM', 'SIGINT', 'SIGHUP'];
+for (const s of FORWARD) process.on(s, () => group(s));
+const timer = setInterval(() => {
+  if (fstatSync(out).size > Number(max) || fstatSync(err).size > Number(max)) group('SIGTERM');
+}, Number(pollMs));
+child.on('exit', (code, signal) => {
+  clearInterval(timer);
+  group('SIGTERM');
+  for (const s of FORWARD) process.removeAllListeners(s);
+  if (signal) process.kill(process.pid, signal);
+  process.exit(signal ? 128 + constants.signals[signal] : code); // a signal Node ignores (SIGPIPE) exits as a shell reports it
+});
+`;
+
+/** A command's saved output (REQ-GATE-74): empty when it never opened, the first 64 MiB and a note when longer. */
+function readOutput(path) {
+  if (!existsSync(path)) return '';
+  const size = statSync(path).size;
+  if (size <= OUTPUT_MAX) return readFileSync(path, 'utf8');
+  const fd = openSync(path, 'r');
+  try {
+    const buf = Buffer.alloc(OUTPUT_MAX);
+    const n = readSync(fd, buf, 0, OUTPUT_MAX, 0);
+    return `${buf.subarray(0, n).toString('utf8')}\nkeel: output cut at ${OUTPUT_MAX} of ${size} bytes\n`;
+  } finally {
+    closeSync(fd);
+  }
+}
 /** The awake-time limit of a configured command (REQ-GATE-67, REQ-GATE-75). */
 export const commandLimitSec = (command, config) =>
   command === config.testCommand && config.testTimeoutSec ? config.testTimeoutSec : COMMAND_TIMEOUT_SEC;
