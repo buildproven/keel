@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { commit, fixtureRepo } from './helpers.js';
+import { dirname, join } from 'node:path';
+import { commit, fixtureRepo, tmp } from './helpers.js';
 
 const keel = (...args) => spawnSync(process.execPath, ['bin/keel.js', ...args], { encoding: 'utf8' });
 
@@ -40,4 +41,26 @@ test('REQ-CLI-2 a missing required argument exits 2 without a stack trace', () =
     assert.match(r.stderr, /^keel: /m);
     assert.doesNotMatch(r.stderr, /\n\s+at /);
   }
+});
+
+test('REQ-CLI-18 keel doctor outside a git repo exits 2 and names the fix', () => {
+  const dir = tmp();
+  // Stop git at the temp dir, so a repo above it (a tmpdir inside a checkout) cannot make it a work tree.
+  const env = { ...process.env, GIT_CEILING_DIRECTORIES: dirname(dir) };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  const bin = join(process.cwd(), 'bin/keel.js');
+  const commands = [['doctor'], ['test'], ['audit'], ['gate'], ['poll'], ['run', 'card.md'], ['run', 'BUI-1']];
+  // check-card with an issue ID reads keel.json for the issue's project, with or without --base.
+  for (const args of [...commands, ['check-card', 'BUI-1'], ['check-card', 'BUI-1', '--base', 'HEAD']]) {
+    const r = spawnSync(process.execPath, [bin, ...args], { cwd: dir, env, encoding: 'utf8' });
+    assert.equal(r.status, 2, `keel ${args.join(' ')}: ${r.stderr}`);
+    assert.match(r.stderr, new RegExp(`^keel: ${args[0]} needs a git repository \\(run it inside a repo\\)$`, 'm'));
+    assert.doesNotMatch(r.stderr, /\n\s+at /);
+  }
+  // --repo names the directory that must be a repo, wherever keel runs from.
+  const r = spawnSync(process.execPath, ['bin/keel.js', 'doctor', '--repo', dir], { env, encoding: 'utf8' });
+  assert.equal(r.status, 2, r.stderr);
+  assert.match(r.stderr, /^keel: doctor needs a git repository \(run it inside a repo\)$/m);
+  assert.doesNotMatch(r.stderr, /\n\s+at /);
 });

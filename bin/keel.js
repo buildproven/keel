@@ -8,7 +8,7 @@ import { expectedBranch, listParkedWorktrees, removeParkedWorktree } from '../sr
 import { CardError, loadConfig, readTrustedCard } from '../src/config.js';
 import { BaseError, branchCard, cardBase, defaultBase, findDefaultBase, policyRef } from '../src/defaults.js';
 import { doctor, keelGateRequired, linearDoctor, mergeReadiness, setupAdvice } from '../src/doctor.js';
-import { git } from '../src/git.js';
+import { exec, git } from '../src/git.js';
 import { dora, formatDora } from '../src/dora.js';
 import { escapedDefects, formatEscaped } from '../src/escaped.js';
 import { gate, stageLine } from '../src/gate.js';
@@ -138,6 +138,18 @@ const isDirectory = (p) => {
   }
 };
 const log = (m) => process.stderr.write(`keel: ${m}\n`);
+/** The commands that read keel.json from git, so they need a git work tree (REQ-CLI-18). */
+const REPO_COMMANDS = ['gate', 'run', 'poll', 'doctor', 'audit', 'test'];
+/** True when dir is inside a git work tree; a bare repo or a plain directory is not (REQ-CLI-18). Git that cannot start throws. */
+const insideWorkTree = (dir) => {
+  const r = exec('git', ['rev-parse', '--is-inside-work-tree'], dir);
+  if (r.error) throw r.error;
+  return r.stdout.trim() === 'true';
+};
+/** A usage error naming the command, before it reads keel.json from git outside a work tree (REQ-CLI-18). */
+const needWorkTree = (cmd, dir) => {
+  if (!insideWorkTree(dir)) throw new UsageError(`${cmd} needs a git repository (run it inside a repo)`);
+};
 /** `--limit` for poll and audit (REQ-LINEAR-8, REQ-CLI-11): a positive integer, else a usage error, never a silent no-op. */
 const limitOption = (value, fallback) => {
   const limit = value === undefined ? fallback : Number(value);
@@ -160,6 +172,8 @@ if (values.version && command) {
     if (['init', 'gate', 'run', 'poll', 'check-card', 'doctor', 'audit', 'test'].includes(command) && !isDirectory(repo)) {
       throw new UsageError(`--repo ${repo} is not a directory`);
     }
+    // Commands that read keel.json from git need a work tree; outside one, say so instead of a git stack trace (REQ-CLI-18).
+    if (REPO_COMMANDS.includes(command)) needWorkTree(command, repo);
     if (values.author !== undefined && command !== 'gate') throw new UsageError('--author is an option of gate only');
     if (values.status && command !== 'gate') throw new UsageError('--status is an option of gate only');
     if (values['wait-review'] !== undefined && command !== 'gate') throw new UsageError('--wait-review is an option of gate only');
@@ -304,7 +318,12 @@ if (values.version && command) {
       // The poll's own parse and missing-path check, run when the card is written, not a night later (REQ-CARD-7..10).
       if (!arg) throw new UsageError('check-card needs a card file or an issue ID');
       const base = values.base ?? cardBase(repo); // REQ-BASE-2: the base run and poll build on
-      const issues = () => linearHttpClient().listIssues(resolveProject(values.project, loadConfig(repo, base), repo));
+      // An issue's project comes from keel.json in git, so check for a work tree only then: a card file that does not
+      // parse is still reported without git (REQ-CARD-9, REQ-CLI-18).
+      const issues = () => {
+        needWorkTree(command, repo);
+        return linearHttpClient().listIssues(resolveProject(values.project, loadConfig(repo, base), repo));
+      };
       process.exitCode = await checkCard({ repo, base, target: arg, issues, log, isFile: existsSync });
     } else if (command === 'doctor') {
       const notice = ledgerNotice(); // REQ-REPORT-1..3: first, so old data on a second Mac is never read as current
