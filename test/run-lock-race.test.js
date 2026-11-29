@@ -15,9 +15,11 @@ const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 
 for (let i = 0; i < 400; i++) {
   try {
     const release = acquireRunLock(lock);
-    const start = performance.timeOrigin + performance.now();
+    // process.hrtime is the system's monotonic clock, the same in every process; performance.timeOrigin is set per
+    // process at its start and can differ between two by more than the gap between one release and the next acquire.
+    const start = Number(process.hrtime.bigint()) / 1e6;
     pause(20);
-    const end = performance.timeOrigin + performance.now();
+    const end = Number(process.hrtime.bigint()) / 1e6;
     release();
     console.log(JSON.stringify({ held: true, start, end }));
     process.exit(0);
@@ -47,6 +49,9 @@ test('REQ-RUN-10 runs contending for one card lock never hold it at the same tim
     for (const r of results) assert.equal(r.held, true, `round ${round}: ${r.error}`);
     const windows = results.map((r) => [r.start, r.end]).sort((a, b) => a[0] - b[0]);
     for (let i = 1; i < windows.length; i++)
-      assert.ok(windows[i][0] >= windows[i - 1][1], `round ${round}: two runs held the lock at once`);
+      assert.ok(
+        windows[i][0] >= windows[i - 1][1],
+        `round ${round}: two runs held the lock at once, overlap ${(windows[i - 1][1] - windows[i][0]).toFixed(3)} ms`,
+      );
   }
 });
