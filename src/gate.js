@@ -965,16 +965,19 @@ const FAILED_TEST = [
 // A trailing timing: `(12ms)` as node:test prints it, or bare `6ms` / `1.2s` as vitest's verbose reporter does.
 const DURATION = /\s*\(\d+(?:\.\d+)?\s*m?s\)$|\s+\d+(?:\.\d+)?\s*m?s$/;
 const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, 'g');
+// Playwright's closing summary (REQ-RUN-46d): a `<n> failed` line, then one `[project] › file:line:col › title` per test.
+const PW_FAILED = /^\d+ failed$/;
+const PW_ENTRY = /^\[[^\]]+\] › \S+:\d+:\d+ › (.+)$/u;
 
 /** The failing test names in a test run's output (REQ-RUN-46), without timings; a header such as `failing tests:` is none. */
 export function failingTests(out) {
   const names = new Set();
+  let summary = false; // inside Playwright's `<n> failed` list, which ends at its first other line
   for (const raw of out.split('\n')) {
     const line = raw.replace(ANSI, '').trim();
-    const name = FAILED_TEST.map((re) => re.exec(line)?.[1])
-      .find(Boolean)
-      ?.replace(DURATION, '')
-      .trim();
+    const entry = summary ? PW_ENTRY.exec(line)?.[1] : undefined;
+    summary = PW_FAILED.test(line) || Boolean(entry);
+    const name = (entry ?? FAILED_TEST.map((re) => re.exec(line)?.[1]).find(Boolean))?.replace(DURATION, '').trim();
     if (name && !name.endsWith(':')) names.add(name);
   }
   return [...names];
@@ -1025,7 +1028,9 @@ function heldOut(ctx) {
   if (!files.length) return fail('held-out', 'held-out-empty');
   const onHead = runHeldOut(ctx, head, files);
   if (onHead.error) return fail('held-out', onHead.error, onHead.extra);
-  if (onHead.code !== 0) return { ...fail('held-out', 'held-out-fails-on-head'), privateOutput: tail(onHead.out) };
+  // The names come from the full output: runners print them before long stacks, past the stored tail (REQ-RUN-46c).
+  if (onHead.code !== 0)
+    return { ...fail('held-out', 'held-out-fails-on-head'), privateOutput: tail(onHead.out), failing: failingTests(onHead.out) };
   if (needsProof(card)) {
     const onBase = runHeldOut(ctx, base, files);
     if (onBase.error) return fail('held-out', onBase.error, onBase.extra);

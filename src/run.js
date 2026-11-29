@@ -4,7 +4,6 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { builderText, linkedDirs } from './config.js';
 import { changedFiles, exec, git, isDirty, revParse, withTempWorktree } from './git.js';
 import {
-  failingTests,
   failureSummary,
   gate,
   heldOutTestCommand,
@@ -428,12 +427,10 @@ function heldOutStillFails({ repo, baseSha, heldDir, config }) {
   });
 }
 
-/** The test names a held-out stage that failed on head names in its private output (REQ-RUN-46), or null. */
+/** The test names a held-out stage that failed on head recorded from its full output (REQ-RUN-46c), or null. */
 function heldOutFailing(receipt) {
   const r = receipt?.results.find((x) => x.name === 'held-out' && x.problems.some((p) => p.rule === 'held-out-fails-on-head'));
-  // failingTests removes terminal colour and reads Vitest's and Jest's FAIL lines (REQ-RUN-46).
-  const names = failingTests(r?.privateOutput ?? '');
-  return r && names.length ? names : null;
+  return r?.failing?.length ? r.failing : null;
 }
 
 /** The failure text after a held-out defect (REQ-RUN-46): it names no test, output, or reason, all held out (REQ-RUN-19). */
