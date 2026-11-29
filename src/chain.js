@@ -6,6 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { ISSUE_ID } from './check-card.js';
 import { escapeRe, removeParkedWorktree } from './clean.js';
 import { readCard } from './config.js';
+import { findDefaultBase } from './defaults.js';
 import { exec } from './git.js';
 import { stateDir } from './ledger.js';
 import { runLockHeld } from './run-lock.js';
@@ -308,6 +309,22 @@ async function buildCard({ repo, id, target, runCard, memory, killLine, sleep, n
 }
 
 /**
+ * The queued card IDs whose `keel/<id>` head is already in origin's default branch as last fetched (REQ-CHAIN-8). A
+ * repo with no such base, or a card with no local branch, gives none: `ship` reports those itself.
+ */
+function alreadyMerged(repo, ids) {
+  const base = findDefaultBase(repo);
+  if (!base) return [];
+  return ids.filter((id) => exec('git', ['merge-base', '--is-ancestor', `refs/heads/keel/${id}`, base], repo).status === 0);
+}
+
+/** The branches a `ship` run merged (REQ-CHAIN-8): each `ship: MERGED <branch>, <branch> via <PR>` line it printed. */
+function shipMerged(output) {
+  const lines = [...(output ?? '').matchAll(/^ship: MERGED (.+?) via \S/gm)];
+  return new Set(lines.flatMap((m) => m[1].split(', ').map((b) => b.trim())));
+}
+
+/**
  * The chain's state for this repo (REQ-CHAIN-6). Built cards are kept from any earlier chain, so a built card is never
  * built again, and so are branches not shipped yet. Failed cards are skipped only when the earlier chain did not finish
  * (it still lists remaining cards); after a finished chain they are tried again. A state of another repo of the same
@@ -344,7 +361,7 @@ function saveState(file, state) {
 }
 
 /**
- * `keel chain` (REQ-CHAIN-1..7): build each card in order, run `ship` for the branches built since the last ship at each
+ * `keel chain` (REQ-CHAIN-1..8): build each card in order, run `ship` for the branches built since the last ship at each
  * `--ship` step and at the end, and keep the progress in `stateFile` after every step. Resolves `{ exitCode, state }`:
  * 0 when every card was built and every ship passed, 1 when a card failed or a ship failed, 3 when quota, memory, or the
  * network stopped the chain (the next `keel chain` of the same list resumes it).
@@ -373,13 +390,22 @@ export async function chain({
   let shipFailed = false;
   const shipPending = async (from) => {
     if (!state.pending.length) return;
+    const merged = alreadyMerged(repo, state.pending);
+    for (const id of merged) log(`chain: keel/${id} already merged; dropped`);
+    state.pending = state.pending.filter((id) => !merged.includes(id));
+    if (!state.pending.length) return save(from);
     const branches = state.pending.map((id) => `keel/${id}`);
     log(`chain: ship ${branches.join(' ')}`);
     const r = await ship(repo, branches);
     if (r.code === 0) state.pending = [];
     else {
       shipFailed = true;
-      log(`chain: ship failed (${r.signal ?? `exit ${r.code}`}); ${branches.join(' ')} stay queued for the next ship`);
+      const done = shipMerged(r.output);
+      state.pending = state.pending.filter((id) => !done.has(`keel/${id}`));
+      const kept = state.pending.map((id) => `keel/${id}`);
+      log(
+        `chain: ship failed (${r.signal ?? `exit ${r.code}`}); ${kept.length ? `${kept.join(' ')} stay queued for the next ship` : 'it merged every branch'}`,
+      );
     }
     save(from);
   };
