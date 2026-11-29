@@ -413,7 +413,7 @@ export function staticStage({ repo, base, card, config }) {
  * Configured commands run without secret-looking (REQ-RUN-12) or coding-agent (REQ-GATE-51) environment variables. The
  * test command runs to `testTimeoutSec` of awake time, every other command to 900 s (REQ-GATE-75).
  */
-export function shell(command, dir, config) {
+export function shell(command, dir, config, extraEnv = {}) {
   // REQ-GATE-74: the command writes its stdout and stderr straight to files, never to a pipe. A pipe holds only what
   // its reader has taken; the rest waits in the writer's memory and is lost when the writer ends first (a runner's
   // `process.exit`, `--test-force-exit`): on Linux CI the saved log kept 172 of 402 lines (BUI-2260). Node writes to a
@@ -421,9 +421,10 @@ export function shell(command, dir, config) {
   const files = mkdtempSync(join(tmpdir(), 'keel-out-'));
   const [stdout, stderr] = [join(files, 'stdout'), join(files, 'stderr')];
   try {
-    const launch = [process.execPath, '-e', LAUNCHER, stdout, stderr, String(OUTPUT_MAX), String(OUTPUT_POLL_MS), command];
+    const limits = [OUTPUT_MAX, OUTPUT_POLL_MS, LEFTOVER_GRACE_MS].map(String);
+    const launch = [process.execPath, '-e', LAUNCHER, stdout, stderr, ...limits, command];
     const r = sh(`exec ${launch.map(quote).join(' ')}`, dir, {
-      env: checkEnv(process.env, config.workerEnvAllow),
+      env: { ...checkEnv(process.env, config.workerEnvAllow), ...extraEnv },
       timeoutSec: commandLimitSec(command, config),
     });
     // The pipes hold only what the launcher printed itself: a crash of it, shown, never lost.
@@ -435,41 +436,56 @@ export function shell(command, dir, config) {
 
 const OUTPUT_MAX = 64 * 1024 * 1024; // bytes kept of each output file, as the 64 MiB pipe buffer kept before (REQ-GATE-74)
 const OUTPUT_POLL_MS = 250; // how often the output files are measured; a runaway writes at most this long past the limit
+const LEFTOVER_GRACE_MS = 2000; // how long a process the launcher stops has after SIGTERM before SIGKILL
 
 /**
  * The launcher of a configured command (REQ-GATE-74), run as `node -e LAUNCHER <stdout> <stderr> <max> <pollMs>
- * <command>` under the awake watchdog (REQ-GATE-67). It runs `/bin/sh -c <command>` in a process group of its own with
+ * <graceMs> <command>` under the awake watchdog (REQ-GATE-67). It runs `/bin/sh -c <command>` in a process group of its own with
  * stdout and stderr in the two files, and fd 3 (the watchdog's note pipe) closed, so nothing the command starts holds it.
  * The whole group gets SIGTERM when a file passes `max` bytes (as the 64 MiB pipe buffer stopped a command before), when
  * the watchdog forwards a signal (its timeout), and when the command ends, since a process it left behind would
- * otherwise write to the file with no closed pipe to stop it. The launcher then exits as the command did.
+ * otherwise write to the file with no closed pipe to stop it; what is still in the group `graceMs` later gets SIGKILL.
+ * After the command ends the launcher waits for the group to empty, at most `graceMs` and a little more (a zombie no
+ * one reaps stays in it), then exits as the command did. A process that left the group (`setsid`) is out of reach.
  */
 const LAUNCHER = `
 const { spawn } = require('node:child_process');
 const { fstatSync, openSync } = require('node:fs');
 const { constants } = require('node:os');
-const [outPath, errPath, max, pollMs, command] = process.argv.slice(1);
+const [outPath, errPath, max, pollMs, graceMs, command] = process.argv.slice(1);
 const out = openSync(outPath, 'w');
 const err = openSync(errPath, 'w');
 const child = spawn('/bin/sh', ['-c', command], { stdio: ['inherit', out, err, 'ignore'], detached: true });
 const group = (signal) => {
   try {
     process.kill(-child.pid, signal);
+    return true;
   } catch (e) {
-    if (e.code !== 'ESRCH') throw e; // the group is gone
+    if (e.code === 'ESRCH') return false; // the group is gone
+    if (e.code === 'EPERM') return true; // a member we may not signal still runs
+    throw e;
   }
 };
+let killer = null;
+const stop = (signal) => {
+  if (group(signal)) killer ??= setTimeout(() => group('SIGKILL'), Number(graceMs));
+};
 const FORWARD = ['SIGTERM', 'SIGINT', 'SIGHUP'];
-for (const s of FORWARD) process.on(s, () => group(s));
+for (const s of FORWARD) process.on(s, () => stop(s));
 const timer = setInterval(() => {
-  if (fstatSync(out).size > Number(max) || fstatSync(err).size > Number(max)) group('SIGTERM');
+  if (fstatSync(out).size > Number(max) || fstatSync(err).size > Number(max)) stop('SIGTERM');
 }, Number(pollMs));
 child.on('exit', (code, signal) => {
   clearInterval(timer);
-  group('SIGTERM');
   for (const s of FORWARD) process.removeAllListeners(s);
-  if (signal) process.kill(process.pid, signal);
-  process.exit(signal ? 128 + constants.signals[signal] : code); // a signal Node ignores (SIGPIPE) exits as a shell reports it
+  const done = () => {
+    if (signal) process.kill(process.pid, signal);
+    process.exit(signal ? 128 + constants.signals[signal] : code); // a signal Node ignores (SIGPIPE) exits as a shell reports it
+  };
+  stop('SIGTERM');
+  const until = Date.now() + Number(graceMs) + 200;
+  const wait = () => (group(0) && Date.now() < until ? setTimeout(wait, 20) : done());
+  wait();
 });
 `;
 
@@ -1030,8 +1046,7 @@ function mutation(ctx) {
   if (!files.length) return null;
   return ctx.onHead((dir, { installed }) => {
     if (installed) return installFailed('mutation', installed);
-    const env = { ...checkEnv(process.env, config.workerEnvAllow), KEEL_CHANGED_FILES: files.join('\n') };
-    return headResult('mutation', sh(config.mutation, dir, { env }), 'mutants-survived');
+    return headResult('mutation', shell(config.mutation, dir, config, { KEEL_CHANGED_FILES: files.join('\n') }), 'mutants-survived');
   });
 }
 

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { beforeEach, test } from 'node:test';
 import { parseCard } from '../src/config.js';
 import { gate } from '../src/gate.js';
-import { commit, fixtureConfig, fixtureRepo, tmp } from './helpers.js';
+import { BUGGY, FIXED_SRC, REGRESSION_TEST, commit, fixtureConfig, fixtureRepo, tmp } from './helpers.js';
 
 beforeEach(() => {
   process.env.KEEL_STATE_DIR = tmp('keel-state-');
@@ -105,4 +105,52 @@ test('REQ-GATE-74 a shell error from the test command is still in the saved log'
   );
   assert.equal(stage.pass, false);
   assert.match(readFileSync(stage.log, 'utf8'), /no-such-keel-command-2260/);
+});
+
+// The mutation command runs through the same capture as every other gate command (REQ-GATE-20).
+test('REQ-GATE-74 the mutation stage keeps the last line of a fast, large output and still gets KEEL_CHANGED_FILES', () => {
+  const mutate = [
+    "const pad = 'x'.repeat(1000);",
+    `for (let i = 1; i <= ${LINES}; i += 1) console.log(\`line \${i} \${pad}\`);`,
+    "console.log('survived: ' + process.env.KEEL_CHANGED_FILES);",
+    'process.exit(1);',
+  ].join('\n');
+  const { dir, base } = fixtureRepo({ ...BUGGY, 'mutate.mjs': `${mutate}\n` });
+  commit(dir, { ...REGRESSION_TEST, ...FIXED_SRC });
+  const config = fixtureConfig({ mutation: 'node mutate.mjs' });
+  const receipt = gate({ repo: dir, base, card: parseCard('# T-2: bug card\nkind: bug\nsize: S\n'), config });
+  const stage = receipt.results.find((r) => r.name === 'mutation');
+  assert.equal(stage?.pass, false, JSON.stringify(receipt.results));
+  assert.match(stage.output, /survived: src\/add\.js\n$/);
+  assert.match(stage.output, new RegExp(`line ${LINES} x{1000}\\nsurvived`));
+});
+
+// A leftover that ignores SIGTERM gets SIGKILL after a short grace, so it cannot write on to the file either.
+test('REQ-GATE-74 a process the test command leaves printing that ignores SIGTERM is still stopped', async (t) => {
+  const pids = tmp('keel-orphan-');
+  const orphan =
+    "process.on('SIGTERM', () => {}); require('node:fs').writeFileSync(process.argv[1], String(process.pid)); for (;;) console.log('left behind');";
+  const suite = [
+    "import { spawn } from 'node:child_process';",
+    "import { existsSync } from 'node:fs';",
+    `const file = ${JSON.stringify(pids)} + '/' + process.pid;`,
+    `spawn(process.execPath, ['-e', ${JSON.stringify(orphan)}, file], { stdio: 'inherit' }).unref();`,
+    'while (!existsSync(file)) await new Promise((r) => setTimeout(r, 10));',
+    'process.exit(1);',
+  ].join('\n');
+  failedTestStage(suite);
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      if (err.code === 'ESRCH') return false;
+      throw err;
+    }
+  };
+  const left = readdirSync(pids).map((f) => Number(readFileSync(join(pids, f), 'utf8')));
+  t.after(() => left.filter(alive).forEach((pid) => process.kill(pid, 'SIGKILL')));
+  assert.ok(left.length >= 1, 'the command left no printer');
+  for (let i = 0; i < 100 && left.some(alive); i += 1) await new Promise((r) => setTimeout(r, 40));
+  assert.deepEqual(left.filter(alive), []);
 });
