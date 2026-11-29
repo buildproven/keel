@@ -19,3 +19,10 @@ test('REQ-SKILL-1 skills/ holds only the keel and cards product skills, with not
   }
   assert.ok(readFileSync(join(SKILLS, 'keel', 'SKILL.md'), 'utf8').startsWith('---'));
 });
+
+// BUI-2252 (2026-11-28): cards went out without the locked files their fix needed; check-card now warns about them.
+test('REQ-SKILL-2 the cards skill tells the author to run keel check-card before filing and handle every warning', () => {
+  const text = readFileSync(join(SKILLS, 'cards', 'SKILL.md'), 'utf8').replace(/\s+/g, ' ');
+  assert.match(text, /Before filing each card, run `keel check-card/);
+  assert.match(text, /fix or explain every warning/);
+});
