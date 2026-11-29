@@ -91,6 +91,9 @@ issues; `keel poll` (nightly, or `keel poll --issue <ID> --merge`) builds them.
   or in the card text ("the new file `manifest.json`", or `manifest.json` (new)). Never mark an `allowEdits` item new:
   `allowEdits` lists existing files only, and the card is rejected. `keel poll` defers a card whose exactly named path is missing on the base and not marked new
   (REQ-LINEAR-44), so an unmarked new file never builds (BUI-1787 and BUI-1788 waited a night that way).
+- When a card adds a file that an offline-first page loads (a new `src/*.js` module in a game), list that folder's
+  `sw.js` in `paths`: its `ASSETS` must name the new file, or the offline tests fail and the build stops as blocked
+  (games BUI-2229, 2026-11-29).
 - When a card adds or changes a `package.json` script, list `package.json` in `allowEdits`: Keel locks its scripts, and
   the build stops as blocked without it. Do not list `pyproject.toml` for a console script: only its tool sections are
   locked, and `allowEdits` would open them.
