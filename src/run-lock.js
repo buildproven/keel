@@ -7,10 +7,15 @@ export const LOCKED = 'KEEL_LOCKED';
 
 let taken = 0; // tells apart two locks of one process: a run that starts another run of the same card
 
-/** Live entries of a card's run lock, `<lock>.run-<pid>-<n>`; entries of dead processes or with no pid are removed. */
+/** The entry kinds of a card's lock: a run's (REQ-RUN-10) and a gate's in the card's worktree (REQ-CLEAN-7). */
+const KINDS = ['run', 'gate'];
+
+/**
+ * Live entries of a card's lock, `<lock>.<run|gate>-<pid>-<n>`, as { file, pid, kind }; entries of dead processes or
+ * with no pid are removed.
+ */
 function liveEntries(lock) {
   const dir = dirname(lock);
-  const prefix = `${basename(lock)}.run-`;
   let names;
   try {
     names = readdirSync(dir);
@@ -20,11 +25,14 @@ function liveEntries(lock) {
   }
   const live = [];
   const legacy = legacyHolder(lock);
-  if (legacy !== null) live.push({ file: null, pid: legacy });
-  for (const f of names.filter((x) => x.startsWith(prefix))) {
-    const pid = Number(f.slice(prefix.length).split('-')[0]);
-    if (Number.isInteger(pid) && pid > 0 && alive(pid)) live.push({ file: join(dir, f), pid });
-    else rmSync(join(dir, f), { force: true }); // a crash leftover: removing it twice is harmless
+  if (legacy !== null) live.push({ file: null, pid: legacy, kind: 'run' });
+  for (const kind of KINDS) {
+    const prefix = `${basename(lock)}.${kind}-`;
+    for (const f of names.filter((x) => x.startsWith(prefix))) {
+      const pid = Number(f.slice(prefix.length).split('-')[0]);
+      if (Number.isInteger(pid) && pid > 0 && alive(pid)) live.push({ file: join(dir, f), pid, kind });
+      else rmSync(join(dir, f), { force: true }); // a crash leftover: removing it twice is harmless
+    }
   }
   return live;
 }
@@ -60,12 +68,12 @@ export function acquireRunLock(lock) {
   const mine = `${lock}.run-${process.pid}-${++taken}`;
   writeFileSync(mine, '');
   const dropEntry = () => rmSync(mine, { force: true });
-  const locked = (pid) =>
-    Object.assign(new Error(`card is locked by another keel run in progress (pid ${pid}): ${lock}`), { code: LOCKED });
+  const locked = (pid, kind = 'run') =>
+    Object.assign(new Error(`card is locked by another keel ${kind} in progress (pid ${pid}): ${lock}`), { code: LOCKED });
   const other = liveEntries(lock).find((e) => e.file !== mine);
   if (other) {
     dropEntry();
-    throw locked(other.pid);
+    throw locked(other.pid, other.kind);
   }
   // Hold the lock for an older Keel too: it takes `<lock>` with mkdir and reads `<lock>/pid`, and never sees entries.
   // The marker appears with this pid already in it (a temp dir renamed into place); one left by a dead run is replaced.
@@ -109,5 +117,21 @@ function releaseMarker(lock) {
   rmSync(gone, { recursive: true, force: true });
 }
 
-/** Whether a live run holds this card lock (REQ-RUN-10), for path leases (REQ-LEASE-1). */
+/** Whether a live run or gate holds this card lock (REQ-RUN-10, REQ-CLEAN-7), for path leases (REQ-LEASE-1). */
 export const runLockHeld = (lock) => liveEntries(lock).length > 0;
+
+/** Whether a live keel run holds this card lock (REQ-RUN-10); a gate's hold alone (REQ-CLEAN-7) is not a run. */
+export const runHoldsLock = (lock) => liveEntries(lock).some((e) => e.kind === 'run');
+
+/**
+ * Hold a card's lock while `keel gate` runs in its worktree (REQ-CLEAN-7): one entry `<lock>.gate-<pid>-<n>`, taken
+ * whether or not a run holds the lock too (`keel run` gates its own worktree with the lock held). Every reader of the
+ * lock sees it in use: the cleanup keeps the worktree (REQ-CLEAN-8) and a run that starts meanwhile yields. Returns the
+ * release; a gate killed before it releases leaves an entry of a dead pid, which the next reader removes.
+ */
+export function holdGateLock(lock) {
+  mkdirSync(dirname(lock), { recursive: true });
+  const mine = `${lock}.gate-${process.pid}-${++taken}`;
+  writeFileSync(mine, '');
+  return () => rmSync(mine, { force: true });
+}

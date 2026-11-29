@@ -6,7 +6,7 @@ import { loadConfig } from './config.js';
 import { findDefaultBase, policyRef } from './defaults.js';
 import { exec, git, makeRemovable } from './git.js';
 import { readLedger, stateDir } from './ledger.js';
-import { runLockHeld } from './run-lock.js';
+import { runHoldsLock, runLockHeld } from './run-lock.js';
 import { alive } from './slots.js';
 
 /** The longest commit subject Keel writes (REQ-RUN-7). */
@@ -96,10 +96,15 @@ export function autoClean({ log = () => {}, now = Date.now(), tmpRoot = tmpdir()
   return { removed, kept, checkouts };
 }
 
-/** Whether one parked worktree goes (REQ-CLEAN-3), stays silently (running or young), or stays with a reason (REQ-CLEAN-4). */
+/**
+ * Whether one parked worktree goes (REQ-CLEAN-3), stays silently (running or young), or stays with a reason (REQ-CLEAN-4,
+ * REQ-CLEAN-8).
+ */
 function judge(w, { rows, now, keepDays }) {
   if (!w.own) return { keep: `on ${w.branch ?? 'a detached HEAD'}, not ${expectedBranch(w.path)}` };
-  if (runLockHeld(join(stateDir(), 'locks', basename(w.path)))) return {}; // its run is in progress
+  const lock = join(stateDir(), 'locks', basename(w.path));
+  if (runHoldsLock(lock)) return {}; // its run is in progress
+  if (runLockHeld(lock)) return { keep: 'in use' }; // a keel gate runs in it (REQ-CLEAN-8)
   if (!w.clean) return { keep: 'uncommitted changes' };
   const id = w.branch.slice('keel/'.length);
   const ref = `refs/heads/${w.branch}`;
