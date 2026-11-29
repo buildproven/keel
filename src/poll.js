@@ -38,8 +38,9 @@ import { UsageError } from './usage.js';
 
 // Stops caused by a provider, not by the card or the code (REQ-LINEAR-19).
 const TRANSIENT_STOPS = new Set(['quota', 'review-unavailable']);
-// Stops the next poll retries: the provider stops, and a gate failure whose only tiers left are reserved (REQ-LINEAR-51).
-const DEFERRED_STOPS = new Set([...TRANSIENT_STOPS, 'reserved']);
+// Stops the next poll retries: the provider stops, a gate failure whose only tiers left are reserved (REQ-LINEAR-51), and
+// a base red outside the card, which waits for its fix card (REQ-POLL-1).
+const DEFERRED_STOPS = new Set([...TRANSIENT_STOPS, 'reserved', 'base-red']);
 
 /**
  * Exit code of `keel poll` and `keel run <ISSUE-ID>` (REQ-RUN-20): 1 when a run failed, was blocked,
@@ -1252,7 +1253,7 @@ async function runOne({ repo, base, pr, merge, log, config, client, issue: picke
   if (merge && result.pass && result.pr?.ok && result.merge?.selfMerge)
     recordSelfMerge(repo, { issue: issue.id, pr: result.pr.out.trim().split('\n').at(-1), sha: result.receipt.head });
   try {
-    return await reportRun({ repo, base, config, client, issue, result, log });
+    return await reportRun({ repo, base, config, client, issue, result, log, project });
   } catch (e) {
     // The build ran and was paid for: record it, then fail visibly, so the next poll does not build it again
     // (REQ-LINEAR-6). A transient stop stays retryable (REQ-LINEAR-19).
@@ -1269,7 +1270,7 @@ async function runOne({ repo, base, pr, merge, log, config, client, issue: picke
 }
 
 /** Report one run's result to Linear (REQ-LINEAR-5, -13, -16, -18, -19, -45); returns the poll outcome. */
-async function reportRun({ repo, base, config, client, issue, result, log }) {
+async function reportRun({ repo, base, config, client, issue, result, log, project }) {
   // Work a hook kept from being committed (REQ-RUN-65) is never removed: the comment and the log name it (REQ-LINEAR-45).
   const kept = !result.pass && result.worktree && holdsUncommitted(result.worktree);
   const keptLine = kept ? `worktree kept: uncommitted changes in ${result.worktree}` : null;
@@ -1345,6 +1346,13 @@ async function reportRun({ repo, base, config, client, issue, result, log }) {
     await client.comment(issue.id, noted(result.failure));
     return { outcome: 'blocked', issue: issue.id, result };
   }
+  if (result.stopped === 'base-red') {
+    const held = await holdOnBaseRed({ client, issue, result, project, log });
+    if (held) {
+      await client.comment(issue.id, noted(held));
+      return { outcome: 'deferred', issue: issue.id, result };
+    }
+  }
   if (result.stopped === 'blocked') {
     // A claim that the work is already done closes the issue once its evidence holds (REQ-LINEAR-30).
     const done = ALREADY_SATISFIED.test(result.failure ?? '') ? verifyDone({ repo, base, config, reason: result.failure }) : null;
@@ -1358,6 +1366,59 @@ async function reportRun({ repo, base, config, client, issue, result, log }) {
   }
   await client.comment(issue.id, noted(failedComment(result)));
   return { outcome: 'failed', issue: issue.id, result };
+}
+
+/** Whether `text` names every red file (REQ-POLL-1, -2), or, with none named, is the suite's fix card title. */
+const namesRed = (text, files, title) => (files.length ? files.every((f) => text.includes(f)) : text.includes(title));
+
+/** A code fence longer than any backtick run in `text`, so the output tail cannot close it (REQ-POLL-1). */
+const fenceFor = (text) => '`'.repeat(Math.max(3, ...[...text.matchAll(/`+/g)].map((m) => m[0].length + 1)));
+
+/** The fix card for a base red on `branch` (REQ-POLL-1): a Bug card scoped to the red files, with the output tail. */
+function baseRedCard(source, { files, output, branch, base }) {
+  const title = baseRedTitle(files, branch);
+  const named = files.length ? files.map((f) => `\`${f}\``).join(', ') : 'the test command';
+  const tailText = trim(output, 2000) ?? '';
+  const fence = fenceFor(tailText);
+  const block = ['kind: bug', 'size: S', ...(files.length ? [`paths: ${files.join(', ')}`, `allowEdits: ${files.join(', ')}`] : [])];
+  const description = [
+    `Found by keel while building ${source}.`,
+    `${named} ${files.length > 1 ? 'fail' : 'fails'} on \`${branch}\` (${base.slice(0, 12)}), outside that card's paths, so the red proof of every card in this repo fails as \`baseline-not-green\` (REQ-GATE-52). Keel holds those cards behind this one.`,
+    `## Problem\n\nOutput tail of the base test run:\n\n${fence}text\n${tailText}\n${fence}`,
+    `## Requirements\n\n- When the test command runs on \`${branch}\`, ${named} shall pass.`,
+    `## Acceptance\n\n- [ ] ${named} ${files.length > 1 ? 'pass' : 'passes'} on the base with the fix.`,
+    `\`\`\`keel\n${block.join('\n')}\n\`\`\``,
+  ];
+  return { title, description: `${description.join('\n\n')}\n` };
+}
+
+/** "Fix <file> red on <branch>" (REQ-POLL-1); more files name the first and the count, none names the suite. */
+const baseRedTitle = (files, branch) =>
+  `Fix ${files.length ? `${files[0]}${files.length > 1 ? ` and ${files.length - 1} more` : ''}` : 'the test suite'} red on ${branch}`;
+
+/**
+ * A run stopped `base-red` (REQ-RUN-74): hold the issue behind one fix card for the red files (REQ-POLL-1, -2). An open
+ * issue that names every red file is that card, unless it waits on this issue (a deadlock); else one is filed in the
+ * project. This issue's description gets `keel: blocked by <ID>`, the text prerequisite the loop already waits on until
+ * that issue closes (REQ-LINEAR-26, REQ-POLL-3). Returns the comment, or null when this issue itself names the red files:
+ * it is the fix card, and the run is reported as an ordinary failure.
+ */
+async function holdOnBaseRed({ client, issue, result, project, log }) {
+  const { files, branch } = result.baseRed;
+  const title = baseRedTitle(files, branch);
+  if (namesRed(`${issue.title ?? ''}\n${issue.description ?? ''}`, files, title)) return null;
+  const open = await client.listIssues(project);
+  const waitsOnThis = (i) => [...(i.blockedBy ?? []), ...textPrerequisites(i)].includes(issue.id);
+  const known = open.find(
+    (i) => i.id !== issue.id && !waitsOnThis(i) && namesRed(`${i.title ?? ''}\n${i.description ?? ''}`, files, title),
+  );
+  const fix = known?.id ?? (await client.createIssue(issue.id, { ...baseRedCard(issue.id, result.baseRed), priority: 1 }, project));
+  if (!textPrerequisites(issue).includes(fix))
+    await client.setDescription(issue.id, `${(issue.description ?? '').trimEnd()}\n\nkeel: blocked by ${fix}.\n`);
+  const named = files.length ? files.map((f) => `\`${f}\``).join(', ') : 'the test command';
+  const them = files.length > 1 ? 'them' : 'it';
+  log(`${issue.id} waits for ${fix}: base red on ${branch}`);
+  return `keel: held (base-red): ${named} ${files.length > 1 ? 'fail' : 'fails'} on \`${branch}\` too, outside this card, so no tier can fix ${them}. ${known ? `${fix} already covers ${them}` : `Filed ${fix} to fix ${them}`}; this issue is blocked by ${fix}, and the next poll after ${fix} closes builds it again.\n\n${trim(result.failure, 2000) ?? ''}`;
 }
 
 /** REQ-LINEAR-9: the daily spend ceiling, checked before every issue and before an explicit --issue retry. */

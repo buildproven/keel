@@ -47,7 +47,7 @@ const LEARN_MIN_RUNS = 5; // fewer runs that started at a tier say nothing about
 const LEARN_WINDOW = 20; // the most recent runs that started at a tier
 const PROBE_AFTER = 10; // runs that started above a skipped tier before it is tried again
 // First tries that say nothing about the model: the card, the provider, or Keel stopped them (REQ-RUN-21).
-const NOT_THE_MODEL = new Set(['blocked', 'approved', 'quota', 'network', 'auth', 'config', 'harness-error']);
+const NOT_THE_MODEL = new Set(['blocked', 'approved', 'quota', 'network', 'auth', 'config', 'base-red', 'harness-error']);
 /**
  * A tier's identity in the ledger (REQ-RUN-35): rows keep it, so a reordered ladder cannot misread them. An exec tier is
  * its command too, since model and effort are optional there.
@@ -960,12 +960,29 @@ export function retryReserved(tiers, lowest, reserved, log = () => {}) {
   return null;
 }
 
-/** The message `keel run` prints when it stops without a pass (REQ-RUN-13, REQ-RUN-49). */
+/**
+ * The base test files a receipt's red proof found failing outside the card (REQ-RUN-74, REQ-GATE-52), with the
+ * baseline's output tail, or null when the red proof did not fail as `baseline-not-green` or every red file is the
+ * card's own: one its `allowEdits` names, or, when it lists `paths`, one they cover. A stronger tier may fix those, so
+ * the run escalates as before. So does a red base whose output names no file (a targeted baseline of the card's own
+ * proof files that timed out, say): nothing shows it is outside the card.
+ */
+export function baseRedOf(receipt, card) {
+  const proof = receipt?.results.find((r) => r.name === 'red-proof' && !r.pass);
+  const problem = proof?.problems.find((p) => p.rule === 'baseline-not-green');
+  if (!problem) return null;
+  const red = problem.files ?? [];
+  const own = (p) => matchesAny(p, card.allowEdits) || (card.paths.length > 0 && matchesAny(p, card.paths));
+  const files = red.filter((p) => !own(p));
+  return files.length ? { files, output: proof.output ?? '' } : null;
+}
+
+/** The message `keel run` prints when it stops without a pass (REQ-RUN-13, REQ-RUN-49, REQ-RUN-74). */
 export const describeStop = ({ stopped, failure, worktree }) => {
   const detail =
     stopped === 'blocked'
       ? `: the worker reports the card blocked:\n${failure}\n`
-      : stopped === 'config' || stopped === 'auth' // REQ-RUN-49, REQ-RUN-50: the failure names the fix
+      : stopped === 'config' || stopped === 'auth' || stopped === 'base-red' // REQ-RUN-49, -50, -72: the failure names the fix
         ? `:\n${failure}\n`
         : ' —';
   // The failure is already in the detail of these stops: not a second time after "no worktree kept" (REQ-RUN-51).
@@ -1203,6 +1220,7 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
     let commitError = null;
     let blocked = null;
     let configFailure = null;
+    let baseRed = null; // the base test files red outside the card (REQ-RUN-74)
     let heldOutReplaced = false;
     /** One worker call, continuing the last session when it is the same CLI (REQ-RUN-33). */
     const turn = (text) => {
@@ -1306,6 +1324,8 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
         }
         configFailure = !['blocked', 'auth'].includes(w.status) ? unseenTestFailure(receipt) : null;
         if (configFailure) row.workerStatus = 'config';
+        baseRed = configFailure ? null : baseRedOf(receipt, card);
+        if (baseRed) row.workerStatus = 'base-red';
       }
       // The same held-out test failing on two builds may be the test's defect: a stronger tier cannot fix it (REQ-RUN-46).
       const failing = heldOutFailing(receipt);
@@ -1354,6 +1374,23 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
         followUps,
       };
     if (configFailure) return { pass: false, stopped: 'config', branch, worktree: wt, failure: configFailure, followUps, approvedEdits };
+    // A base red outside the card is no tier's to fix: stop, keep the work, and name the files (REQ-RUN-74).
+    if (baseRed) {
+      const named = baseRed.files.length ? baseRed.files.map((f) => `\`${f}\``).join(', ') : 'the test command';
+      const verb = baseRed.files.length > 1 ? 'fail' : 'fails';
+      const why = `base-red: ${named} ${verb} on \`${baseBranch}\` (${baseSha.slice(0, 12)}) too, outside this card; no tier can fix that, so the run stops without escalating.`;
+      log(why);
+      return {
+        pass: false,
+        stopped: 'base-red',
+        branch,
+        worktree: wt,
+        failure: `${why}\n\n${failureSummary(receipt, config.failureTailChars)}`,
+        baseRed: { ...baseRed, branch: baseBranch, base: baseSha },
+        followUps,
+        approvedEdits,
+      };
+    }
     if (w.status === 'ok' && receipt?.pass) {
       // One corrective turn on the review's notes before a bug or feature card is accepted (REQ-RUN-36).
       const lowNotes = receipt.results.find((r) => r.name === 'review')?.notes ?? [];
