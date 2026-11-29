@@ -364,3 +364,30 @@ test('REQ-CARD-22 a clean card prints the same output as before', () => {
     `keel: check-card BUI-9: lib/gone.js is not on base ${base.slice(0, 12)}; if the card creates it, mark it \`lib/gone.js (new)\` in paths; else merge its dependency first or fix the path\n`,
   );
 });
+
+test('REQ-CARD-21 check-card names a runner file in its own letter case', () => {
+  const { dir } = fixtureRepo();
+  commit(
+    dir,
+    {
+      'package.json': JSON.stringify({ type: 'module', scripts: { test: 'node scripts/RunTests.js' } }),
+      'scripts/RunTests.js': 'export {};\n',
+      'keel.json': JSON.stringify({ testCommand: 'npm test' }),
+    },
+    'runner in capitals',
+  );
+  const body = '- REQ-1: When the test script runs, it shall list each file.';
+  const r = keel(['check-card', cardFile(card('src/add.js', body)), '--repo', dir, '--base', 'HEAD']);
+  assert.ok(r.stderr.includes('; scripts/RunTests.js is locked (scripts or runner)'), r.stderr);
+  assert.doesNotMatch(r.stderr, /scripts\/runtests\.js/, 'the folded name is not shown');
+  const allowed = card('src/add.js', body).replace('paths:', 'allowEdits: package.json, scripts/RunTests.js\npaths:');
+  assert.doesNotMatch(keel(['check-card', cardFile(allowed), '--repo', dir, '--base', 'HEAD']).stderr, /warning/);
+});
+
+test('REQ-CARD-22 a card with no exact path does not read keel.json for its warnings', () => {
+  const { dir } = fixtureRepo();
+  const base = commit(dir, { 'keel.json': '{ not json' }, 'broken policy').trim();
+  const r = keel(['check-card', cardFile(card('src/**').replace('kind: bug', 'kind: chore')), '--repo', dir, '--base', 'HEAD']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, `keel: check-card BUI-9: pass (every exact path is on base ${base.slice(0, 12)} or marked new)\n`);
+});

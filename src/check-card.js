@@ -188,10 +188,11 @@ function importsFile(imports, src) {
  * that pins the old one, which the gate locks (`existing-test-changed`). A prediction, so check-card warns.
  */
 export function importingTests(repo, sha, card) {
+  const named = exactPaths({ ...card, paths: card.paths.filter((p) => !p.endsWith('/')) });
+  // REQ-CARD-22: a card with no exact path reads no policy here, so its output stays as before.
+  if (!named.length) return [];
   const testGlobs = basePolicy(repo, sha)('testGlobs');
-  const sources = exactPaths({ ...card, paths: card.paths.filter((p) => !p.endsWith('/')) }).filter(
-    (p) => !matchesAny(p, testGlobs) && exec('git', ['cat-file', '-e', `${sha}:${p}`], repo).status === 0,
-  );
+  const sources = named.filter((p) => !matchesAny(p, testGlobs) && exec('git', ['cat-file', '-e', `${sha}:${p}`], repo).status === 0);
   if (!sources.length) return [];
   // Only the test files that hold a source's name (or its directory's, for an index) are read.
   const word = (p) => {
@@ -228,18 +229,26 @@ const CI_WORD = /\bCI\b/;
 /**
  * When the card's requirements mention a script, CI, or a build or test command (REQ-CARD-21): the locked runner config
  * at `sha` that `allowEdits` does not name, the root `package.json` and the runner files the base's commands run
- * (`runnerFiles`, as REQ-CARD-16 locks them), each on base. A path in `exclude` (already a REQ-CARD-16 failure) is left out.
+ * (`runnerFiles`, as REQ-CARD-16 locks them), each on base and named in its base letter case. A path in `exclude` (already a REQ-CARD-16 failure) is left out.
  */
 export function scriptConfigsWithoutAllow(repo, sha, card, exclude = []) {
   const text = requirementsText(card.text ?? '');
   if (!SCRIPT_WORDS.test(text) && !CI_WORD.test(text)) return [];
   const pick = basePolicy(repo, sha);
   const config = Object.fromEntries(['checks', 'testCommand', 'testFilesCommand', 'heldOutCommand'].map((k) => [k, pick(k)]));
-  const files = ['package.json', ...runnerFiles(repo, [sha], gateCommands(config))];
-  const skip = new Set(exclude.map(fold));
-  return [...new Set(files)].filter(
-    (p) => !skip.has(fold(p)) && !matchesAny(p, card.allowEdits ?? []) && exec('git', ['cat-file', '-e', `${sha}:${p}`], repo).status === 0,
+  // runnerFiles folds letter case (as the gate matches, REQ-GATE-4); the base's own names are shown and matched.
+  const onBase = new Map(
+    git(['ls-tree', '-r', '-z', '--name-only', sha], repo)
+      .split('\0')
+      .filter(Boolean)
+      .map((p) => [fold(p), p]),
   );
+  const folded = new Set(['package.json', ...runnerFiles(repo, [sha], gateCommands(config))]);
+  const skip = new Set(exclude.map(fold));
+  return [...folded]
+    .filter((f) => onBase.has(f) && !skip.has(f))
+    .map((f) => onBase.get(f))
+    .filter((p) => !matchesAny(p, card.allowEdits ?? []));
 }
 
 /**
