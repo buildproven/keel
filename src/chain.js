@@ -14,6 +14,8 @@ import { UsageError } from './usage.js';
 const MIN = 60_000;
 /** Waits for a plan reset before the chain stops (REQ-CHAIN-2). */
 export const QUOTA_WAITS = 4;
+/** The waits in minutes after a run stopped for lack of network, before the chain stops (REQ-CHAIN-7). */
+export const NETWORK_WAITS_MIN = Object.freeze([1, 2, 4, 8]);
 /** Recoveries of a killed run before its card counts as failed (REQ-CHAIN-4). */
 export const KILL_RETRIES = 3;
 /** The longest wait for memory before a run starts (REQ-CHAIN-3). */
@@ -142,6 +144,10 @@ function classify(id, r) {
   const stopped = /^keel: (STOPPED \((\w[\w-]*)\).*)$/m.exec(out);
   if (/plan limit reached/.test(out) || (outcome?.[1] === 'deferred' && /^ \(quota\b/.test(outcome[2])) || stopped?.[2] === 'quota')
     return { quota: true, reset: resetTime(out) };
+  // `keel run` exits 4 when the network is unreachable (REQ-LINEAR-40) or origin cannot be fetched (REQ-BASE-3); an
+  // origin without a default branch is the same exit, but no wait mends it.
+  const down = /^keel: \w+ stopped: (network unreachable \(.*|cannot fetch remote origin .*)$/m.exec(out);
+  if (r.code === 4 && down && !/: it has no default branch;/.test(down[1])) return { network: true, reason: down[1].slice(0, 300) };
   if (r.signal || (typeof r.code === 'number' && r.code >= 128))
     return { killed: true, reason: `killed (${r.signal ?? `exit ${r.code}`})` };
   if (/worktree exists: /.test(out)) return { leftover: true, reason: 'a leftover worktree refused the run' };
@@ -252,9 +258,10 @@ async function memoryReady({ id, memory, killLine, sleep, now, log }) {
   return true;
 }
 
-/** Build one card until it is built, fails, or the chain must stop (REQ-CHAIN-2..5). */
+/** Build one card until it is built, fails, or the chain must stop (REQ-CHAIN-2..5, REQ-CHAIN-7). */
 async function buildCard({ repo, id, target, runCard, memory, killLine, sleep, now, log }) {
   let waits = 0;
+  let netWaits = 0;
   let recoveries = 0;
   for (;;) {
     if (!(await memoryReady({ id, memory, killLine, sleep, now, log })))
@@ -269,6 +276,16 @@ async function buildCard({ repo, id, target, runCard, memory, killLine, sleep, n
       const wake = v.reset === null ? at + NO_RESET_WAIT_MS : v.reset + RESET_MARGIN_MS;
       log(`chain: ${id}: plan limit; waiting until ${new Date(wake).toString().slice(0, 21)} (wait ${waits} of ${QUOTA_WAITS})`);
       if (wake > at) await sleep(wake - at);
+      continue;
+    }
+    if (v.network) {
+      const min = NETWORK_WAITS_MIN[netWaits++];
+      if (min === undefined)
+        return { stop: 'network', reason: `${v.reason}; still down after waits of ${NETWORK_WAITS_MIN.join(', ')} minutes` };
+      log(
+        `chain: ${id}: ${v.reason}; waiting ${min} minute${min === 1 ? '' : 's'} for the network (wait ${netWaits} of ${NETWORK_WAITS_MIN.length})`,
+      );
+      await sleep(min * MIN);
       continue;
     }
     if (v.killed || v.leftover) {
@@ -327,10 +344,10 @@ function saveState(file, state) {
 }
 
 /**
- * `keel chain` (REQ-CHAIN-1..6): build each card in order, run `ship` for the branches built since the last ship at each
+ * `keel chain` (REQ-CHAIN-1..7): build each card in order, run `ship` for the branches built since the last ship at each
  * `--ship` step and at the end, and keep the progress in `stateFile` after every step. Resolves `{ exitCode, state }`:
- * 0 when every card was built and every ship passed, 1 when a card failed or a ship failed, 3 when quota or memory
- * stopped the chain (the next `keel chain` of the same list resumes it).
+ * 0 when every card was built and every ship passed, 1 when a card failed or a ship failed, 3 when quota, memory, or the
+ * network stopped the chain (the next `keel chain` of the same list resumes it).
  */
 export async function chain({
   repo,

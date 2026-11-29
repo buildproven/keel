@@ -65,6 +65,29 @@ export function readLedger() {
   return readJsonl(ledgerFile());
 }
 
+/** A ledger whose newest row is older than this was written on a Mac that no longer runs the pollers (REQ-REPORT-1). */
+export const STALE_LEDGER_MS = 48 * 3600 * 1000;
+
+/**
+ * The one line `keel report` and `keel doctor` print before anything else, or null when the ledger is fresh
+ * (REQ-REPORT-1..3). This Mac's ledger is only its own runs: when the pollers moved to another Mac, a report here is
+ * old data that looks current, so its age and where the fresh data is are stated first.
+ */
+export function ledgerNotice({ rows = readLedger(), file = ledgerFile(), now = new Date(), host = process.env.KEEL_POLLERS_HOST } = {}) {
+  if (!rows.length) return `this Mac's ledger is empty (${file} ${existsSync(file) ? 'has no rows' : 'does not exist'})`;
+  // A loop, not Math.max(...): a spread of a long ledger overflows the call stack.
+  const newest = rows.reduce((max, r) => {
+    const t = Date.parse(r?.at);
+    return Number.isNaN(t) ? max : Math.max(max, t);
+  }, -Infinity);
+  if (newest === -Infinity) return `this Mac's ledger has no dated rows (${file})`;
+  const age = now.getTime() - newest;
+  if (age <= STALE_LEDGER_MS) return null;
+  const where = host ? `ssh ${host}` : 'on the Mac that runs the nightly pollers';
+  const date = new Date(newest).toISOString().slice(0, 10);
+  return `this Mac's ledger ends ${date} (${Math.floor(age / 86400000)} days ago); the pollers run elsewhere: run keel report there (${where})`;
+}
+
 /**
  * Estimated spend for one repo on the UTC day of `now` (REQ-LINEAR-9). Rows with no cost (Codex reports
  * none) cannot be priced; they are counted separately so a ceiling is never silently weaker than it looks.
