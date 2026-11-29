@@ -406,8 +406,15 @@ export function staticStage({ repo, base, card, config }) {
   return staticChecks({ repo, base: baseSha, from, head, card, config, changed: changedFiles(from, head, repo) });
 }
 
-/** Configured commands run without secret-looking (REQ-RUN-12) or coding-agent (REQ-GATE-51) environment variables. */
-export const shell = (command, dir, config) => sh(command, dir, { env: checkEnv(process.env, config.workerEnvAllow) });
+/**
+ * Configured commands run without secret-looking (REQ-RUN-12) or coding-agent (REQ-GATE-51) environment variables. The
+ * test command runs to `testTimeoutSec` of awake time, every other command to 900 s (REQ-GATE-75).
+ */
+export const shell = (command, dir, config) =>
+  sh(command, dir, { env: checkEnv(process.env, config.workerEnvAllow), timeoutSec: commandLimitSec(command, config) });
+/** The awake-time limit of a configured command (REQ-GATE-67, REQ-GATE-75). */
+export const commandLimitSec = (command, config) =>
+  command === config.testCommand && config.testTimeoutSec ? config.testTimeoutSec : COMMAND_TIMEOUT_SEC;
 
 /**
  * Whether a runner's output names the repo file `path` (REQ-GATE-33): the path as written, or under the checkout `dir`,
@@ -470,12 +477,23 @@ function runHead(command, dir, { config, clock }) {
   return again.code === 0 ? { code: 0, out: first.out, flaky: true, ms } : { ...again, ms };
 }
 
-const headResult = (name, r, rule) => ({
-  ...(r.code === 0 ? { name, pass: true, problems: [] } : rule ? fail(name, rule) : { name, pass: false, problems: [] }),
+const headResult = (name, r, rule, { limitSec = COMMAND_TIMEOUT_SEC, isTest = false } = {}) => ({
+  ...(r.code === 0
+    ? { name, pass: true, problems: [] }
+    : r.timedOut
+      ? fail(name, 'command-timeout', { detail: timeoutDetail(name, limitSec, isTest) })
+      : rule
+        ? fail(name, rule)
+        : { name, pass: false, problems: [] }),
   ...(typeof r.ms === 'number' ? { ms: r.ms } : {}),
   ...(r.flaky ? { flaky: true } : {}),
   ...(r.code !== 0 || r.flaky ? { output: tail(r.out) } : {}),
 });
+
+/** Why a stage stopped at its limit (REQ-GATE-75): the limit and the keel.json key that sets it, never a bare failure. */
+export const timeoutDetail = (name, limitSec, isTest) =>
+  `${name} ran past its ${limitSec} s limit of awake time and was stopped (REQ-GATE-67): not a test failure` +
+  (isTest ? '; a suite that needs longer sets testTimeoutSec in keel.json (REQ-GATE-75)' : '');
 
 // A line that names a failed test (REQ-GATE-73): the card's marks plus the runners' marks failingTests reads (REQ-RUN-46).
 const FAILURE_LINE = /^(?:[✘✖]|not ok\b|FAILED\b|FAIL )/u;
@@ -521,8 +539,8 @@ function testLogFile(repo, head, receiptDir) {
  * The result of the test command's step (REQ-GATE-73, -74). On failure the output is the failing tests' excerpts,
  * then the tail as before, then the path of the saved full output, so a failure followed by many lines is not lost.
  */
-function testStepResult(name, r, { repo, head, receiptDir }, rule) {
-  const result = headResult(name, r, rule);
+function testStepResult(name, r, { repo, head, receiptDir, config }, rule) {
+  const result = headResult(name, r, rule, { limitSec: commandLimitSec(config.testCommand, config), isTest: true });
   if (r.code === 0) return result;
   const excerpts = failureExcerpts(r.out);
   const path = testLogFile(repo, head, receiptDir);

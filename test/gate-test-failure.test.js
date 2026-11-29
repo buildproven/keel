@@ -17,7 +17,7 @@ const NOISY_SUITE = [
   "console.log('  ✘ fixture fails');",
   "console.log('    Error: expected 1 to be 2 at test/fixture.spec.mjs:140');",
   'for (let i = 1; i <= 400; i += 1) console.log(`  ✓ passing line ${i}`);',
-  'process.exit(1);',
+  'process.exitCode = 1;',
 ].join('\n');
 
 function failingGate(suite = NOISY_SUITE, receiptDir = join(process.env.KEEL_STATE_DIR, 'receipts')) {
@@ -44,7 +44,7 @@ test('REQ-GATE-73 each failure mark is excerpted once, with overlapping excerpts
   const suite = [
     "for (const l of ['not ok 1 - first', 'FAILED tests/a.py::t', 'FAIL  src/b.test.ts > b', '✖ node fails', 'plain']) console.log(l);",
     'for (let i = 1; i <= 300; i += 1) console.log(`ok ${i}`);',
-    'process.exit(1);',
+    'process.exitCode = 1;',
   ].join('\n');
   const { stage } = failingGate(suite);
   for (const mark of ['not ok 1 - first', 'FAILED tests/a.py::t', 'FAIL  src/b.test.ts > b', '✖ node fails']) {
@@ -53,7 +53,7 @@ test('REQ-GATE-73 each failure mark is excerpted once, with overlapping excerpts
 });
 
 test('REQ-GATE-73 a test step that fails with no failure mark prints only the tail and the log path', () => {
-  const { stage } = failingGate("console.log('boom'); process.exit(1);");
+  const { stage } = failingGate("console.log('boom'); process.exitCode = 1;");
   assert.doesNotMatch(stage.output, /failing tests/);
   assert.match(stage.output, /boom/);
   assert.match(stage.output, /^keel: full test output: .+-test\.log$/m);
