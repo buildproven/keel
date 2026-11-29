@@ -662,21 +662,30 @@ function candidateStages(ctx) {
   // Names come from the card, commands only from base keel.json (REQ-GATE-15): card text never reaches a shell.
   const unknown = card.acceptance.filter((name) => !Object.hasOwn(config.acceptance, name));
   if (unknown.length) return [fail('acceptance', 'unknown-acceptance', { names: unknown })];
-  return ctx.onHead((dir, { installed, ms }) => {
+  let failedTest = null; // the head test step that failed as a real test failure, to classify on base (REQ-GATE-77)
+  /** The test step's result; on failure it names the test files the output shows failing (REQ-GATE-77). */
+  const testStep = (name, r, dir, rule) => {
+    const result = testStepResult(name, r, ctx, rule);
+    if (r.code === 0) return result;
+    const failed = { ...result, files: testFilesAt(ctx, head).filter((p) => failsIn(r.out, p, dir)) };
+    if (!inconclusive(r)) failedTest = failed;
+    return failed;
+  };
+  const results = ctx.onHead((dir, { installed, ms }) => {
     if (installed) return [installFailed('install', installed)];
     const results = config.install ? [{ name: 'install', pass: true, problems: [], ms }] : [];
     let suiteOut = ''; // what the whole suite printed on head (REQ-GATE-33)
     for (const [name, command] of Object.entries(config.checks)) {
       const r = runHead(command, dir, ctx);
       if (command === config.testCommand) suiteOut = r.out;
-      results.push(command === config.testCommand ? testStepResult(name, r, ctx) : headResult(name, r));
+      results.push(command === config.testCommand ? testStep(name, r, dir) : headResult(name, r));
       if (r.code !== 0) break;
     }
     const testedByChecks = Object.values(config.checks).includes(config.testCommand);
     if (results.every((r) => r.pass) && needsProof(card) && !testedByChecks) {
       const r = runHead(config.testCommand, dir, ctx);
       suiteOut = r.out;
-      results.push(testStepResult('regression-on-head', r, ctx, 'regression-fails-on-head'));
+      results.push(testStep('regression-on-head', r, dir, 'regression-fails-on-head'));
     }
     // The red proof runs only the new files on base (REQ-GATE-33) when two things hold on head: testCommand (and CI)
     // really runs each new file, because the whole suite's output names it or a `node --test` glob of testCommand or the
@@ -706,6 +715,35 @@ function candidateStages(ctx) {
     if (revParse('HEAD', dir) !== head || trackedContentDirty(dir)) results.push(fail('integrity', 'candidate-mutated-by-checks'));
     return results;
   });
+  // Outside the head callback, so the two shared checkouts are never held together.
+  const rule = failedTest ? testFailureClass(ctx, failedTest.files) : null;
+  if (rule) failedTest.problems = [...failedTest.problems, { rule, files: failedTest.files }];
+  return results;
+}
+
+/** The test files (`testGlobs`) at `ref`. */
+const testFilesAt = ({ repo, config }, ref) =>
+  git(['ls-tree', '-r', '-z', '--name-only', ref], repo)
+    .split('\0')
+    .filter((p) => p && matchesAny(p, config.testGlobs));
+
+/**
+ * Whether a head test failure is one the card did not cause (REQ-GATE-77): every failing file is outside the card's
+ * changed files, and run alone with `testFilesCommand` they fail on base too (`test-red-on-base`), or pass on base and on
+ * head (`test-load-flaky`). Null otherwise: a file fails alone on head, a run is inconclusive, or nothing names a file.
+ */
+function testFailureClass(ctx, files) {
+  const { config, changed } = ctx;
+  const own = new Set(changed.map((f) => f.path));
+  if (!config.testFilesCommand || !files.length || files.some((p) => own.has(p))) return null;
+  const command = filesCommand(config, runnableFiles(files));
+  // A red base gets the REQ-GATE-18 retry, so a load-induced failure on base is not read as red.
+  const onBase = ctx.onBase((dir, { installed }) => (installed ? null : runHead(command, dir, ctx)));
+  if (!onBase || inconclusive(onBase)) return null;
+  if (onBase.code !== 0) return 'test-red-on-base';
+  // No retry on head: a file that fails alone there may be the change's, so only a first-run pass clears it.
+  const onHead = ctx.onHead((dir, { installed }) => (installed ? null : shell(command, dir, config)));
+  return onHead?.code === 0 ? 'test-load-flaky' : null;
 }
 
 /**
@@ -745,10 +783,7 @@ const failsIn = (out, path, dir) =>
  */
 function baseRed(ctx, dir, proof, onBase, baseline) {
   const { repo, base, config } = ctx;
-  const baseTests = () =>
-    git(['ls-tree', '-r', '-z', '--name-only', base], repo)
-      .split('\0')
-      .filter((p) => p && matchesAny(p, config.testGlobs));
+  const baseTests = () => testFilesAt(ctx, base);
   const modified = onBase ?? proof.filter((p) => fileMode(base, p, repo));
   const outs = [baseline.out];
   const named = (files) => files.filter((p) => outs.some((out) => failsIn(out, p, dir)));
