@@ -24,6 +24,8 @@ import { tmpdir } from 'node:os';
 import { checkEnv } from './env.js';
 import { linkedDirs } from './config.js';
 import { outLine, reviewStage, signInFixes, testEditStage } from './review.js';
+import { stateDir } from './ledger.js';
+import { holdGateLock } from './run-lock.js';
 import { OPEN_HOLD_MS, fixedSlots, withGateSlot } from './slots.js';
 import { recordGateTimes, timingLine } from './timing.js';
 import {
@@ -1119,10 +1121,40 @@ function timed(fn, clock) {
 }
 
 /**
- * Run the gate on the committed HEAD of repo against base. Stops at the first failing stage.
- * Returns the receipt; writes it when receiptDir is set.
+ * The lock of the parked worktree `dir` is in (REQ-CLEAN-7): `<stateDir>/locks/<name>` for a dir at or under
+ * `<stateDir>/worktrees/<name>`, compared as real paths (macOS /var is /private/var); null for any other dir.
  */
-export function gate({
+function parkedLock(dir) {
+  const root = join(stateDir(), 'worktrees');
+  if (!existsSync(root)) return null; // no parked worktree yet, so dir is not one
+  const rel = relative(realpathSync(root), realpathSync(dir));
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
+  return join(stateDir(), 'locks', rel.split(sep)[0]);
+}
+
+/**
+ * Run the gate on the committed HEAD of repo against base. Stops at the first failing stage.
+ * Returns the receipt; writes it when receiptDir is set. In a parked worktree it holds the worktree's lock until it
+ * returns, so no cleanup removes the worktree under it (REQ-CLEAN-7).
+ */
+export function gate(opts) {
+  const { repo } = opts;
+  if (!existsSync(repo)) return gateHeld(opts); // fails as before: no dir to hold or to lose
+  const lock = parkedLock(repo);
+  const release = lock ? holdGateLock(lock) : () => {};
+  try {
+    return gateHeld(opts);
+  } catch (e) {
+    // REQ-GATE-76: with its repo dir gone every git spawn fails with a bare ENOENT; name the cause instead.
+    if (!existsSync(repo)) throw new Error(`repo dir ${repo} was removed during the gate`, { cause: e });
+    throw e;
+  } finally {
+    release();
+  }
+}
+
+/** The gate itself, run by `gate` with the parked worktree's lock held (REQ-CLEAN-7). */
+function gateHeld({
   repo,
   base,
   card,
