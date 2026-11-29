@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { basename, join, resolve, posix } from 'node:path';
 import { CardError, DEFAULTS, readCard } from './config.js';
 import { exec, git, mainWorktree, revParse, showFile } from './git.js';
 import { stateDir } from './ledger.js';
@@ -143,6 +143,131 @@ export function judgeCard(repo, base, card) {
   return { sha, missing, traceability, lockedTests, lockedWithoutAllow: [...unallowed, ...scripts], messages };
 }
 
+/** A path without its last extension (`src/add.js` → `src/add`); a dot that starts the name is not one. */
+const stem = (p) => p.replace(/(?<=[^/])\.[^./]*$/, '');
+
+/**
+ * The repo paths, without extension, that test file `test` at `text` imports (REQ-CARD-20): each quoted specifier that
+ * starts with `./` or `../`, resolved from the test's directory (an extension and a directory `index` are optional), and
+ * each dotted module of a `from <module> import` or `import <module>` line (leading dots are relative to the test). A
+ * path written as text from the repo root is not an import: tests name fixture paths so.
+ */
+function importsOf(test, text) {
+  const dir = posix.dirname(test);
+  const out = new Set();
+  const add = (p) => {
+    if (p.startsWith('../') || p === '..') return; // outside the repo
+    out.add(p).add(stem(p)).add(`${p}/index`).add(`${p}/__init__`);
+  };
+  for (const [, , spec] of text.matchAll(/(['"`])(\.{1,2}\/[^'"`\s]*)\1/g)) add(posix.normalize(posix.join(dir, spec)));
+  const modules = /^[ \t]*(?:from[ \t]+(\.*)([\w.]*)[ \t]+import\b|import[ \t]+()([\w]+(?:\.[\w]+)*)[ \t]*(?:$|,|as\b))/gm;
+  for (const m of text.matchAll(modules)) {
+    const dots = m[1] ?? m[3];
+    const mod = (m[2] ?? m[4]).replaceAll('.', '/');
+    if (dots) add(posix.normalize(posix.join(dir, '../'.repeat(dots.length - 1), mod)));
+    else if (mod) out.add(`\0${mod}`); // a module from any import root: matched as a path suffix below
+  }
+  return out;
+}
+
+/** Whether `imports` (from `importsOf`) names source file `src`. */
+function importsFile(imports, src) {
+  const s = stem(src);
+  if (imports.has(src) || imports.has(s)) return true;
+  for (const i of imports) {
+    if (!i.startsWith('\0')) continue;
+    const mod = i.slice(1);
+    for (const want of [mod, `${mod}/__init__`]) if (s === want || s.endsWith(`/${want}`)) return true;
+  }
+  return false;
+}
+
+/**
+ * The existing test files at `sha` that import a source file the card's `paths` names exactly (REQ-CARD-20) and that
+ * `allowEdits` does not name, as `{ test, source }`: a fix that changes the source's behavior must often change the test
+ * that pins the old one, which the gate locks (`existing-test-changed`). A prediction, so check-card warns.
+ */
+export function importingTests(repo, sha, card) {
+  const named = exactPaths({ ...card, paths: card.paths.filter((p) => !p.endsWith('/')) });
+  // REQ-CARD-22: a card with no exact path reads no policy here, so its output stays as before.
+  if (!named.length) return [];
+  const testGlobs = basePolicy(repo, sha)('testGlobs');
+  const sources = named.filter((p) => !matchesAny(p, testGlobs) && exec('git', ['cat-file', '-e', `${sha}:${p}`], repo).status === 0);
+  if (!sources.length) return [];
+  // Only the test files that hold a source's name (or its directory's, for an index) are read.
+  const word = (p) => {
+    const name = basename(stem(p));
+    const dir = posix.dirname(p);
+    return /^(index|__init__)$/.test(name) && dir !== '.' ? basename(dir) : name;
+  };
+  const words = [...new Set(sources.map(word))];
+  const grep = exec('git', ['grep', '-l', '-z', '-F', ...words.flatMap((w) => ['-e', w]), sha, '--'], repo);
+  if (grep.status > 1) throw new Error(`git grep failed in ${repo}: ${grep.stderr.trim()}`);
+  const tests = grep.stdout
+    .split('\0')
+    .filter(Boolean)
+    .map((l) => l.slice(sha.length + 1))
+    .filter((p) => matchesAny(p, testGlobs) && !matchesAny(p, card.allowEdits ?? []));
+  const found = [];
+  for (const test of tests) {
+    const imports = importsOf(test, showFile(sha, test, repo) ?? '');
+    for (const source of sources) if (importsFile(imports, source)) found.push({ test, source });
+  }
+  return found;
+}
+
+/** The text of the card's `## Requirements` sections, else its whole text (REQ-CARD-21). */
+function requirementsText(text) {
+  const parts = text.split(/^(?=## )/m).filter((s) => /^## +requirements\b/i.test(s));
+  return parts.length ? parts.join('\n') : text;
+}
+
+/** A requirement about a script, or a build or test command (REQ-CARD-21); `CI` counts only in capitals. */
+const SCRIPT_WORDS = /\bscripts?\b|\b(?:build|test)\s+commands?\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run|test)\b/i;
+const CI_WORD = /\bCI\b/;
+
+/**
+ * When the card's requirements mention a script, CI, or a build or test command (REQ-CARD-21): the locked runner config
+ * at `sha` that `allowEdits` does not name, the root `package.json` and the runner files the base's commands run
+ * (`runnerFiles`, as REQ-CARD-16 locks them), each on base and named in its base letter case. A path in `exclude` (already a REQ-CARD-16 failure) is left out.
+ */
+export function scriptConfigsWithoutAllow(repo, sha, card, exclude = []) {
+  const text = requirementsText(card.text ?? '');
+  if (!SCRIPT_WORDS.test(text) && !CI_WORD.test(text)) return [];
+  const pick = basePolicy(repo, sha);
+  const config = Object.fromEntries(['checks', 'testCommand', 'testFilesCommand', 'heldOutCommand'].map((k) => [k, pick(k)]));
+  // runnerFiles folds letter case (as the gate matches, REQ-GATE-4); the base's own names are shown and matched.
+  const onBase = new Map(
+    git(['ls-tree', '-r', '-z', '--name-only', sha], repo)
+      .split('\0')
+      .filter(Boolean)
+      .map((p) => [fold(p), p]),
+  );
+  const folded = new Set(['package.json', ...runnerFiles(repo, [sha], gateCommands(config))]);
+  const skip = new Set(exclude.map(fold));
+  return [...folded]
+    .filter((f) => onBase.has(f) && !skip.has(f))
+    .map((f) => onBase.get(f))
+    .filter((p) => !matchesAny(p, card.allowEdits ?? []));
+}
+
+/**
+ * The warnings `keel check-card` prints after its judgment (REQ-CARD-20, REQ-CARD-21): locked files the card likely
+ * needs in `allowEdits`. They predict, so they do not change the exit code, and `keel poll` does not defer on them.
+ */
+export function cardWarnings(repo, sha, card, judged) {
+  return [
+    ...importingTests(repo, sha, card).map(
+      ({ test, source }) =>
+        `warning: ${test} imports ${source}; it likely needs allowEdits (add it, or say in the card why the fix leaves it unchanged)`,
+    ),
+    ...scriptConfigsWithoutAllow(repo, sha, card, judged.lockedWithoutAllow).map(
+      (p) =>
+        `warning: the requirements mention a script, CI, build or test command; ${p} is locked (scripts or runner); it likely needs allowEdits (add it, or say in the card why the fix leaves it unchanged)`,
+    ),
+  ];
+}
+
 /** The card of an open issue, as `keel poll` maps it (REQ-LINEAR-2); a mapping error is a CardError (REQ-CARD-9). */
 async function issueCard(id, issues, command = 'check-card') {
   const issue = (await issues()).find((i) => i.id === id);
@@ -207,8 +332,10 @@ export async function checkCard({ repo, base, target, issues, log, isFile = () =
   }
   if (exec('git', ['rev-parse', '--verify', '--quiet', '--end-of-options', `${base}^{commit}`], repo).status !== 0)
     throw new UsageError(`check-card: --base ${base} is not a commit in ${repo}`);
-  const { sha, messages } = judgeCard(repo, base, card);
-  for (const m of messages) log(`check-card ${card.id}: ${m}`);
+  const judged = judgeCard(repo, base, card);
+  const { sha, messages } = judged;
+  // REQ-CARD-22: with no warning, the output and the exit code are as before.
+  for (const m of [...messages, ...cardWarnings(repo, sha, card, judged)]) log(`check-card ${card.id}: ${m}`);
   if (messages.length) return 1;
   log(`check-card ${card.id}: pass (every exact path is on base ${sha.slice(0, 12)} or marked new)`);
   return 0;

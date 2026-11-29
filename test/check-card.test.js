@@ -8,7 +8,7 @@ import { DEFAULTS } from '../src/config.js';
 import { cardFromIssue } from '../src/linear.js';
 import { poll } from '../src/poll.js';
 import { UsageError } from '../src/usage.js';
-import { commit, fixtureRepo, tmp } from './helpers.js';
+import { REGRESSION_TEST, commit, fixtureRepo, tmp } from './helpers.js';
 
 const BIN = new URL('../bin/keel.js', import.meta.url).pathname;
 
@@ -224,4 +224,170 @@ test('REQ-CARD-12 check-card fails a bug or feature card whose test paths are al
   assert.equal(provable.status, 0, `the gate can prove an edit of the existing test (REQ-GATE-44): ${provable.stderr}`);
   commit(dir, { 'keel.json': JSON.stringify({ testFilesCommand: 'node --test {files}', approveAllowEdits: false }) }, 'off');
   assert.equal(keel(['check-card', cardFile(card('src/add.js, test/add.test.js')), '--repo', dir, '--base', 'HEAD']).status, 1);
+});
+
+// BUI-2252 (2026-11-28): `locked existing-test-changed` rose from 3 to 28 cards in 14 days (`keel report --recur`): cards
+// changed a source file whose existing test asserts the old behavior, and allowEdits did not name that test.
+test('REQ-CARD-20 warns on an importing test file missing from allowEdits', () => {
+  const { dir } = fixtureRepo();
+  commit(
+    dir,
+    {
+      ...REGRESSION_TEST,
+      'test/extless.test.ts': "import { add } from '../src/add';\n",
+      'test/names.test.js': "const fixture = 'src/add.js';\nexport { fixture };\n",
+      'test/other.test.js': "import { addition } from '../src/addition.js';\n",
+      'src/addition.js': 'export const addition = 1;\n',
+      'app/calc.py': 'def add(a, b):\n    return a + b\n',
+      'tests/test_calc.py': 'from app.calc import add\n\ndef test_add():\n    assert add(1, 2) == 3\n',
+      'tests/test_dot.py': 'import app.calc as calc\n',
+    },
+    'tests that import the source',
+  );
+  const r = keel(['check-card', cardFile(card('src/add.js, app/calc.py, test/fix.test.js (new)')), '--repo', dir, '--base', 'HEAD']);
+  assert.equal(r.status, 0, `a warning does not fail the card: ${r.stderr}`);
+  for (const [t, s] of [
+    ['test/add.test.js', 'src/add.js'],
+    ['test/extless.test.ts', 'src/add.js'],
+    ['tests/test_calc.py', 'app/calc.py'],
+    ['tests/test_dot.py', 'app/calc.py'],
+  ])
+    assert.ok(r.stderr.includes(`check-card BUI-9: warning: ${t} imports ${s}; it likely needs allowEdits`), `${t}: ${r.stderr}`);
+  assert.doesNotMatch(r.stderr, /names\.test\.js/, 'a path in a string is not an import');
+  assert.doesNotMatch(r.stderr, /other\.test\.js/, 'an import of another file with the same prefix is not an import of it');
+  assert.doesNotMatch(r.stderr, /basic\.test\.js/, 'a test that does not import the source is not listed');
+  assert.match(r.stderr.trimEnd().split('\n').at(-1), /check-card BUI-9: pass/, 'the passing line stays last');
+
+  const allowed = card('src/add.js, app/calc.py').replace('paths:', 'allowEdits: test/add.test.js, test/extless.test.ts, tests/**\npaths:');
+  const quiet = keel(['check-card', cardFile(allowed), '--repo', dir, '--base', 'HEAD']);
+  assert.equal(quiet.status, 0, quiet.stderr);
+  assert.doesNotMatch(quiet.stderr, /warning/, 'allowEdits names each importing test');
+
+  const testOnly = keel(['check-card', cardFile(card('test/add.test.js, src/**')), '--repo', dir, '--base', 'HEAD']);
+  assert.doesNotMatch(testOnly.stderr, /warning/, 'a test file or a glob in paths is not a source file');
+
+  const missing = keel(['check-card', cardFile(card('src/add.js, lib/gone.js')), '--repo', dir, '--base', 'HEAD']);
+  assert.equal(missing.status, 1, 'a warning leaves the exit of a failing card unchanged');
+  assert.ok(missing.stderr.includes('warning: test/add.test.js imports src/add.js'), missing.stderr);
+});
+
+test('REQ-CARD-20 check-card names a test that imports a directory index', () => {
+  const { dir } = fixtureRepo();
+  commit(dir, { 'src/lib/index.ts': 'export const x = 1;\n', 'test/lib.test.ts': 'import { x } from "../src/lib";\n' }, 'index');
+  const r = keel(['check-card', cardFile(card('src/lib/index.ts')), '--repo', dir, '--base', 'HEAD']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.stderr.includes('warning: test/lib.test.ts imports src/lib/index.ts'), r.stderr);
+});
+
+// BUI-2252: `locked package-scripts-changed` rose from 3 to 20 cards in 14 days; the cards asked for a script change and
+// left package.json out of allowEdits.
+test('REQ-CARD-21 warns when a script requirement lacks package.json in allowEdits', () => {
+  const { dir } = fixtureRepo();
+  for (const body of [
+    '- REQ-1: When `npm run build` runs, the build script shall emit dist/.',
+    '- REQ-1: When CI runs, it shall run the new check.',
+    '- REQ-1: When the test command runs, it shall include the new file.',
+    '- REQ-1: When the build command runs, it shall stop on a warning.',
+  ]) {
+    const r = keel(['check-card', cardFile(card('src/add.js', body)), '--repo', dir, '--base', 'HEAD']);
+    assert.equal(r.status, 0, `a warning does not fail the card: ${r.stderr}`);
+    assert.ok(
+      r.stderr.includes('check-card BUI-9: warning: the requirements mention a script, CI, build or test command; package.json is locked'),
+      `${body}: ${r.stderr}`,
+    );
+    assert.ok(r.stderr.includes('it likely needs allowEdits'), r.stderr);
+    const allowed = card('src/add.js', body).replace('paths:', 'allowEdits: package.json\npaths:');
+    assert.doesNotMatch(keel(['check-card', cardFile(allowed), '--repo', dir, '--base', 'HEAD']).stderr, /warning/, body);
+  }
+  for (const body of [
+    '- REQ-1: When add runs in JavaScript or TypeScript, it shall add; its description says so.',
+    '- REQ-1: When a user tests the page, it shall show the sum.',
+    '- REQ-1: When the ci field is set, it shall add.',
+  ])
+    assert.doesNotMatch(keel(['check-card', cardFile(card('src/add.js', body)), '--repo', dir, '--base', 'HEAD']).stderr, /warning/, body);
+
+  const rootCauseOnly =
+    '# BUI-9: add numbers\nkind: bug\nsize: S\npaths: src/add.js\n\n## Root cause\n\nCI ran the old script.\n\n## Requirements\n\n- REQ-1: When add runs, it shall add.\n';
+  assert.doesNotMatch(
+    keel(['check-card', cardFile(rootCauseOnly), '--repo', dir, '--base', 'HEAD']).stderr,
+    /warning/,
+    'only the requirements are read',
+  );
+
+  const named = keel([
+    'check-card',
+    cardFile(card('src/add.js, package.json', '- REQ-1: The test script shall run.')),
+    '--repo',
+    dir,
+    '--base',
+    'HEAD',
+  ]);
+  assert.equal(named.status, 1, 'REQ-CARD-16 still fails a card that names package.json');
+  assert.equal(named.stderr.match(/package\.json/g).length, 1, `package.json is reported once: ${named.stderr}`);
+});
+
+test('REQ-CARD-21 check-card names a runner file the base commands run, and no package.json a repo lacks', () => {
+  const { dir } = fixtureRepo();
+  commit(
+    dir,
+    {
+      'package.json': JSON.stringify({ type: 'module', scripts: { test: 'node scripts/run-tests.js' } }),
+      'scripts/run-tests.js': 'export {};\n',
+      'keel.json': JSON.stringify({ testCommand: 'npm test' }),
+    },
+    'runner',
+  );
+  const body = '- REQ-1: When the test script runs, it shall list each file.';
+  const r = keel(['check-card', cardFile(card('src/add.js', body)), '--repo', dir, '--base', 'HEAD']);
+  assert.ok(r.stderr.includes('; package.json is locked'), r.stderr);
+  assert.ok(r.stderr.includes('; scripts/run-tests.js is locked'), r.stderr);
+
+  const bare = tmp('keel-bare-');
+  spawnSync('git', ['init', '-q', '-b', 'main', bare]);
+  for (const kv of ['user.email=test@example.com', 'user.name=test', 'commit.gpgsign=false'])
+    spawnSync('git', ['-C', bare, 'config', ...kv.split('=')]);
+  commit(bare, { 'app/calc.py': 'x = 1\n' }, 'no package.json');
+  const none = keel(['check-card', cardFile(card('app/calc.py', body)), '--repo', bare, '--base', 'HEAD']);
+  assert.equal(none.status, 0, none.stderr);
+  assert.doesNotMatch(none.stderr, /warning/, 'no locked runner config to name');
+});
+
+test('REQ-CARD-22 a clean card prints the same output as before', () => {
+  const { dir, base } = fixtureRepo();
+  const pass = keel(['check-card', cardFile(card('src/add.js, test/fix.test.js (new)')), '--repo', dir, '--base', 'HEAD']);
+  assert.equal(pass.status, 0);
+  assert.equal(pass.stderr, `keel: check-card BUI-9: pass (every exact path is on base ${base.slice(0, 12)} or marked new)\n`);
+  const fail = keel(['check-card', cardFile(card('src/add.js, lib/gone.js')), '--repo', dir, '--base', 'HEAD']);
+  assert.equal(fail.status, 1);
+  assert.equal(
+    fail.stderr,
+    `keel: check-card BUI-9: lib/gone.js is not on base ${base.slice(0, 12)}; if the card creates it, mark it \`lib/gone.js (new)\` in paths; else merge its dependency first or fix the path\n`,
+  );
+});
+
+test('REQ-CARD-21 check-card names a runner file in its own letter case', () => {
+  const { dir } = fixtureRepo();
+  commit(
+    dir,
+    {
+      'package.json': JSON.stringify({ type: 'module', scripts: { test: 'node scripts/RunTests.js' } }),
+      'scripts/RunTests.js': 'export {};\n',
+      'keel.json': JSON.stringify({ testCommand: 'npm test' }),
+    },
+    'runner in capitals',
+  );
+  const body = '- REQ-1: When the test script runs, it shall list each file.';
+  const r = keel(['check-card', cardFile(card('src/add.js', body)), '--repo', dir, '--base', 'HEAD']);
+  assert.ok(r.stderr.includes('; scripts/RunTests.js is locked (scripts or runner)'), r.stderr);
+  assert.doesNotMatch(r.stderr, /scripts\/runtests\.js/, 'the folded name is not shown');
+  const allowed = card('src/add.js', body).replace('paths:', 'allowEdits: package.json, scripts/RunTests.js\npaths:');
+  assert.doesNotMatch(keel(['check-card', cardFile(allowed), '--repo', dir, '--base', 'HEAD']).stderr, /warning/);
+});
+
+test('REQ-CARD-22 a card with no exact path does not read keel.json for its warnings', () => {
+  const { dir } = fixtureRepo();
+  const base = commit(dir, { 'keel.json': '{ not json' }, 'broken policy').trim();
+  const r = keel(['check-card', cardFile(card('src/**').replace('kind: bug', 'kind: chore')), '--repo', dir, '--base', 'HEAD']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, `keel: check-card BUI-9: pass (every exact path is on base ${base.slice(0, 12)} or marked new)\n`);
 });
