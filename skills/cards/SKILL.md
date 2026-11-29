@@ -60,10 +60,15 @@ issues; `keel poll` (nightly, or `keel poll --issue <ID> --merge`) builds them.
 
    Keep `Root cause` and `Prevention` as headings: a `Word:` line above the first heading is read as a card header.
 
-   After filing each card, run `keel check-card <ID>` in the repo and fix the card until it passes (exit 0). It
-   parses the card as `keel poll` does and lists each exact `paths` file that is not on the base and not marked new;
-   mark a file the card creates `<path> (new)`. A card that fails it is deferred or skipped by `keel poll`, a night
-   later (32 deferrals across 17 issues by 2026-11-07, BUI-1889).
+   Before filing each card, run `keel check-card <card.md>` in the repo on the draft (and `keel check-card <ID>` once
+   it is filed) and fix the card until it passes (exit 0). It parses the card as `keel poll` does and lists each exact
+   `paths` file that is not on the base and not marked new; mark a file the card creates `<path> (new)`. A card that
+   fails it is deferred or skipped by `keel poll`, a night later (32 deferrals across 17 issues by 2026-11-07,
+   BUI-1889). Then fix or explain every warning: a `warning:` line names a locked file the fix likely needs in
+   `allowEdits`, an existing test that imports a source file in `paths`, or `package.json` (or a runner file) when the
+   requirements mention a script, CI, build or test command. Add the file to `allowEdits`, split the card, or say in
+   the card why the fix leaves the file unchanged. Warnings do not change the exit code, but a missed one costs a full
+   gate round (BUI-2252).
 
    A card that only adds tests for existing behavior sets `kind: chore` in its `keel` block (such tests pass on the
    base, so a bug or feature card can never pass red proof) and says "put the new tests in a new test file": existing
