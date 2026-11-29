@@ -21,7 +21,7 @@ import { readPlan, savePlan } from '../src/plan.js';
 import { spendFile, windowLine, windowLines, windowUse } from '../src/window.js';
 import { writeProposedConfig } from '../src/init.js';
 import { writePostDeployWorkflow } from '../src/post-deploy.js';
-import { formatReport, readJsonl, readLedger, report, stateDir } from '../src/ledger.js';
+import { formatReport, ledgerNotice, readJsonl, readLedger, report, stateDir } from '../src/ledger.js';
 import { GATE_CONTEXT, gateState, postGateStatus } from '../src/status.js';
 import { cardLease, describeConflicts, overlapWarnings } from '../src/lease.js';
 import { linearHttpClient } from '../src/linear-http.js';
@@ -307,6 +307,8 @@ if (values.version && command) {
       const issues = () => linearHttpClient().listIssues(resolveProject(values.project, loadConfig(repo, base), repo));
       process.exitCode = await checkCard({ repo, base, target: arg, issues, log, isFile: existsSync });
     } else if (command === 'doctor') {
+      const notice = ledgerNotice(); // REQ-REPORT-1..3: first, so old data on a second Mac is never read as current
+      if (notice) log(notice);
       const base = values.base ?? 'HEAD';
       const rows = doctor({ repo, base, config: loadConfig(repo, base) });
       for (const r of rows) {
@@ -386,6 +388,8 @@ if (values.version && command) {
         log(`removed: ${w.path}`);
       }
     } else if (command === 'report') {
+      const notice = ledgerNotice(); // REQ-REPORT-1..3: before any view, so a stale ledger is never read as current
+      if (notice) process.stdout.write(`keel: ${notice}\n`);
       // With --value every line uses one window, --days N or 30 (REQ-LED-19); without it the summary is all-time.
       const windowDays = values.days === undefined ? 30 : Number(values.days);
       if (values.days !== undefined && !/^[1-9][0-9]*$/.test(values.days)) throw new UsageError('--days must be a positive integer');
