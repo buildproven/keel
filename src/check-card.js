@@ -7,6 +7,7 @@ import { stateDir } from './ledger.js';
 import { gateCommands, runnerFiles } from './gate.js';
 import { fold, locksAny, matchesAny } from './scan.js';
 import { GLOB_CHAR, cardFromIssue, exactPaths, markedNew } from './linear.js';
+import { LinearKeyError } from './linear-http.js';
 import { UsageError } from './usage.js';
 
 /** An argument that looks like a Linear issue ID (REQ-CLI-8, REQ-CARD-7). */
@@ -326,7 +327,8 @@ export async function checkCard({ repo, base, target, issues, log, isFile = () =
   try {
     card = ISSUE_ID.test(target) && !isFile(target) ? await issueCard(target, issues) : readCard(target);
   } catch (e) {
-    if (!(e instanceof CardError)) throw e;
+    // REQ-CLI-19: a missing Linear key is not a bad card; it stops the command (one line, exit 2) like `gate --card`.
+    if (!(e instanceof CardError) || e instanceof LinearKeyError) throw e;
     log(e.message); // REQ-CARD-9: the parser's message, before any git read
     return 1;
   }
