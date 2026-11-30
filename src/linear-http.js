@@ -1,4 +1,12 @@
+import { CardError } from './config.js';
 import { LINEAR_KEY_NAMES, linearKey } from './env.js';
+
+/**
+ * No Linear key is set (REQ-CLI-19). A CardError, so `bin/keel.js` prints its one-line message and exits 2 with no stack
+ * trace, as for a bad card: the key is input to the command, not a fault in Keel. It lives here, not in `src/env.js`,
+ * which must load with only the `node:fs` functions it uses (the REQ-RUN-40 tests mock `node:fs`).
+ */
+export class LinearKeyError extends CardError {}
 
 /** Where a follow-up goes (REQ-LINEAR-22): its source issue's team and project, else the named project and its team. */
 async function home(apiKey, sourceId, project) {
@@ -120,7 +128,7 @@ export function linearHttpClient() {
   const key = () => {
     const found = linearKey(process.env);
     if (!found) {
-      throw new Error(
+      throw new LinearKeyError(
         `${LINEAR_KEY_NAMES.map((n) => `${n} is not set`).join(' and ')}; keel poll needs a Linear personal API key in one of them`,
       );
     }
@@ -128,6 +136,9 @@ export function linearHttpClient() {
   };
 
   return {
+    // REQ-CLI-20: Linear applies the key's team access to this query. The response cannot reveal teams the key cannot
+    // access, so consumers must treat the issue count as a lower bound unless they know the key reaches every team.
+    capacityScope: 'api-key-accessible',
     async listIssues(project, { closedWithinDays, stateTypes } = {}) {
       const apiKey = key();
       const open = { state: { type: stateTypes ? { in: stateTypes } : { nin: ['completed', 'canceled'] } } };
@@ -160,7 +171,11 @@ export function linearHttpClient() {
           .map((r) => r.issue.identifier),
       }));
     },
-    /** Unarchived issues in the workspace (the query leaves archived ones out) and each team's auto-archive period (REQ-CLI-16). */
+    /**
+     * Unarchived issues in the workspace (the query leaves archived ones out) and each team's auto-archive period
+     * (REQ-CLI-16). The count covers only issues the key can access; `capacityScope` makes that limit visible to the
+     * doctor because the response cannot identify inaccessible teams (REQ-CLI-20).
+     */
     async capacity() {
       const apiKey = key();
       let open = 0;

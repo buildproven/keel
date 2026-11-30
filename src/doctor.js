@@ -141,7 +141,7 @@ const LINEAR_WARN_AT = 200;
  * Doctor lines for the Linear workspace's room for new issues (REQ-CLI-16): `open` unarchived issues against
  * LINEAR_ISSUE_LIMIT (WARN from 200, FAIL at the limit), and each team's auto-archive period in months (WARN above 1).
  */
-export function linearCapacity({ open, teams }) {
+export function linearCapacity({ open, teams, capacityScope }) {
   const count = `linear ${open} of ${LINEAR_ISSUE_LIMIT} unarchived issues`;
   const rows = [
     open >= LINEAR_ISSUE_LIMIT
@@ -150,6 +150,12 @@ export function linearCapacity({ open, teams }) {
         ? { level: 'WARN', text: `${count}: archive closed issues before Linear refuses new ones at ${LINEAR_ISSUE_LIMIT}` }
         : { level: 'INFO', text: count },
   ];
+  // REQ-CLI-20: the API cannot name teams hidden from a limited key, so every count from that API is a lower bound.
+  if (capacityScope === 'api-key-accessible')
+    rows.push({
+      level: 'WARN',
+      text: `linear ${open} is a lower bound: it includes only issues this API key can access; use a key with access to every team to check the workspace limit`,
+    });
   for (const t of teams) {
     const after = `linear team ${t.key} auto-archives closed issues after ${t.autoArchivePeriod} month${t.autoArchivePeriod === 1 ? '' : 's'}`;
     rows.push(
@@ -173,7 +179,8 @@ export async function linearDoctor({ env, client, log }) {
   log(`INFO linear key from ${found.name}`);
   let usage;
   try {
-    usage = await client().capacity();
+    const api = client();
+    usage = { ...(await api.capacity()), capacityScope: api.capacityScope };
   } catch (e) {
     log(`WARN linear capacity unknown: ${e.message}`);
     return false;
