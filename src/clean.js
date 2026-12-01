@@ -49,6 +49,38 @@ const ownBranch = (path, branch) =>
   branch?.startsWith('keel/') === true && new RegExp(`-[0-9a-f]{8}-${escapeRe(branch.slice(5))}$`).test(basename(path));
 export const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+/**
+ * The commits of keel/ `branch` that no other branch outside keel/* and no remote-tracking ref holds (`only`: the work
+ * that exists only there), as { hash, subject, body }, and those of them that are not Keel's leftovers commits for card
+ * `id` (`foreign`). The one rule for "holds only Keel's work" that the cleanup (REQ-CLEAN-3) and a retry of the card
+ * (REQ-RUN-48) share.
+ */
+export function onlyKeelWork(repo, branch, id) {
+  const out = git(
+    ['log', '--format=%h%x00%s%x00%b%x01', `refs/heads/${branch}`, '--not', '--exclude=keel/*', '--branches', '--remotes'],
+    repo,
+  );
+  const only = out
+    .split('\x01')
+    .map((r) => r.replace(/^\n/, ''))
+    .filter(Boolean)
+    .map((r) => {
+      const [hash, subject, body = ''] = r.split('\0');
+      return { hash, subject, body };
+    });
+  return { only, foreign: only.filter((c) => !isLeftoversCommit(id, c)) };
+}
+
+/**
+ * Whether a commit is one Keel made for card `id`'s leftovers (REQ-CLEAN-3): the old subject `chore(<id>): keel attempt
+ * <n> leftovers`, or `<fix|feat|chore>(<id>): <title>` with the body line `keel attempt <n> leftovers`.
+ */
+export function isLeftoversCommit(id, { subject, body }) {
+  const who = escapeRe(id);
+  if (new RegExp(`^chore\\(${who}\\): keel attempt \\d+ leftovers$`).test(subject)) return true;
+  return new RegExp(`^(?:fix|feat|chore)\\(${who}\\): .`).test(subject) && /^keel attempt \d+ leftovers$/m.test(body);
+}
+
 /** The keel/ branch a worktree should be on, for messages: the card id is the part of its name after the repo key. */
 export const expectedBranch = (path) => `keel/${basename(path).replace(/^.*?-[0-9a-f]{6,}-/, '')}`;
 

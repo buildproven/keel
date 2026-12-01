@@ -15,8 +15,8 @@ import {
   shell,
   staticStage,
 } from './gate.js';
-import { isLeftoversCommit, leftoversMessage, onlyCommits } from './autoclean.js';
-import { removeParkedWorktree } from './clean.js';
+import { leftoversMessage } from './autoclean.js';
+import { onlyKeelWork, removeParkedWorktree } from './clean.js';
 import { mergeReadiness } from './doctor.js';
 import { GATE_CONTEXT, postGateStatus } from './status.js';
 import { appendAttempt, readLedger, stateDir } from './ledger.js';
@@ -1104,7 +1104,7 @@ function replaceableKept({ repo, card, branch, wt }) {
   const lastBuild = rows.findLast((r) => !r.role);
   // A held-out-author or other role row is enough evidence of the earlier run, but must not hide a pending-review build.
   if (!rows.length || lastBuild?.pendingReview || !onBranch(wt, branch) || isDirty(wt)) return false;
-  return onlyCommits(repo, `refs/heads/${branch}`).every((c) => isLeftoversCommit(card.id, c));
+  return onlyKeelWork(repo, branch, card.id).foreign.length === 0;
 }
 
 /** Stops that happen before the worker produced anything (REQ-RUN-51). */
