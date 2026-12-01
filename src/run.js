@@ -1120,6 +1120,31 @@ function holdsNoWork({ repo, wt, branch, baseSha }) {
   return tip !== '' && exec('git', ['merge-base', '--is-ancestor', tip, baseSha], repo).status === 0;
 }
 
+/**
+ * A `keel/<card id>` branch an earlier run left without a worktree (autoclean removed it) would make
+ * `git worktree add -b` fail. Keep its commits under `<branch>-prev-<short sha>` so the run builds from base (REQ-RUN-90).
+ * A branch another worktree has checked out is someone's work in progress: the run stops and names it.
+ */
+function keepEarlierBranch({ repo, branch, log }) {
+  const tip = exec('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], repo).stdout.trim();
+  if (!tip) return;
+  git(['worktree', 'prune'], repo); // a worktree whose directory is gone is only a record, and holds no branch
+  const holder = git(['worktree', 'list', '--porcelain'], repo)
+    .split('\n\n')
+    .find((entry) => entry.split('\n').includes(`branch refs/heads/${branch}`));
+  if (holder) {
+    const path = holder.split('\n')[0].replace(/^worktree /, '');
+    throw new Error(`branch ${branch} is checked out in ${path} — inspect it, then: git worktree remove ${path}`);
+  }
+  const short = git(['rev-parse', '--short', tip], repo).trim();
+  const kept = `${branch}-prev-${short}`;
+  const keptTip = exec('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${kept}`], repo).stdout.trim();
+  // A name already at this tip holds the same commits: drop the duplicate; a name at another commit makes git refuse.
+  if (keptTip === tip) git(['branch', '-D', branch], repo);
+  else git(['branch', '-m', branch, kept], repo);
+  log(`kept earlier branch ${branch} as ${kept}`);
+}
+
 function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, merge, reserved, log }) {
   const hash = cardHash(card);
   let kept = keptHead({ repo, card, config, baseSha, branch, wt });
@@ -1161,6 +1186,7 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
       log(`removed empty worktree ${wt} of an earlier stopped run`);
     }
     if (existsSync(wt)) throw new Error(`worktree exists: ${wt} — inspect it, then: git worktree remove --force ${wt}`);
+    keepEarlierBranch({ repo, branch, log });
     git(['worktree', 'add', '--quiet', '-b', branch, wt, baseSha], repo);
   }
   excludeShared(repo, linkedDirs(config));
