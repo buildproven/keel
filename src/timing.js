@@ -51,6 +51,8 @@ function untargetedReason(results) {
   if (!row || row.targeted) return null;
   if (row.unseen?.length)
     return `the suite output names no new test file (${row.unseen.join(', ')}) and no node --test glob of testCommand matches it, so the red proof ran the whole suite on base; make the runner print file names, or name the files in a node --test glob`;
+  if (row.skipped?.length)
+    return `testFilesCommand passed on head but did not run ${row.skipped.join(', ')} (its output names the other new test files), so the red proof ran the whole suite on base; make the files command run every file it is given (check the runner's include and exclude)`;
   return 'testFilesCommand failed on head for the new test files, so the red proof ran the whole suite on base; check that it runs them';
 }
 
