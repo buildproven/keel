@@ -697,13 +697,17 @@ function candidateStages(ctx) {
       const globs = commandTestGlobs(existsSync(pkg) ? readFileSync(pkg, 'utf8') : null, [config.testCommand]);
       const unseen = proof.filter((p) => !namesPath(suiteOut, p, dir) && !matchesAny(p, globs));
       const r = proof.length && !unseen.length ? shell(filesCommand(config, proof), dir, config) : null; // no retry: a flaky files command is not trusted on base
-      ctx.targeted = r?.code === 0;
+      // REQ-GATE-78: a runner that names the files it runs, but not every proof file, filtered some out (vitest's include).
+      const named = r?.code === 0 ? proof.filter((p) => namesPath(r.out, p, dir)) : [];
+      const skipped = named.length ? proof.filter((p) => !named.includes(p)) : [];
+      ctx.targeted = r?.code === 0 && !skipped.length;
       results.push({
         name: 'targeted-on-head',
         pass: true,
         problems: [],
         targeted: ctx.targeted,
         ...(unseen.length ? { unseen } : {}),
+        ...(skipped.length ? { skipped } : {}),
         ...(r?.code ? { output: tail(r.out) } : {}),
       });
     }
