@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { escapeRe, expectedBranch, listParkedWorktrees, removeParkedWorktree } from './clean.js';
+import { escapeRe, expectedBranch, listParkedWorktrees, onlyKeelWork, removeParkedWorktree } from './clean.js';
 import { loadConfig } from './config.js';
 import { findDefaultBase, policyRef } from './defaults.js';
 import { exec, git, makeRemovable } from './git.js';
@@ -30,31 +30,8 @@ export function leftoversMessage(card, attempt) {
   return `${prefix}${shown}\n\nkeel attempt ${attempt} leftovers\n`;
 }
 
-/**
- * The commits of `ref` that no other branch outside keel/* and no remote-tracking ref holds, as { hash, subject, body }:
- * the work that exists only in a parked worktree (REQ-CLEAN-3).
- */
-export function onlyCommits(repo, ref) {
-  const out = git(['log', '--format=%h%x00%s%x00%b%x01', ref, '--not', '--exclude=keel/*', '--branches', '--remotes'], repo);
-  return out
-    .split('\x01')
-    .map((r) => r.replace(/^\n/, ''))
-    .filter(Boolean)
-    .map((r) => {
-      const [hash, subject, body = ''] = r.split('\0');
-      return { hash, subject, body };
-    });
-}
-
-/**
- * Whether a commit is one Keel made for card `id`'s leftovers (REQ-CLEAN-3): the old subject `chore(<id>): keel attempt
- * <n> leftovers`, or `<fix|feat|chore>(<id>): <title>` with the body line `keel attempt <n> leftovers`.
- */
-export function isLeftoversCommit(id, { subject, body }) {
-  const who = escapeRe(id);
-  if (new RegExp(`^chore\\(${who}\\): keel attempt \\d+ leftovers$`).test(subject)) return true;
-  return new RegExp(`^(?:fix|feat|chore)\\(${who}\\): .`).test(subject) && /^keel attempt \d+ leftovers$/m.test(body);
-}
+/** Whether a commit is a leftovers commit of a card (REQ-CLEAN-3); its rule lives in clean.js with the one that uses it. */
+export { isLeftoversCommit } from './clean.js';
 
 const HOUR = 3600 * 1000;
 const DAY = 24 * HOUR;
@@ -62,9 +39,10 @@ const DAY = 24 * HOUR;
 const sameDir = (a, real) => a === real || (existsSync(a) && realpathSync(a) === real);
 
 /**
- * The automatic cleanup (REQ-CLEAN-3..5), run before each `keel poll` pass and each `keel run`: remove every parked
- * worktree that is safe and finished, report once each one that is not safe, and remove gate checkouts no live process
- * owns. Returns { removed, kept, checkouts }.
+ * The automatic cleanup (REQ-CLEAN-3..5, 9), run before each `keel poll` pass and each `keel run`: remove every parked
+ * worktree that is safe and finished, report once each one that is not safe, delete keel/ branches with no worktree
+ * whose work is in the default branch, and remove gate checkouts no live process owns. Returns { removed, kept,
+ * branches, checkouts }.
  */
 export function autoClean({ log = () => {}, now = Date.now(), tmpRoot = tmpdir() } = {}) {
   const reported = readReported(log);
@@ -73,7 +51,8 @@ export function autoClean({ log = () => {}, now = Date.now(), tmpRoot = tmpdir()
   const kept = [];
   const rows = readLedger();
   const keepDays = new Map(); // repo → days, or an Error when its keel.json cannot be read
-  for (const w of listParkedWorktrees()) {
+  const parked = listParkedWorktrees();
+  for (const w of parked) {
     let verdict;
     try {
       verdict = judge(w, { rows, now, keepDays });
@@ -91,9 +70,15 @@ export function autoClean({ log = () => {}, now = Date.now(), tmpRoot = tmpdir()
     seen[w.path] = verdict.keep;
     if (reported[w.path] !== verdict.keep) log(`kept ${w.path}: ${verdict.keep}`);
   }
+  const report = (key, reason) => {
+    seen[key] = reason;
+    if (reported[key] !== reason) log(`kept ${key}: ${reason}`);
+  };
+  const repos = [...parked.map((w) => w.repo), ...rows.map((r) => r.repo).filter(Boolean)];
+  const branches = removeMergedBranches(repos, { log, report });
   writeReported(seen);
   const checkouts = removeDeadCheckouts({ tmpRoot, now, log });
-  return { removed, kept, checkouts };
+  return { removed, kept, branches, checkouts };
 }
 
 /**
@@ -109,8 +94,7 @@ function judge(w, { rows, now, keepDays }) {
   const id = w.branch.slice('keel/'.length);
   const ref = `refs/heads/${w.branch}`;
   // Commits no other branch outside keel/* and no remote-tracking ref holds: they exist only in this worktree.
-  const only = onlyCommits(w.repo, ref);
-  const foreign = only.filter((c) => !isLeftoversCommit(id, c));
+  const { only, foreign } = onlyKeelWork(w.repo, w.branch, id);
   if (foreign.length) {
     return {
       keep: `commits only there that Keel did not make: ${foreign
@@ -159,6 +143,77 @@ function inDefaultBranch(repo, ref) {
     repo,
   ).trim();
   return git(['cherry', base, squashed], repo).startsWith('-');
+}
+
+/**
+ * Delete each keel/ branch that no worktree has checked out and whose work is in its repo's default branch (REQ-CLEAN-9):
+ * a branch the cleanup kept as not merged (REQ-CLEAN-3) goes once its train reaches the default branch. `repos` are the
+ * repos of parked worktrees and of ledger rows, each visited once; a path that is gone or no git repo has no branch to
+ * delete. A branch whose card lock a live run or gate holds stays: the run may be about to check it out. A git error
+ * keeps the branch and is reported once (REQ-CLEAN-4). Returns the deleted branches as `<repo>: <branch>`.
+ */
+function removeMergedBranches(repos, { log, report }) {
+  const deleted = [];
+  const visited = new Set();
+  for (const dir of new Set(repos)) {
+    // One spawn per distinct path, not per ledger row; two paths of one repo meet at its git dir below.
+    if (!existsSync(dir)) continue; // a repo since moved or deleted: nothing to delete there
+    const common = exec('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], dir);
+    if (common.status !== 0) continue; // not a git repo (any more): no branch to delete
+    const key = realpathSync(common.stdout.trim());
+    if (visited.has(key)) continue;
+    visited.add(key);
+    let refs;
+    let checkedOut;
+    try {
+      refs = git(['for-each-ref', '--format=%(objectname) %(refname)', 'refs/heads/keel/'], dir).split('\n').filter(Boolean);
+      checkedOut = new Set(
+        git(['worktree', 'list', '--porcelain'], dir)
+          .split('\n')
+          .filter((l) => l.startsWith('branch '))
+          .map((l) => l.slice('branch '.length)),
+      );
+    } catch (e) {
+      report(dir, `branch cleanup failed: ${e.message.split('\n')[0]}`); // REQ-CLEAN-4
+      continue;
+    }
+    for (const line of refs) {
+      const [sha, ref] = line.split(' ');
+      if (checkedOut.has(ref)) continue; // a worktree's branch is judged with its worktree (REQ-CLEAN-3)
+      const branch = ref.slice('refs/heads/'.length);
+      try {
+        if (cardLockHeld(branch.slice('keel/'.length))) continue;
+        if (!inDefaultBranch(dir, ref)) continue;
+        git(['update-ref', '-d', ref, sha], dir); // only at the tip judged: a branch moved meanwhile is not deleted
+      } catch (e) {
+        report(`${branch} in ${dir}`, `cleanup failed: ${e.message.split('\n')[0]}`); // REQ-CLEAN-4
+        continue;
+      }
+      deleted.push(`${dir}: ${branch}`);
+      log(`deleted branch ${branch} in ${dir} (merged into the default branch)`);
+    }
+  }
+  return deleted;
+}
+
+/**
+ * Whether a live run or gate holds the lock of card `id` in any repo (REQ-RUN-10, REQ-CLEAN-7): its lock is
+ * `<stateDir>/locks/<repo>-<8-hex key>-<id>`, with entries `<lock>.run-…` and `<lock>.gate-…`.
+ */
+function cardLockHeld(id) {
+  const dir = join(stateDir(), 'locks');
+  let names;
+  try {
+    names = readdirSync(dir);
+  } catch (e) {
+    if (e.code === 'ENOENT') return false; // no locks dir yet: no run holds anything
+    throw e;
+  }
+  const lockOf = new RegExp(`^(.+-[0-9a-f]{8}-${escapeRe(id)})(?:\\.(?:run|gate)-.*)?$`);
+  return names.some((n) => {
+    const m = lockOf.exec(n);
+    return m !== null && runLockHeld(join(dir, m[1]));
+  });
 }
 
 const reportedFile = () => join(stateDir(), 'cleanup-kept.json');
