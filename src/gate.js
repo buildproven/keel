@@ -654,75 +654,120 @@ function testStepResult(name, r, { repo, head, receiptDir, config }, rule) {
 
 /** One `keel gate` output line per stage. */
 export const stageLine = (r) =>
-  `${r.pass ? 'PASS' : 'FAIL'} ${r.name}${r.flaky ? ' (flaky: failed once, passed on retry)' : ''}${r.baseRedFixed ? ` (base-red-fixed: ${r.baseRedFixed.join(', ')})` : ''}${r.fallback ? ` (fallback reviewer ${r.reviewer}; ${r.fallback.from} ${r.fallback.status})` : ''}${r.effort ? ` (re-review of a small doc change: effort ${r.effort})` : ''}${r.unavailable?.length ? ` (out: ${r.unavailable.map(outLine).join('; ')})` : ''}${r.unparsed?.length ? ` (unparsed: ${r.unparsed.join('; ')})` : ''}${r.problems.length ? ` ${JSON.stringify(r.problems)}` : ''}`;
+  `${r.pass ? 'PASS' : 'FAIL'} ${r.name}${r.flaky ? ' (flaky: failed once, passed on retry)' : ''}${r.flakyRetry ? ` (load-flaky-retried: ${r.flakyRetry.files.join(', ')} failed in the full run, passed alone and on one more full run)` : ''}${r.baseRedFixed ? ` (base-red-fixed: ${r.baseRedFixed.join(', ')})` : ''}${r.fallback ? ` (fallback reviewer ${r.reviewer}; ${r.fallback.from} ${r.fallback.status})` : ''}${r.effort ? ` (re-review of a small doc change: effort ${r.effort})` : ''}${r.unavailable?.length ? ` (out: ${r.unavailable.map(outLine).join('; ')})` : ''}${r.unparsed?.length ? ` (unparsed: ${r.unparsed.join('; ')})` : ''}${r.problems.length ? ` ${JSON.stringify(r.problems)}` : ''}`;
 
 /** Checks and the regression tests run on a fresh checkout of head, never on worker leftovers (REQ-GATE-1, -3, -13, -14). */
 function candidateStages(ctx) {
-  const { head, card, config } = ctx;
+  const { card, config } = ctx;
   // Names come from the card, commands only from base keel.json (REQ-GATE-15): card text never reaches a shell.
   const unknown = card.acceptance.filter((name) => !Object.hasOwn(config.acceptance, name));
   if (unknown.length) return [fail('acceptance', 'unknown-acceptance', { names: unknown })];
-  let failedTest = null; // the head test step that failed as a real test failure, to classify on base (REQ-GATE-77)
-  /** The test step's result; on failure it names the test files the output shows failing (REQ-GATE-77). */
-  const testStep = (name, r, dir, rule) => {
-    const result = testStepResult(name, r, ctx, rule);
-    if (r.code === 0) return result;
-    const failed = { ...result, files: testFilesAt(ctx, head).filter((p) => failsIn(r.out, p, dir)) };
-    if (!inconclusive(r)) failedTest = failed;
-    return failed;
-  };
+  const failed = { test: null }; // the head test step that failed as a real test failure, to classify on base (REQ-GATE-77)
   const results = ctx.onHead((dir, { installed, ms }) => {
     if (installed) return [installFailed('install', installed)];
-    const results = config.install ? [{ name: 'install', pass: true, problems: [], ms }] : [];
-    let suiteOut = ''; // what the whole suite printed on head (REQ-GATE-33)
-    for (const [name, command] of Object.entries(config.checks)) {
-      const r = runHead(command, dir, ctx);
-      if (command === config.testCommand) suiteOut = r.out;
-      results.push(command === config.testCommand ? testStep(name, r, dir) : headResult(name, r));
-      if (r.code !== 0) break;
-    }
-    const testedByChecks = Object.values(config.checks).includes(config.testCommand);
-    if (results.every((r) => r.pass) && needsProof(card) && !testedByChecks) {
-      const r = runHead(config.testCommand, dir, ctx);
-      suiteOut = r.out;
-      results.push(testStep('regression-on-head', r, dir, 'regression-fails-on-head'));
-    }
-    // The red proof runs only the new files on base (REQ-GATE-33) when two things hold on head: testCommand (and CI)
-    // really runs each new file, because the whole suite's output names it or a `node --test` glob of testCommand or the
-    // package.json scripts it runs matches it; and the files command passes, so a runner that cannot take these files
-    // fails here, not as a false "fails on base". Otherwise the red proof runs the whole suite.
-    if (results.every((r) => r.pass) && needsProof(card) && config.testFilesCommand) {
-      const proof = proofFiles(ctx);
-      const pkg = join(dir, 'package.json');
-      const globs = commandTestGlobs(existsSync(pkg) ? readFileSync(pkg, 'utf8') : null, [config.testCommand]);
-      const unseen = proof.filter((p) => !namesPath(suiteOut, p, dir) && !matchesAny(p, globs));
-      const r = proof.length && !unseen.length ? shell(filesCommand(config, proof), dir, config) : null; // no retry: a flaky files command is not trusted on base
-      // REQ-GATE-78: a runner that names the files it runs, but not every proof file, filtered some out (vitest's include).
-      const named = r?.code === 0 ? proof.filter((p) => namesPath(r.out, p, dir)) : [];
-      const skipped = named.length ? proof.filter((p) => !named.includes(p)) : [];
-      ctx.targeted = r?.code === 0 && !skipped.length;
-      results.push({
-        name: 'targeted-on-head',
-        pass: true,
-        problems: [],
-        targeted: ctx.targeted,
-        ...(unseen.length ? { unseen } : {}),
-        ...(skipped.length ? { skipped } : {}),
-        ...(r?.code ? { output: tail(r.out) } : {}),
-      });
-    }
-    for (const name of results.every((r) => r.pass) ? card.acceptance : []) {
-      const r = runHead(config.acceptance[name], dir, ctx);
-      results.push(headResult(`acceptance:${name}`, r));
-      if (r.code !== 0) break;
-    }
-    if (revParse('HEAD', dir) !== head || trackedContentDirty(dir)) results.push(fail('integrity', 'candidate-mutated-by-checks'));
-    return results;
+    return headSteps(ctx, dir, config.install ? [{ name: 'install', pass: true, problems: [], ms }] : [], failed);
   });
   // Outside the head callback, so the two shared checkouts are never held together.
-  const rule = failedTest ? testFailureClass(ctx, failedTest.files) : null;
-  if (rule) failedTest.problems = [...failedTest.problems, { rule, files: failedTest.files }];
+  const test = failed.test;
+  const rule = test ? testFailureClass(ctx, test.files) : null;
+  if (rule) test.problems = [...test.problems, { rule, files: test.files }];
+  return rule === 'test-load-flaky' ? retryLoadFlaky(ctx, results, test) : results;
+}
+
+/**
+ * The head stages, pushed to `results`: the configured checks, the regression run, the targeted-on-head row, the card's
+ * acceptance commands, and the integrity check. With `resume`, they start after the step named `resume.after`, whose
+ * passing output is `resume.out` (REQ-GATE-80). A test step that fails as a real test failure is kept in `failed.test`,
+ * so the caller can classify it on base (REQ-GATE-77).
+ */
+function headSteps(ctx, dir, results, failed, resume = null) {
+  const { head, card, config } = ctx;
+  /** The test step's result; on failure it names the test files the output shows failing (REQ-GATE-77). */
+  const testStep = (name, r, rule) => {
+    const result = testStepResult(name, r, ctx, rule);
+    if (r.code === 0) return result;
+    const step = { ...result, files: testFilesAt(ctx, head).filter((p) => failsIn(r.out, p, dir)) };
+    if (!inconclusive(r)) failed.test = step;
+    return step;
+  };
+  let suiteOut = resume?.out ?? ''; // what the whole suite printed on head (REQ-GATE-33)
+  // A resumed run skips every step up to the one it retried: a check, or regression-on-head, which follows every check.
+  let skip = Boolean(resume);
+  for (const [name, command] of Object.entries(config.checks)) {
+    if (skip) {
+      skip = name !== resume.after;
+      continue;
+    }
+    const r = runHead(command, dir, ctx);
+    if (command === config.testCommand) suiteOut = r.out;
+    results.push(command === config.testCommand ? testStep(name, r) : headResult(name, r));
+    if (r.code !== 0) break;
+  }
+  const testedByChecks = Object.values(config.checks).includes(config.testCommand);
+  if (!skip && results.every((r) => r.pass) && needsProof(card) && !testedByChecks) {
+    const r = runHead(config.testCommand, dir, ctx);
+    suiteOut = r.out;
+    results.push(testStep('regression-on-head', r, 'regression-fails-on-head'));
+  }
+  // The red proof runs only the new files on base (REQ-GATE-33) when two things hold on head: testCommand (and CI)
+  // really runs each new file, because the whole suite's output names it or a `node --test` glob of testCommand or the
+  // package.json scripts it runs matches it; and the files command passes, so a runner that cannot take these files
+  // fails here, not as a false "fails on base". Otherwise the red proof runs the whole suite.
+  if (results.every((r) => r.pass) && needsProof(card) && config.testFilesCommand) {
+    const proof = proofFiles(ctx);
+    const pkg = join(dir, 'package.json');
+    const globs = commandTestGlobs(existsSync(pkg) ? readFileSync(pkg, 'utf8') : null, [config.testCommand]);
+    const unseen = proof.filter((p) => !namesPath(suiteOut, p, dir) && !matchesAny(p, globs));
+    const r = proof.length && !unseen.length ? shell(filesCommand(config, proof), dir, config) : null; // no retry: a flaky files command is not trusted on base
+    // REQ-GATE-78: a runner that names the files it runs, but not every proof file, filtered some out (vitest's include).
+    const named = r?.code === 0 ? proof.filter((p) => namesPath(r.out, p, dir)) : [];
+    const skipped = named.length ? proof.filter((p) => !named.includes(p)) : [];
+    ctx.targeted = r?.code === 0 && !skipped.length;
+    results.push({
+      name: 'targeted-on-head',
+      pass: true,
+      problems: [],
+      targeted: ctx.targeted,
+      ...(unseen.length ? { unseen } : {}),
+      ...(skipped.length ? { skipped } : {}),
+      ...(r?.code ? { output: tail(r.out) } : {}),
+    });
+  }
+  for (const name of results.every((r) => r.pass) ? card.acceptance : []) {
+    const r = runHead(config.acceptance[name], dir, ctx);
+    results.push(headResult(`acceptance:${name}`, r));
+    if (r.code !== 0) break;
+  }
+  if (revParse('HEAD', dir) !== head || trackedContentDirty(dir)) results.push(fail('integrity', 'candidate-mutated-by-checks'));
   return results;
+}
+
+/**
+ * A head test step that failed only in the full run (`test-load-flaky`, REQ-GATE-77) gets one more `testCommand` run
+ * on head (REQ-GATE-80), never more, and only this class (REQ-GATE-81). When it exits 0, the step passes with
+ * `flakyRetry` naming the files that failed under load, keeps the first run's output, and the head stages after it run.
+ * Otherwise the results stay as they were. A gate that failed another head step too (integrity) gets no retry.
+ */
+function retryLoadFlaky(ctx, results, test) {
+  const { config } = ctx;
+  if (results.some((r) => !r.pass && r !== test)) return results;
+  const before = results.slice(0, results.indexOf(test));
+  const retried = ctx.onHead((dir, { installed }) => {
+    if (installed) return null;
+    // `onHead` resets its shared checkout before every use (REQ-GATE-58). Re-run the checks before the test so build
+    // output they made exists for the extra full run and for the later checks that resume in this same checkout.
+    for (const [name, command] of Object.entries(config.checks)) {
+      if (name === test.name) break;
+      if (runHead(command, dir, ctx).code !== 0) return null;
+    }
+    const r = shell(config.testCommand, dir, config);
+    if (r.code !== 0) return null;
+    const { files, ...step } = test;
+    const passed = { ...step, pass: true, problems: [], flakyRetry: { files } };
+    // A test step that fails after the resume is not classified again: one retry per gate (REQ-GATE-81).
+    return headSteps(ctx, dir, [...before, passed], { test: null }, { after: test.name, out: r.out });
+  });
+  return retried ?? results;
 }
 
 /** The test files (`testGlobs`) at `ref`. */

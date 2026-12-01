@@ -21,12 +21,14 @@ export function readReceipts(dir) {
 
 /**
  * The failure classes of one receipt: `<stage> <rule>` per rule of each failed stage, `<stage>` for a command stage
- * that only exited non-zero, and a review with no reviewer split by why each was out.
+ * that only exited non-zero, and a review with no reviewer split by why each was out. A test stage that passed only on
+ * the REQ-GATE-80 re-run is `<stage> load-flaky-retried`, passed gate or not (REQ-REPORT-9).
  */
 function classes(r) {
   const out = new Set();
   for (const s of r.results) {
-    if (!s || s.pass) continue;
+    if (s?.flakyRetry) out.add(`${s.name} load-flaky-retried`);
+    if (!s || s.pass || r.pass) continue;
     const rules = (s.problems ?? []).map((p) => p?.rule).filter(Boolean);
     if (!rules.length) out.add(s.name);
     for (const rule of rules) {
@@ -47,7 +49,7 @@ export function recurring(receipts, { days = RECUR_DAYS, now = new Date() } = {}
   const tally = new Map();
   for (const r of receipts) {
     const at = Date.parse(r.at);
-    if (r.pass || !(at > start - days * DAY && at <= end)) continue;
+    if (!(at > start - days * DAY && at <= end)) continue;
     const recent = at > start;
     for (const cls of classes(r)) {
       const t = tally.get(cls) ?? { cls, gates: 0, cards: new Set(), before: 0 };
