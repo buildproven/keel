@@ -151,8 +151,12 @@ export function buildPrompt(card, config, failure, commits = '', carried = '') {
     `If the card is already satisfied by the current code, change nothing: write to the file ${DONE_FILE} in the worktree root one short paragraph naming the commit ("commit <sha>") or PR ("PR #<n>") that satisfied it, and stop. If the card is impossible as written, or a test or check is defective, do not work around it: write the reason in one short paragraph to the file ${BLOCKED_FILE} in the worktree root and stop. To ask for a locked or out-of-scope file, follow the change-set rule above: every such file in one ${BLOCKED_FILE}, one \`allowEdits: <path>\` line each.`,
     // Found work is filed for the loop, not done here or lost (REQ-RUN-26).
     `For real work outside this card (a defect, a missing test, a needed change), do not do it: append one line per item to the file ${FOLLOWUP_FILE} in the worktree root, as <bug|feature|chore>: <title> — <why, with path:line>.`,
-    // Review findings are the most common gate failure; a self-review before the gate saves a cycle (REQ-RUN-43).
-    'Before you finish, review your diff as a hostile reviewer would: list the input edge cases, saved or legacy data, error and catch paths, and external API limits it touches. For each, confirm a test covers it (for a behavior change, a test that fails without your change), and fix any gap.',
+    // Review findings remain a common gate failure; trace the whole change before the gate, not only its local edge cases (REQ-RUN-43).
+    'Before you finish, re-read the card and your full diff, then review your diff as a hostile reviewer would.',
+    'Trace every card requirement to its implementation and a test.',
+    'Trace each changed input, output, field, interface, or shared value through its producers, adapters, and consumers. Check sibling implementations and preserve defaults and fallbacks.',
+    'Check that docs, config, generated artifacts, and saved or legacy data stay consistent.',
+    'List the input edge cases, error and catch paths, and external API limits the change touches. For each behavior or data path, confirm a test covers it (for a behavior change, a test that fails without your change). Remove unrelated changes and fix every gap.',
     // The gate runs the full checks; a worker re-running them too doubled wall time in pilot round 1 (REQ-RUN-15).
     `Before you finish, run only the checks that cover your change (the affected tests, lint or type checks on the files you changed). Do not run the full suite: the gate then runs: ${Object.values(config.checks).join(' ; ')}`,
     // Keel commits the worktree itself (REQ-RUN-7); a sandboxed worker cannot write a linked worktree's git dir (REQ-RUN-18).
