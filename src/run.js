@@ -25,6 +25,7 @@ import { spendFile } from './window.js';
 import { matchesAny, outOfScope } from './scan.js';
 import { addUsage, runWorker } from './workers.js';
 import { acquireRunLock, runLockHeld } from './run-lock.js';
+import { assertProjectPolicy, ProjectPolicyError } from './project-policy.js';
 
 const BLOCKED_FILE = 'KEEL_BLOCKED';
 const DONE_FILE = 'KEEL_DONE'; // the card is already satisfied (REQ-LINEAR-30)
@@ -1030,6 +1031,7 @@ export const issueStopNote = (result) => {
 
 /** Attempt loop: cheapest tier first, escalate on failure, stop on auth, exhausted quota, or a blocked card. */
 export function run({ repo, card, config, base = 'HEAD', pr = false, merge = false, reserved = new Map(), log = () => {} }) {
+  assertProjectPolicy(repo, 'start a direct run');
   const baseSha = revParse(base, repo);
   const baseBranch = base === 'HEAD' ? git(['symbolic-ref', '--short', 'HEAD'], repo).trim() : base.replace(/^origin\//, '');
   const branch = `keel/${card.id}`;
@@ -1509,15 +1511,25 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
         ? null
         : status && !status.ok
           ? { state: 'failed', reason: `${GATE_CONTEXT} status not posted: ${status.out.slice(-500)}` }
-          : mergePolicy({ wt, baseBranch, config, receipt, needsReview });
+          : (assertProjectPolicy(repo, 'authorize auto-merge'), mergePolicy({ wt, baseBranch, config, receipt, needsReview }));
       const prText = prBody({ card, receipt, tier: { index: tier, ...t }, attempt, cost: runCost });
       const body = prText + autoMergeLine(mergeState);
       const draft = needsReview && mergeState?.state !== 'auto' && !mergeState?.selfMerge;
-      const prResult = pushed && (pushed.ok ? openPr(wt, { branch, baseBranch, card, draft, body }) : pushed);
+      let prResult = pushed;
+      if (pushed?.ok) {
+        assertProjectPolicy(repo, 'open a pull request');
+        prResult = openPr(wt, { branch, baseBranch, card, draft, body });
+      }
       if (mergeState?.state === 'auto') {
-        mergeState = enableAutoMerge(wt, prResult, receipt.head);
+        try {
+          assertProjectPolicy(repo, 'authorize auto-merge');
+          mergeState = enableAutoMerge(wt, prResult, receipt.head);
+        } catch (error) {
+          if (!(error instanceof ProjectPolicyError)) throw error;
+          mergeState = { state: 'off', reason: error.message };
+        }
         // The body said auto-merge was on before GitHub answered; a refusal corrects it (REQ-MERGE-5).
-        if (mergeState.selfMerge) {
+        if (prResult?.ok && (mergeState.selfMerge || mergeState.state === 'off')) {
           const edit = exec('gh', ['pr', 'edit', prUrl(prResult), '--body', prText + autoMergeLine(mergeState)], wt);
           if (edit.status !== 0) log(`PR body not corrected: ${`${edit.stdout}${edit.stderr}`.trim().slice(-500)}`);
         }

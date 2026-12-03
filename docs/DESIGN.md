@@ -90,6 +90,14 @@ Card and config
 - **REQ-BASE-2** When `keel run`, `keel poll` and `keel check-card` run without `--base` in the same checkout, they shall resolve the same base, with one function (`cardBase`, `src/defaults.js`). Rationale: a minute before that deferral, `keel check-card BUI-1916` passed on origin's default branch (7873b066b661), so the card check said the build could start and the build then refused (BUI-1919).
 - **REQ-BASE-3** When the remote cannot give that base (the `ls-remote` or the fetch fails, or origin has no default branch), the command shall stop with exit 4 and one line `keel: <command> stopped: cannot fetch remote origin (<url>): <reason>; pass --base <ref> to use a local ref`, the URL and reason without user or password, and shall not fall back to the local `HEAD`. Git runs with `GIT_TERMINAL_PROMPT=0`, so a nightly poll never waits on a credential prompt.
 
+Project policy
+
+- **REQ-POLICY-1** When `KEEL_PROJECT_POLICY_FILE` is set, `keel run` and `keel poll` shall read its JSON array of `{ "url", "mode" }` records, match the repository's `origin` after normalizing HTTPS, SSH, scp-form Git URLs and a trailing `.git`, and refuse `parked` and `archived` repositories. A direct run checks before its run lock, worktree, worker or gate; a poll checks before Linear, pending self-merges, follow-up filing, conflict rebuilds, dependency gates or builders.
+- **REQ-POLICY-2** When the configured project policy cannot be read or parsed, is not an array, has a record without a URL, has a mode other than `finish`, `validate`, `maintain`, `parked`, or `archived`, repeats a normalized URL, cannot resolve the repository's `origin`, or has no matching record, Keel shall fail closed with an error that names the file and correction before it mutates local or remote state.
+- **REQ-POLICY-3** When `KEEL_PROJECT_POLICY_FILE` is not set, Keel shall not read a project policy or require an `origin`, and direct runs and autonomous polls shall keep their existing behavior.
+- **REQ-POLICY-4** When a configured project policy changes during a run, Keel shall re-read it immediately before it opens a pull request and immediately before it authorizes or enables auto-merge. A now-restricted project gets no pull request; when the pull request was already opened, auto-merge stays off and the pull request body records the policy refusal.
+- **REQ-POLICY-5** When Keel runs from a linked worktree, it shall use that repository's `origin` and reach the same normalized policy record as its primary worktree. Before it reads the configured file, Keel shall resolve its real path and reject it when it is inside any worktree of the candidate repository, so candidate content can never supply owner policy.
+
 Gate (the USP). Trust model: the card, the base commit, and Keel itself are trusted; everything in base..head is not.
 
 - **REQ-GATE-1** The gate shall run the configured checks in a fresh checkout of the committed head (shared dependency dirs linked) and stop at the first failing stage. Each temporary checkout is removed after its stage (the shared head checkout after the last head stage, REQ-GATE-60; the shared base checkout after the last base stage, REQ-GATE-63), including directories a check left read-only; a removal failure is reported on stderr and never replaces the stage result (on 2026-10-13 a read-only cache directory made the gate throw, losing the result and leaking the checkout).
@@ -493,52 +501,53 @@ commands by hand; the gate needs nothing else.
 
 ### 6.1a Modules
 
-| File                 | Role                                                                                 | Requirements                                                                        |
-| -------------------- | ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------- |
-| `src/git.js`         | argv git wrappers, NUL-safe diff parsing, temp worktrees                             | GATE-1, 5, 12, 13, 48, 57..60, 67, CLEAN-5                                          |
-| `src/awake.js`       | Command timeouts that count only the time the machine is awake (watchdog process)    | GATE-67, 69                                                                         |
-| `src/config.js`      | Defaults, `keel.json` at a ref, validation, trusted card reading                     | CARD-1..4, CFG-1, RUN-28, 35, LED-12, CLEAN-3, LINEAR-32, GATE-49, PLAN-2           |
-| `src/defaults.js`    | Gate base and card when the CLI is not given them; the policy ref; the card base     | CLI-6, 7, CFG-2, BASE-1..3                                                          |
-| `src/init.js`        | Project detection and proposed `keel.json`                                           | PROJ-2, 6                                                                           |
-| `src/post-deploy.js` | Post-deploy smoke, rollback, and revert workflow template                            | PROJ-7, 8                                                                           |
-| `src/glob.js`        | Glob to RegExp matcher, the same on every platform                                   | PROJ-9                                                                              |
-| `src/scan.js`        | Skip/bypass markers, scope, runner files, tool-config sections, test shape           | GATE-4, 6, 8, 9, 42, 44, 54, PROJ-3,4                                               |
-| `src/workflow.js`    | YAML subset parser; a workflow edit that only adds                                   | GATE-43                                                                             |
-| `src/gate.js`        | Gate stages, safe overlay, receipt, failing test names                               | GATE-1..20, 42..44, 48, 49, 52, 54, 57..63, 68..70, 73..77, RUN-19, 32, 46, CLEAN-7 |
-| `src/timing.js`      | Stage times, IMPROVE lines, serial-runner and duplicate-work advice                  | GATE-45..47, CLI-13, LED-18                                                         |
-| `src/status.js`      | `keel/gate` commit status on the gated SHA                                           | RUN-23, CLI-10                                                                      |
-| `src/audit.js`       | Cross-family re-review of fallback-reviewed merges                                   | CLI-11, GATE-24, LINEAR-22                                                          |
-| `src/review.js`      | Cross-model reviewer choice, review stage, test-edit and held-out verdicts           | GATE-21..25, 44, 53, 57, CLI-9, LED-13, RUN-46                                      |
-| `src/window.js`      | Review spend per provider window, shared across sessions                             | GATE-24, PLAN-5                                                                     |
-| `src/plan.js`        | Subscription plan windows (Claude probe, Codex session log), reserved ones           | PLAN-1..3, 5, GATE-67                                                               |
-| `src/stack.js`       | Stacked-branch and diff-size warnings before a gate                                  | GATE-30                                                                             |
-| `src/lease.js`       | Path leases: open branches that change the same files                                | LEASE-1..3                                                                          |
-| `src/keel-test.js`   | `keel test`: the test command inside a gate slot                                     | SLOT-2                                                                              |
-| `src/slots.js`       | Machine-wide gate slots for the stages that run project commands                     | GATE-29, SLOT-1, SLOT-3                                                             |
-| `src/env.js`         | Strips secret-looking variables from worker and check environments; Linear key names | RUN-12, RUN-40, RUN-47, RUN-50, GATE-51, LINEAR-47                                  |
-| `src/workers.js`     | Provider argv, session resume, usage parsing and pricing, failure classes            | RUN-6, 8, 11, 33, 50, LED-12, GATE-67                                               |
-| `src/run.js`         | Attempt loop, learned tier choice, held-out authoring and defect check, PR           | RUN-1..22, 24..27, 32..35, 46, 62, 74, 75, LED-13, LINEAR-30, PLAN-3, PLAN-8        |
-| `src/run-lock.js`    | Per-card run lock: one entry per run or gate, named by its pid                       | RUN-10, LEASE-1, LINEAR-59, CLEAN-7                                                 |
-| `src/ledger.js`      | Append + report, builder and review spend per card; ledger age notice                | LED-1..5, 12, 13, 17, REPORT-1..3                                                   |
-| `src/escaped.js`     | Later fixes on the same lines, and reverts, for merged changes                       | LED-6, 7, 8, 10, 11                                                                 |
-| `src/recur.js`       | Failure classes that recur across gates, with the previous window's count            | LED-20, REPORT-9                                                                    |
-| `src/dora.js`        | DORA metrics for Keel changes per repo                                               | LED-7                                                                               |
-| `src/value.js`       | Keel merges against the repo's other changes; cost per card                          | LED-8, 9, 13, 15                                                                    |
-| `src/autonomy.js`    | Human touch rate of polled issues, from the ledgers and GitHub                       | LED-14, 16, LINEAR-33                                                               |
-| `src/clean.js`       | Lists and removes parked worktrees; the "only Keel's work" rule                      | CLEAN-1, 2, 3, RUN-48                                                               |
-| `src/chain.js`       | `keel chain`: an ordered card list that waits out quota, memory, network; then ships | CHAIN-1..8                                                                          |
-| `src/autoclean.js`   | Removes finished parked worktrees, merged keel/ branches, dead gate checkouts        | CLEAN-3, 4, 5, 8, 9                                                                 |
-| `src/doctor.js`      | Runs install and every check on a clean base; merge readiness; speed advice          | CLI-3, 4, 13, 14, 16, 20, MERGE-1, PLAN-4, LINEAR-47                                |
-| `src/merge.js`       | Self-merge of a certified SHA once every check on it is green                        | MERGE-1..4, LINEAR-40                                                               |
-| `src/linear.js`      | Issue to card mapping, dependency-aware selection, review state                      | LINEAR-1..3, 5, 11..13, 20, 25, 26, 33                                              |
-| `src/linear-http.js` | Real Linear client over HTTP (`LINEAR_API_KEY`, else `LINEAR_BUILDPROVEN_KEY`)       | LINEAR-7, 16, 20, 22, 28, 30, 33, 36, 47, CLI-16, 19, 20                            |
-| `src/check-card.js`  | `keel check-card`; the card judgment (`judgeCard`) that `keel poll` shares           | CARD-7..22, LINEAR-44, CLI-19                                                       |
-| `src/done.js`        | Verifies an already-satisfied claim: commit on base or merged PR, checks             | LINEAR-30                                                                           |
-| `src/poll.js`        | One pass of the autonomous loop: pick, refine, run, comment, review                  | LINEAR-4..19, 22, 25..33, 40, 53..55, 58, 59, RUN-20, PLAN-3, 5, CARD-15            |
-| `src/refine.js`      | Refine turn before a build: prompt, strict parse, ledger row                         | LINEAR-32, 33, LED-17, PLAN-3                                                       |
-| `src/usage.js`       | `UsageError`: a mistake in how Keel was invoked                                      | CLI-2                                                                               |
-| `bin/keel.js`        | CLI: `init`, `gate`, `run`, `chain`, `poll`, `check-card`, `doctor`, `clean`, …      | CLI-1,2,8..10, LED-6..8, 20, CLEAN-3, PLAN-5, LINEAR-40, CARD-7, CHAIN-1            |
-| `src/network.js`     | Tells a network-unreachable fetch failure from every other error                     | LINEAR-40                                                                           |
+| File                    | Role                                                                                 | Requirements                                                                                 |
+| ----------------------- | ------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------- |
+| `src/git.js`            | argv git wrappers, NUL-safe diff parsing, temp worktrees                             | GATE-1, 5, 12, 13, 48, 57..60, 67, CLEAN-5                                                   |
+| `src/awake.js`          | Command timeouts that count only the time the machine is awake (watchdog process)    | GATE-67, 69                                                                                  |
+| `src/config.js`         | Defaults, `keel.json` at a ref, validation, trusted card reading                     | CARD-1..4, CFG-1, RUN-28, 35, LED-12, CLEAN-3, LINEAR-32, GATE-49, PLAN-2                    |
+| `src/defaults.js`       | Gate base and card when the CLI is not given them; the policy ref; the card base     | CLI-6, 7, CFG-2, BASE-1..3                                                                   |
+| `src/init.js`           | Project detection and proposed `keel.json`                                           | PROJ-2, 6                                                                                    |
+| `src/post-deploy.js`    | Post-deploy smoke, rollback, and revert workflow template                            | PROJ-7, 8                                                                                    |
+| `src/glob.js`           | Glob to RegExp matcher, the same on every platform                                   | PROJ-9                                                                                       |
+| `src/scan.js`           | Skip/bypass markers, scope, runner files, tool-config sections, test shape           | GATE-4, 6, 8, 9, 42, 44, 54, PROJ-3,4                                                        |
+| `src/workflow.js`       | YAML subset parser; a workflow edit that only adds                                   | GATE-43                                                                                      |
+| `src/gate.js`           | Gate stages, safe overlay, receipt, failing test names                               | GATE-1..20, 42..44, 48, 49, 52, 54, 57..63, 68..70, 73..77, RUN-19, 32, 46, CLEAN-7          |
+| `src/timing.js`         | Stage times, IMPROVE lines, serial-runner and duplicate-work advice                  | GATE-45..47, CLI-13, LED-18                                                                  |
+| `src/status.js`         | `keel/gate` commit status on the gated SHA                                           | RUN-23, CLI-10                                                                               |
+| `src/audit.js`          | Cross-family re-review of fallback-reviewed merges                                   | CLI-11, GATE-24, LINEAR-22                                                                   |
+| `src/review.js`         | Cross-model reviewer choice, review stage, test-edit and held-out verdicts           | GATE-21..25, 44, 53, 57, CLI-9, LED-13, RUN-46                                               |
+| `src/window.js`         | Review spend per provider window, shared across sessions                             | GATE-24, PLAN-5                                                                              |
+| `src/plan.js`           | Subscription plan windows (Claude probe, Codex session log), reserved ones           | PLAN-1..3, 5, GATE-67                                                                        |
+| `src/stack.js`          | Stacked-branch and diff-size warnings before a gate                                  | GATE-30                                                                                      |
+| `src/lease.js`          | Path leases: open branches that change the same files                                | LEASE-1..3                                                                                   |
+| `src/keel-test.js`      | `keel test`: the test command inside a gate slot                                     | SLOT-2                                                                                       |
+| `src/slots.js`          | Machine-wide gate slots for the stages that run project commands                     | GATE-29, SLOT-1, SLOT-3                                                                      |
+| `src/env.js`            | Strips secret-looking variables from worker and check environments; Linear key names | RUN-12, RUN-40, RUN-47, RUN-50, GATE-51, LINEAR-47                                           |
+| `src/workers.js`        | Provider argv, session resume, usage parsing and pricing, failure classes            | RUN-6, 8, 11, 33, 50, LED-12, GATE-67                                                        |
+| `src/project-policy.js` | Trusted external project-mode policy and normalized remote identity                  | POLICY-1..5                                                                                  |
+| `src/run.js`            | Attempt loop, learned tier choice, held-out authoring and defect check, PR           | RUN-1..22, 24..27, 32..35, 46, 62, 74, 75, LED-13, LINEAR-30, PLAN-3, PLAN-8, POLICY-1, 3, 4 |
+| `src/run-lock.js`       | Per-card run lock: one entry per run or gate, named by its pid                       | RUN-10, LEASE-1, LINEAR-59, CLEAN-7                                                          |
+| `src/ledger.js`         | Append + report, builder and review spend per card; ledger age notice                | LED-1..5, 12, 13, 17, REPORT-1..3                                                            |
+| `src/escaped.js`        | Later fixes on the same lines, and reverts, for merged changes                       | LED-6, 7, 8, 10, 11                                                                          |
+| `src/recur.js`          | Failure classes that recur across gates, with the previous window's count            | LED-20, REPORT-9                                                                             |
+| `src/dora.js`           | DORA metrics for Keel changes per repo                                               | LED-7                                                                                        |
+| `src/value.js`          | Keel merges against the repo's other changes; cost per card                          | LED-8, 9, 13, 15                                                                             |
+| `src/autonomy.js`       | Human touch rate of polled issues, from the ledgers and GitHub                       | LED-14, 16, LINEAR-33                                                                        |
+| `src/clean.js`          | Lists and removes parked worktrees; the "only Keel's work" rule                      | CLEAN-1, 2, 3, RUN-48                                                                        |
+| `src/chain.js`          | `keel chain`: an ordered card list that waits out quota, memory, network; then ships | CHAIN-1..8                                                                                   |
+| `src/autoclean.js`      | Removes finished parked worktrees, merged keel/ branches, dead gate checkouts        | CLEAN-3, 4, 5, 8, 9                                                                          |
+| `src/doctor.js`         | Runs install and every check on a clean base; merge readiness; speed advice          | CLI-3, 4, 13, 14, 16, 20, MERGE-1, PLAN-4, LINEAR-47                                         |
+| `src/merge.js`          | Self-merge of a certified SHA once every check on it is green                        | MERGE-1..4, LINEAR-40                                                                        |
+| `src/linear.js`         | Issue to card mapping, dependency-aware selection, review state                      | LINEAR-1..3, 5, 11..13, 20, 25, 26, 33                                                       |
+| `src/linear-http.js`    | Real Linear client over HTTP (`LINEAR_API_KEY`, else `LINEAR_BUILDPROVEN_KEY`)       | LINEAR-7, 16, 20, 22, 28, 30, 33, 36, 47, CLI-16, 19, 20                                     |
+| `src/check-card.js`     | `keel check-card`; the card judgment (`judgeCard`) that `keel poll` shares           | CARD-7..22, LINEAR-44, CLI-19                                                                |
+| `src/done.js`           | Verifies an already-satisfied claim: commit on base or merged PR, checks             | LINEAR-30                                                                                    |
+| `src/poll.js`           | One pass of the autonomous loop: pick, refine, run, comment, review                  | LINEAR-4..19, 22, 25..33, 40, 53..55, 58, 59, RUN-20, PLAN-3, 5, CARD-15, POLICY-1, 3        |
+| `src/refine.js`         | Refine turn before a build: prompt, strict parse, ledger row                         | LINEAR-32, 33, LED-17, PLAN-3                                                                |
+| `src/usage.js`          | `UsageError`: a mistake in how Keel was invoked                                      | CLI-2                                                                                        |
+| `bin/keel.js`           | CLI: `init`, `gate`, `run`, `chain`, `poll`, `check-card`, `doctor`, `clean`, …      | CLI-1,2,8..10, LED-6..8, 20, CLEAN-3, PLAN-5, LINEAR-40, CARD-7, CHAIN-1                     |
+| `src/network.js`        | Tells a network-unreachable fetch failure from every other error                     | LINEAR-40                                                                                    |
 
 ### 6.2 Tiers (default policy, overridable in `keel.json`)
 
@@ -631,7 +640,9 @@ without new process-supervision code.
 ### 6.5 Trust model and security
 
 - Trusted: the card (human-written), the base commit (config from `keel.json`
-  at base), Keel itself. Untrusted: everything in base..head.
+  at base), Keel itself, and an external project policy selected by the owner's
+  `KEEL_PROJECT_POLICY_FILE`. Untrusted: everything in base..head. A project
+  policy inside any worktree of the candidate repository is rejected before read.
 - Verification files (tests at base, runner configs, `keel.json`, CI,
   `package.json` scripts) are locked unless the card's `allowEdits` names them.
 - Keel is not a sandbox. Worktrees are not isolation. Workers and checks run

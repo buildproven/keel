@@ -27,6 +27,7 @@ import { keelGateRequired } from './doctor.js';
 import { cardLease, describeConflicts } from './lease.js';
 import { readLedger, spentToday, stateDir } from './ledger.js';
 import { finishSelfMerges, pendingSelfMerges, recordSelfMerge } from './merge.js';
+import { assertProjectPolicy } from './project-policy.js';
 import { REFINED_HEADING, refineIssue, refineReason } from './refine.js';
 import { networkFailure } from './network.js';
 import { nextReset, ownerPlanLimits, planLine, readPlan, reservedProviders, savePlan } from './plan.js';
@@ -1560,6 +1561,7 @@ export async function poll({
   // Follow-ups on Keel's own code go to the project this checkout's keel.json names (REQ-LINEAR-48).
   keelRoot = KEEL_ROOT,
 }) {
+  assertProjectPolicy(repo, 'start an autonomous poll');
   // A project that is not this repo's stops before Linear is read or a worktree made (REQ-LINEAR-34).
   resolveProject(project, config, repo);
   // File the queued follow-ups and stop: no issue is built, commented on, or recorded (REQ-LINEAR-31).
