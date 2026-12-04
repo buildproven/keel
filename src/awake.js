@@ -12,6 +12,8 @@ import { fileURLToPath } from 'node:url';
  */
 const WATCHDOG = fileURLToPath(import.meta.url);
 const FORWARD = ['SIGTERM', 'SIGINT', 'SIGHUP'];
+/** How long a stopped command's process group has after SIGTERM before SIGKILL (REQ-GATE-82). */
+const KILL_AFTER_MS = 5000;
 
 /** The tick of a timeout: a twentieth of it, 20 ms to 1 s. A gap over ten ticks is suspended time. */
 export const tickFor = (timeoutMs) => Math.min(1000, Math.max(20, Math.floor(timeoutMs / 20)));
@@ -62,6 +64,11 @@ function parseNote(raw) {
  * stderr go through this process, never straight to the caller, so that on a timeout (or a signal from the caller, such
  * as `spawnSync`'s ENOBUFS kill) the watchdog can drop them and exit as `spawnSync`'s own timeout does: a process the
  * command left behind may hold the command's pipes, but never the caller's, so the caller is not kept waiting.
+ * The command runs in a process group of its own, and every signal goes to the whole group, so nothing it started is
+ * left running (REQ-GATE-82, REQ-GATE-83): on a timeout or a forwarded signal, the group gets that signal, then SIGKILL
+ * `KILL_AFTER_MS` later if any member remains, and the watchdog exits once the group is empty or killed. When the
+ * command exits by itself, what is still in its group gets SIGKILL at once. A process that left the group (`setsid`)
+ * is out of reach; it holds only the command's pipes, which the timeout drops as before.
  */
 function watch(timeoutMs, cmd, args) {
   const tickMs = tickFor(timeoutMs);
@@ -70,7 +77,18 @@ function watch(timeoutMs, cmd, args) {
   let awake = 0;
   let suspended = 0; // the gaps not counted as awake (REQ-GATE-69)
   let last = performance.now();
-  const child = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+  /** Signal the command's process group; false when the group is gone (a member we may not signal still counts). */
+  const group = (signal) => {
+    try {
+      process.kill(-child.pid, signal);
+      return true;
+    } catch (e) {
+      if (e.code === 'ESRCH') return false;
+      if (e.code === 'EPERM') return true;
+      throw e;
+    }
+  };
   // At most three short lines in all, far under the 4096 bytes a pipe always holds, so this write never waits.
   const note = (value) => writeSync(3, `${JSON.stringify(value)}\n`);
   let stopped = false;
@@ -110,15 +128,18 @@ function watch(timeoutMs, cmd, args) {
     if (e.code !== 'EPIPE') throw e;
   });
   process.stdin.pipe(child.stdin);
-  const forward = Object.fromEntries(
-    FORWARD.map((s) => [
-      s,
-      () => {
-        child.kill(s);
-        stop();
-      },
-    ]),
-  );
+  // A timeout or a forwarded signal: the whole group gets it, and SIGKILL later if any member remains (REQ-GATE-82).
+  let killer = null;
+  let killed = false;
+  const end = (signal) => {
+    group(signal);
+    stop();
+    killer ??= setTimeout(() => {
+      killed = true;
+      group('SIGKILL');
+    }, KILL_AFTER_MS);
+  };
+  const forward = Object.fromEntries(FORWARD.map((s) => [s, () => end(s)]));
   for (const s of FORWARD) process.on(s, forward[s]);
   let fired = false;
   /** Count the time since the last count: awake, or one tick of it and the rest suspended. */
@@ -134,8 +155,7 @@ function watch(timeoutMs, cmd, args) {
     if (awake >= timeoutMs && !fired) {
       fired = true;
       note({ timedOut: true, suspendedMs: suspended });
-      if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
-      stop();
+      end('SIGTERM');
     }
   }, tickMs);
   child.on('error', (e) => {
@@ -144,18 +164,31 @@ function watch(timeoutMs, cmd, args) {
     note({ error: e.code });
     process.exit(127);
   });
+  // A command that exits by itself leaves nothing in its group (REQ-GATE-83): a leftover would keep running, and one
+  // that holds the command's output would keep `close` back until the timeout.
+  child.on('exit', () => {
+    if (!killer) group('SIGKILL');
+  });
   // `close` comes once the command has exited and its output pipes are closed, or dropped by stop(). The watchdog exits
-  // when every write of the output it read is done, so none is lost.
+  // when every write of the output it read is done, so none is lost, and, after a timeout or a forwarded signal, once
+  // the group is empty or has had its SIGKILL (REQ-GATE-82).
+  let exiting = false;
   const finish = () => {
-    if (!closed || pending > 0) return;
+    if (!closed || pending > 0 || exiting) return;
+    exiting = true;
     const { code, signal } = closed;
-    note({ exit: { code, signal }, suspendedMs: suspended });
-    process.exit(signal ? 128 + constants.signals[signal] : code); // as a shell reports it; the caller reads the note
+    const done = () => {
+      clearTimeout(killer);
+      note({ exit: { code, signal }, suspendedMs: suspended });
+      process.exit(signal ? 128 + constants.signals[signal] : code); // as a shell reports it; the caller reads the note
+    };
+    // Only a stopped group is waited for, and at most until its SIGKILL; after a normal exit it has had SIGKILL already.
+    const wait = () => (killer && !killed && group(0) ? setTimeout(wait, 20) : done());
+    wait();
   };
   child.on('close', (code, signal) => {
     clearInterval(timer);
     count(); // a command that ends at wake-up, before the next tick, still has its last gap counted
-    for (const s of FORWARD) process.off(s, forward[s]);
     closed = { code, signal };
     finish();
   });
