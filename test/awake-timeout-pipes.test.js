@@ -14,11 +14,11 @@ test('REQ-GATE-67 a timed-out command returns at its timeout although a child it
   assert.deepEqual([r.timedOut, r.code, r.signal, r.out], [true, null, 'SIGTERM', 'before\n']);
 });
 
-test('REQ-GATE-67 a command that exits but leaves a process holding its output returns at its timeout', () => {
+test('REQ-GATE-83 a command that exits but leaves a process holding its output returns when it exits, not at its timeout', () => {
   const start = Date.now();
   const r = sh('(sleep 8 &); echo hi', process.cwd(), { timeoutSec: 1 });
   assert.ok(elapsed(start) < 5000, `took ${elapsed(start)} ms`);
-  assert.deepEqual([r.timedOut, r.code, r.out], [true, 0, 'hi\n']);
+  assert.deepEqual([r.timedOut, r.code, r.out], [false, 0, 'hi\n']);
 });
 
 test('REQ-GATE-67 a hung worker whose child holds its output is a timeout, not a hang', () => {
