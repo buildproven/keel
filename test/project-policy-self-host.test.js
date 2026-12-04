@@ -60,6 +60,21 @@ test('REQ-POLICY-5 another repository uses the registry owner committed policy',
   assert.throws(() => assertProjectPolicy(project, 'run', { KEEL_PROJECT_POLICY_FILE: registry }), /parked/);
 });
 
+test('REQ-POLICY-5 another repository can use a registry owner linked checkout without trusting its contents', () => {
+  const { dir: owner } = fixtureRepo();
+  const { dir: project } = fixtureRepo();
+  const url = 'https://github.com/example/product.git';
+  g(project, 'remote', 'add', 'origin', url);
+  commit(owner, { 'repos.json': JSON.stringify([{ url, mode: 'parked' }]) });
+  g(owner, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  g(owner, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  const linked = tmp('registry-owner-linked-');
+  g(owner, 'worktree', 'add', '-q', '-b', 'registry-owner-linked', linked);
+  const registry = join(linked, 'repos.json');
+  writeFileSync(registry, JSON.stringify([{ url, mode: 'maintain' }]));
+  assert.throws(() => assertProjectPolicy(project, 'run', { KEEL_PROJECT_POLICY_FILE: registry }), /parked/);
+});
+
 test('REQ-POLICY-5 relative local remotes identify the same repository from a linked worktree', () => {
   const { dir } = fixtureRepo();
   g(dir, 'remote', 'add', 'origin', '../project-origin.git');

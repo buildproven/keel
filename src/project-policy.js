@@ -79,10 +79,11 @@ function trustedPolicyPath(repo, configured) {
   if (root.status !== 0) return { path: real, content: null };
   const policyRepo = root.stdout.trim();
   const policyRoots = worktreeRoots(policyRepo);
-  if (inside(real, policyRoots[0])) {
+  const policyRoot = policyRoots.find((worktree) => inside(real, worktree));
+  if (policyRoot) {
     const ref = exec('git', ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'], policyRepo);
     if (ref.status === 0 && ref.stdout.trim().startsWith('refs/remotes/origin/')) {
-      const name = relative(policyRoots[0], real).split(sep).join('/');
+      const name = relative(policyRoot, real).split(sep).join('/');
       const committed = exec('git', ['show', `${ref.stdout.trim()}:${name}`], policyRepo);
       if (committed.status === 0) return { path: real, content: committed.stdout };
     }
