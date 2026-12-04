@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
+import { assertProjectPolicy } from './project-policy.js';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { platform, tmpdir } from 'node:os';
@@ -396,6 +397,7 @@ export async function chain({
     if (!state.pending.length) return save(from);
     const branches = state.pending.map((id) => `keel/${id}`);
     log(`chain: ship ${branches.join(' ')}`);
+    assertProjectPolicy(repo, 'ship a chain');
     const r = await ship(repo, branches);
     if (r.code === 0) state.pending = [];
     else {

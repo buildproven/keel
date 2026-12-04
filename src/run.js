@@ -1504,7 +1504,9 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
       const pushed = pr ? pushCertified(wt, branch, receipt) : null;
       // The required keel/gate status goes on the certified SHA before the PR opens, so the PR body tells the truth and a
       // later head cannot merge (REQ-RUN-23).
-      const status = pushed?.ok ? postGateStatus(wt, receipt, config) : null;
+      const status = pushed?.ok
+        ? (assertProjectPolicy(repo, 'open a pull request or post a gate status'), postGateStatus(wt, receipt, config))
+        : null;
       if (status) log(status.ok ? `status ${GATE_CONTEXT} success on ${receipt.head}` : `status ${GATE_CONTEXT} not posted: ${status.out}`);
       // A failed post fails a requested merge whatever the policy, so `--merge` exits 1 (REQ-RUN-23).
       let mergeState = !merge

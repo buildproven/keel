@@ -293,6 +293,11 @@ console.log(JSON.stringify({ is_error: false, total_cost_usd: 0.01, usage: { inp
     /project policy.*parked.*pull request/,
   );
   assert.equal(
+    ghCalls().some((args) => args[0] === 'api' && args.includes('--method') && args.includes('POST')),
+    false,
+    'the gate status was not posted',
+  );
+  assert.equal(
     ghCalls().some((args) => args[0] === 'pr' && args[1] === 'create'),
     false,
     'the pull request was not opened',
