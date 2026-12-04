@@ -74,18 +74,22 @@ function trustedPolicyPath(repo, configured) {
   }
   const roots = worktreeRoots(repo);
   const owner = roots.findIndex((root) => inside(real, root));
-  if (owner === -1) return { path: real, content: null };
-  // A repo can own the registry itself. Read only the remote default branch's committed
-  // copy, never the primary checkout or a candidate's editable copy.
-  if (owner === 0) {
-    const ref = exec('git', ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'], repo);
+  if (owner > 0) throw new ProjectPolicyError(`project policy file ${real} must be outside every worktree of the candidate repository`);
+  const root = exec('git', ['rev-parse', '--show-toplevel'], dirname(real));
+  if (root.status !== 0) return { path: real, content: null };
+  const policyRepo = root.stdout.trim();
+  const policyRoots = worktreeRoots(policyRepo);
+  if (inside(real, policyRoots[0])) {
+    const ref = exec('git', ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'], policyRepo);
     if (ref.status === 0 && ref.stdout.trim().startsWith('refs/remotes/origin/')) {
-      const name = relative(roots[0], real).split(sep).join('/');
-      const committed = exec('git', ['show', `${ref.stdout.trim()}:${name}`], repo);
+      const name = relative(policyRoots[0], real).split(sep).join('/');
+      const committed = exec('git', ['show', `${ref.stdout.trim()}:${name}`], policyRepo);
       if (committed.status === 0) return { path: real, content: committed.stdout };
     }
   }
-  throw new ProjectPolicyError(`project policy file ${real} must be outside every worktree of the candidate repository`);
+  throw new ProjectPolicyError(
+    `project policy file ${real} must be outside every worktree of the candidate repository or have a trusted remote default branch`,
+  );
 }
 
 function readPolicy(repo, configured) {

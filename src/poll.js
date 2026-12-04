@@ -676,6 +676,7 @@ async function fileFollowUpsLocked({ repo, project, config, client, log, base = 
           }
         if (into) {
           current = f;
+          assertProjectPolicy(repo, 'append a follow-up');
           await client.setDescription(into.id, text);
           current = null;
           into.description = text;
@@ -1143,6 +1144,7 @@ async function refineStep({ repo, base, config, client, issue, project, log, ref
   if (!refineFn || !config.refineIssues) return { issue };
   const why = refineReason(issue);
   if (!why) return { issue };
+  assertProjectPolicy(repo, 'refine an issue');
   const r = refineFn({ repo, base, config, issue, why, reserved, log });
   const p = r.parsed;
   if (p.kind === 'unparsed') {

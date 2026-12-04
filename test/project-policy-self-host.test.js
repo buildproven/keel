@@ -47,6 +47,19 @@ test('REQ-POLICY-5 a primary-checkout policy fails closed without a trusted remo
   );
 });
 
+test('REQ-POLICY-5 another repository uses the registry owner committed policy', () => {
+  const { dir: owner } = fixtureRepo();
+  const { dir: project } = fixtureRepo();
+  const url = 'https://github.com/example/product.git';
+  g(project, 'remote', 'add', 'origin', url);
+  const registry = join(owner, 'repos.json');
+  commit(owner, { 'repos.json': JSON.stringify([{ url, mode: 'parked' }]) });
+  g(owner, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  g(owner, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  writeFileSync(registry, JSON.stringify([{ url, mode: 'maintain' }]));
+  assert.throws(() => assertProjectPolicy(project, 'run', { KEEL_PROJECT_POLICY_FILE: registry }), /parked/);
+});
+
 test('REQ-POLICY-5 relative local remotes identify the same repository from a linked worktree', () => {
   const { dir } = fixtureRepo();
   g(dir, 'remote', 'add', 'origin', '../project-origin.git');
