@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { assertProjectPolicy } from '../src/project-policy.js';
+import { assertProjectPolicy, normalizeRemoteUrl } from '../src/project-policy.js';
 import { commit, fixtureRepo, g, tmp } from './helpers.js';
 
 test('REQ-POLICY-5 a policy repo reads its own registry from the trusted remote default branch', () => {
@@ -100,4 +100,13 @@ test('REQ-POLICY-5 relative local remotes identify the same repository from a li
   const linked = tmp('policy-relative-linked-');
   g(dir, 'worktree', 'add', '-q', '-b', 'relative-candidate', linked);
   assert.equal(assertProjectPolicy(dir, 'run', env).identity, assertProjectPolicy(linked, 'run', env).identity);
+});
+
+test('REQ-POLICY-5 local repositories with and without a git suffix stay distinct', () => {
+  const root = tmp('policy-local-distinct-');
+  const one = join(root, 'origin');
+  const two = join(root, 'origin.git');
+  g(root, 'init', '--bare', '-q', one);
+  g(root, 'init', '--bare', '-q', two);
+  assert.notEqual(normalizeRemoteUrl(one), normalizeRemoteUrl(two));
 });

@@ -37,6 +37,8 @@ export function normalizeRemoteUrl(value, base = process.cwd()) {
     if (!path) throw new ProjectPolicyError(`remote URL ${JSON.stringify(raw)} has no repository path`);
     return `${scp[1].toLowerCase()}/${scp[1].toLowerCase() === 'github.com' ? path.toLowerCase() : path}`;
   }
+  // Unlike GitHub URLs, local paths ending in .git and the same path without it
+  // can name two different repositories. Do not collapse their identities.
   return `file:${resolve(base, raw)}`;
 }
 
