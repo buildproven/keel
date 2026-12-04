@@ -75,6 +75,22 @@ test('REQ-POLICY-5 another repository can use a registry owner linked checkout w
   assert.throws(() => assertProjectPolicy(project, 'run', { KEEL_PROJECT_POLICY_FILE: registry }), /parked/);
 });
 
+test('REQ-POLICY-5 nested linked checkouts resolve the most specific worktree', () => {
+  const { dir: owner } = fixtureRepo();
+  const { dir: project } = fixtureRepo();
+  const url = 'https://github.com/example/product.git';
+  g(project, 'remote', 'add', 'origin', url);
+  commit(owner, { 'repos.json': JSON.stringify([{ url, mode: 'parked' }]) });
+  g(owner, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  g(owner, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  const linked = join(owner, 'nested-worktree');
+  g(owner, 'worktree', 'add', '-q', '-b', 'nested-registry', linked);
+  const registry = join(linked, 'repos.json');
+  writeFileSync(registry, JSON.stringify([{ url, mode: 'maintain' }]));
+  assert.throws(() => assertProjectPolicy(project, 'run', { KEEL_PROJECT_POLICY_FILE: registry }), /parked/);
+  assert.throws(() => assertProjectPolicy(linked, 'run', { KEEL_PROJECT_POLICY_FILE: registry }), /outside every worktree/);
+});
+
 test('REQ-POLICY-5 relative local remotes identify the same repository from a linked worktree', () => {
   const { dir } = fixtureRepo();
   g(dir, 'remote', 'add', 'origin', '../project-origin.git');

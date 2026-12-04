@@ -73,13 +73,14 @@ function trustedPolicyPath(repo, configured) {
     throw new ProjectPolicyError(`cannot read project policy ${path}: ${error.message}`);
   }
   const roots = worktreeRoots(repo);
-  const owner = roots.findIndex((root) => inside(real, root));
-  if (owner > 0) throw new ProjectPolicyError(`project policy file ${real} must be outside every worktree of the candidate repository`);
+  const owner = roots.filter((root) => inside(real, root)).sort((a, b) => b.length - a.length)[0];
+  if (owner && owner !== roots[0])
+    throw new ProjectPolicyError(`project policy file ${real} must be outside every worktree of the candidate repository`);
   const root = exec('git', ['rev-parse', '--show-toplevel'], dirname(real));
   if (root.status !== 0) return { path: real, content: null };
   const policyRepo = root.stdout.trim();
   const policyRoots = worktreeRoots(policyRepo);
-  const policyRoot = policyRoots.find((worktree) => inside(real, worktree));
+  const policyRoot = policyRoots.filter((worktree) => inside(real, worktree)).sort((a, b) => b.length - a.length)[0];
   if (policyRoot) {
     const ref = exec('git', ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'], policyRepo);
     if (ref.status === 0 && ref.stdout.trim().startsWith('refs/remotes/origin/')) {
