@@ -501,6 +501,7 @@ const DUP_CLOSED_DAYS = 30;
  */
 async function fileFollowUps(args) {
   const { repo, config, log } = args;
+  assertProjectPolicy(repo, 'file follow-ups');
   if (!pendingFollowUps(repo, FILE_TRIES).length || !(config.followUpsPerDay > 0)) return {};
   // Two polls of one repo would each read the open titles before the other files, and file every item twice
   // (REQ-LINEAR-59): one pass files at a time; the other skips filing, and a later poll files what is left.
@@ -724,6 +725,7 @@ async function fileFollowUpsLocked({ repo, project, config, client, log, base = 
       const description = home
         ? followUpText(f.source, { ...f, cite: undefined }, home.config, home.repo, 'HEAD', basename(resolve(repo)))
         : followUpText(f.source, f, config, repo, base);
+      assertProjectPolicy(repo, 'file follow-ups');
       const id = await client.createIssue(
         home || gone.has(f.source) ? null : f.source,
         { title: f.title.trim(), description, priority: 4, ...blockedBy },
@@ -828,6 +830,7 @@ async function rebuildConflicts({ repo, client, log, project = null, config = {}
     // A strict branch rule needs an up-to-date branch; with auto-merge armed, a behind PR would never merge (REQ-LINEAR-41).
     const behind = pr.mergeable !== 'CONFLICTING' && pr.mergeStateStatus === 'BEHIND' && Boolean(pr.autoMergeRequest);
     if (pr.mergeable !== 'CONFLICTING' && !behind) continue;
+    assertProjectPolicy(repo, 'rebuild a pull request');
     const why = behind ? 'is behind' : 'conflicts with';
     const wt = worktreeOf(repo, pr.headRefName);
     if (wt && isDirty(wt)) {
@@ -844,6 +847,7 @@ async function rebuildConflicts({ repo, client, log, project = null, config = {}
       }
       log(`${id}: PR #${pr.number} is behind its base and the ${failed.step} step failed: ${failed.detail}`);
     }
+    assertProjectPolicy(repo, 'rebuild a pull request');
     // Local cleanup first: gh cannot delete a branch a worktree has checked out.
     if (wt) removeParkedWorktree({ repo, path: wt, branch: pr.headRefName });
     else exec('git', ['branch', '-D', pr.headRefName], repo);
@@ -909,6 +913,7 @@ function updateBehind({ repo, pr, id, issue, config, base, gateFn, log }) {
     return { step: 'card', detail: e.message };
   }
   const baseBranch = pr.baseRefName ?? base.replace(/^origin\//, '');
+  assertProjectPolicy(repo, 'update a pull request');
   const updated = exec('gh', ['pr', 'update-branch', String(pr.number)], repo);
   if (updated.status !== 0) return { step: 'update', detail: outText(updated) };
   const heads = `refs/remotes/origin/${pr.headRefName}`;
@@ -944,6 +949,7 @@ function updateBehind({ repo, pr, id, issue, config, base, gateFn, log }) {
         failure = { step: 'gate', detail: `${gateDescription(receipt, config)}; ${stages.join('; ')}` };
         return;
       }
+      assertProjectPolicy(repo, 'authorize a pull request update');
       const status = postGateStatus(wt, receipt, config);
       if (!status.ok) failure = { step: 'status', detail: `${GATE_CONTEXT} not posted: ${status.out.slice(-300)}` };
     });
@@ -1030,6 +1036,7 @@ function gateDependabot({ repo, config, log, gateFn }) {
   const results = [];
   const required = new Map(); // base branch → whether it requires keel/gate
   for (const pr of dependabotPrs(repo, log)) {
+    assertProjectPolicy(repo, 'gate a dependency update');
     const label = `PR #${pr.number}`;
     if (!required.has(pr.base)) required.set(pr.base, keelGateRequired(repo, pr.base));
     if (!required.get(pr.base)) continue;
@@ -1059,6 +1066,7 @@ function gateDependabot({ repo, config, log, gateFn }) {
         if (gate.error) return { outcome: 'dependabotFailed', detail: gate.error };
         const { receipt } = gate;
         if (receipt.head !== pr.head) return { outcome: 'dependabotFailed', detail: `the gate ran on ${receipt.head}, not ${pr.head}` };
+        assertProjectPolicy(repo, 'authorize a dependency update');
         const status = postGateStatus(wt, receipt, config);
         if (!status.ok) return { outcome: 'dependabotFailed', detail: `${GATE_CONTEXT} status not posted: ${status.out.slice(-500)}` };
         log(`${label}: status ${GATE_CONTEXT} ${gateState(receipt)} on ${receipt.head}`);

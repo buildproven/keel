@@ -27,6 +27,7 @@ import { cardLease, describeConflicts, overlapWarnings } from '../src/lease.js';
 import { linearHttpClient } from '../src/linear-http.js';
 import { networkFailure } from '../src/network.js';
 import { poll, pollExitCode, resolveProject } from '../src/poll.js';
+import { assertProjectPolicy } from '../src/project-policy.js';
 import { describeStop, issueStopNote, run } from '../src/run.js';
 import { sizeWarning, stackWarnings } from '../src/stack.js';
 import { UsageError } from '../src/usage.js';
@@ -264,6 +265,7 @@ if (values.version && command) {
       }
     } else if (command === 'run' && !isIssueRun) {
       if (!arg) throw new UsageError('run needs a card file or an issue ID');
+      assertProjectPolicy(repo, 'start a direct run');
       autoClean({ log }); // REQ-CLEAN-3: each run starts by removing finished worktrees
       const base = values.base ?? cardBase(repo); // REQ-BASE-1, 2
       const card = readTrustedCard(repo, base, arg);
@@ -286,12 +288,14 @@ if (values.version && command) {
       // An ordered card list that waits out quota and memory instead of skipping cards (REQ-CHAIN-1..6).
       const { repo: chainRepo, steps } = chainSteps(parsed.tokens);
       if (!isDirectory(chainRepo)) throw new UsageError(`chain repo ${chainRepo} is not a directory`);
+      assertProjectPolicy(chainRepo, 'start a chain');
       const result = await chain({ repo: chainRepo, steps, runCard: spawnRun(chainRepo), ship: spawnShip, killLine: memoryLine(), log });
       process.exitCode = result.exitCode;
     } else if (command === 'poll' || isIssueRun) {
       // `keel run <ISSUE-ID>` is `keel poll --issue <ISSUE-ID>` (REQ-CLI-8).
       if (isIssueRun) values.issue = arg;
       if (values['file-only'] && values.issue !== undefined) throw new UsageError('--file-only cannot be combined with --issue');
+      assertProjectPolicy(repo, 'start an autonomous poll');
       autoClean({ log }); // REQ-CLEAN-3: each poll pass starts by removing finished worktrees
       const base = values.base ?? cardBase(repo); // REQ-BASE-1, 2
       const limit = limitOption(values.limit, 1);

@@ -3,6 +3,7 @@ import { readJsonl } from './ledger.js';
 import { SELF_MERGE_ROWS, pollLedgerFile, recordPollAttempt } from './linear.js';
 import { networkFailure } from './network.js';
 import { GATE_CONTEXT } from './status.js';
+import { assertProjectPolicy } from './project-policy.js';
 
 const OK_CONCLUSIONS = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
 const MERGEABLE_STATES = new Set(['CLEAN', 'HAS_HOOKS']);
@@ -133,6 +134,7 @@ export async function finishSelfMerges({ repo, config, client, log, now = Date.n
   for (const p of pendingSelfMerges(repo)) {
     let d = decide(repo, p, config.selfMergeTimeoutMinutes, now);
     if (d.act === 'merge') {
+      assertProjectPolicy(repo, 'merge a pull request');
       const m = exec('gh', ['pr', 'merge', p.pr, '--squash', '--match-head-commit', p.sha], repo);
       d =
         m.status === 0 ? { act: 'settle', outcome: 'self-merged', merged: true } : { act: 'fail', reason: `gh pr merge failed: ${out(m)}` };

@@ -45,19 +45,10 @@ const inside = (file, root) => {
   return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel));
 };
 
-function trustedPolicyPath(repo, configured) {
-  const path = resolve(configured);
-  let real;
-  try {
-    real = realpathSync(path);
-  } catch (error) {
-    throw new ProjectPolicyError(`cannot read project policy ${path}: ${error.message}`);
-  }
+function worktreeRoots(repo) {
   const listed = exec('git', ['worktree', 'list', '--porcelain', '-z'], repo);
   if (listed.error || listed.status !== 0)
-    throw new ProjectPolicyError(
-      `cannot resolve repository worktrees before reading project policy ${path}: ${(listed.stderr ?? listed.error?.message ?? '').trim()}`,
-    );
+    throw new ProjectPolicyError(`cannot resolve repository worktrees: ${(listed.stderr ?? listed.error?.message ?? '').trim()}`);
   const roots = listed.stdout
     .split('\0')
     .filter((line) => line.startsWith('worktree '))
@@ -69,16 +60,39 @@ function trustedPolicyPath(repo, configured) {
         return resolve(root); // A stale worktree cannot supply the configured file, but it remains part of the trust boundary.
       }
     });
-  if (roots.some((root) => inside(real, root)))
-    throw new ProjectPolicyError(`project policy file ${real} must be outside every worktree of the candidate repository`);
-  return real;
+  if (!roots.length) throw new ProjectPolicyError('cannot resolve repository worktrees: no primary worktree');
+  return roots;
+}
+
+function trustedPolicyPath(repo, configured) {
+  const path = resolve(configured);
+  let real;
+  try {
+    real = realpathSync(path);
+  } catch (error) {
+    throw new ProjectPolicyError(`cannot read project policy ${path}: ${error.message}`);
+  }
+  const roots = worktreeRoots(repo);
+  const owner = roots.findIndex((root) => inside(real, root));
+  if (owner === -1) return { path: real, content: null };
+  // A repo can own the registry itself. Read only the remote default branch's committed
+  // copy, never the primary checkout or a candidate's editable copy.
+  if (owner === 0) {
+    const ref = exec('git', ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'], repo);
+    if (ref.status === 0 && ref.stdout.trim().startsWith('refs/remotes/origin/')) {
+      const name = relative(roots[0], real).split(sep).join('/');
+      const committed = exec('git', ['show', `${ref.stdout.trim()}:${name}`], repo);
+      if (committed.status === 0) return { path: real, content: committed.stdout };
+    }
+  }
+  throw new ProjectPolicyError(`project policy file ${real} must be outside every worktree of the candidate repository`);
 }
 
 function readPolicy(repo, configured) {
-  const path = trustedPolicyPath(repo, configured);
+  const { path, content } = trustedPolicyPath(repo, configured);
   let records;
   try {
-    records = JSON.parse(readFileSync(path, 'utf8'));
+    records = JSON.parse(content ?? readFileSync(path, 'utf8'));
   } catch (error) {
     throw new ProjectPolicyError(`project policy ${path} must be a valid JSON array: ${error.message}`);
   }
@@ -120,7 +134,7 @@ export function assertProjectPolicy(repo, action = 'start builders', env = proce
     );
   let identity;
   try {
-    identity = normalizeRemoteUrl(remote.stdout.trim(), repo);
+    identity = normalizeRemoteUrl(remote.stdout.trim(), worktreeRoots(repo)[0]);
   } catch (error) {
     throw new ProjectPolicyError(`cannot resolve repository identity from origin: ${error.message}`);
   }
