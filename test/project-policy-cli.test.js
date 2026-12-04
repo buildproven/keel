@@ -8,7 +8,7 @@ import { fixtureRepo, g, tmp } from './helpers.js';
 
 const BIN = fileURLToPath(new URL('../bin/keel.js', import.meta.url));
 
-test('a parked project is refused before automatic cleanup and fetch for all build commands', () => {
+test('REQ-POLICY-1 a parked project is refused before automatic cleanup and fetch for all build commands', () => {
   const { dir } = fixtureRepo();
   const url = 'https://github.com/example/parked.git';
   g(dir, 'remote', 'add', 'origin', url);

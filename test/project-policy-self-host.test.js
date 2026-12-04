@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { assertProjectPolicy } from '../src/project-policy.js';
 import { commit, fixtureRepo, g, tmp } from './helpers.js';
 
-test('a policy repo reads its own registry from the trusted remote default branch', () => {
+test('REQ-POLICY-5 a policy repo reads its own registry from the trusted remote default branch', () => {
   const { dir } = fixtureRepo();
   const url = 'https://github.com/example/policy-owner.git';
   const registry = join(dir, 'repos.json');
@@ -36,7 +36,7 @@ test('a policy repo reads its own registry from the trusted remote default branc
   assert.throws(() => assertProjectPolicy(linked, 'merge', env), /parked/);
 });
 
-test('a primary-checkout policy fails closed without a trusted remote default ref', () => {
+test('REQ-POLICY-5 a primary-checkout policy fails closed without a trusted remote default ref', () => {
   const { dir } = fixtureRepo();
   const url = 'https://github.com/example/policy-owner.git';
   g(dir, 'remote', 'add', 'origin', url);
@@ -47,7 +47,7 @@ test('a primary-checkout policy fails closed without a trusted remote default re
   );
 });
 
-test('relative local remotes identify the same repository from a linked worktree', () => {
+test('REQ-POLICY-5 relative local remotes identify the same repository from a linked worktree', () => {
   const { dir } = fixtureRepo();
   g(dir, 'remote', 'add', 'origin', '../project-origin.git');
   const policy = join(tmp('policy-relative-'), 'repos.json');

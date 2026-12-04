@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { finishSelfMerges, recordSelfMerge } from '../src/merge.js';
 import { fixtureRepo, g, tmp } from './helpers.js';
 
-test('a self-merge rechecks policy after reading pull request checks', async () => {
+test('REQ-POLICY-4 a self-merge rechecks policy after reading pull request checks', async () => {
   const { dir } = fixtureRepo();
   const root = tmp('policy-self-merge-');
   const policy = join(root, 'policy.json');

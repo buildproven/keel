@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 
-test('the full and targeted test commands isolate fixture repositories from the owner policy', () => {
+test('REQ-POLICY-6 the full and targeted test commands isolate fixture repositories from the owner policy', () => {
   const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
   const config = JSON.parse(readFileSync('keel.json', 'utf8'));
   const fixture = 'test/allow-edits-approval.test.js';
