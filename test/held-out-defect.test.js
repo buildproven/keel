@@ -110,8 +110,9 @@ test('REQ-RUN-46 a DEFECT answer re-authors held-out tests, records heldOutDefec
   const { dir } = fixtureRepo();
   const r = run({ repo: dir, card: card(), config: config(`say:DEFECT: ${REASON}`) });
   assert.equal(r.pass, true, r.failure);
-  assert.equal(r.attempt, 3);
-  assert.equal(r.tier, 1, 'the attempt after the defect runs on the same tier');
+  assert.equal(r.attempt, 2, 'the head already meets the card: no build after the replacement (REQ-RUN-46e)');
+  assert.equal(r.tier, 1, 'the head gated against the new set is the same tier');
+  assert.equal(builderCalls().length, 2);
   assert.equal(judgeCalls().length, 1);
   const prompts = authorPrompts();
   assert.equal(prompts.length, 2, 'authored once, then re-authored');
@@ -119,7 +120,8 @@ test('REQ-RUN-46 a DEFECT answer re-authors held-out tests, records heldOutDefec
   assert.ok(!prompts[0].includes(REASON));
   const rows = attemptRows();
   assert.deepEqual(rows[1].heldOutDefect, { by: 'exec/exec-judge/high', reason: REASON });
-  assert.equal(rows[2].tier, 1);
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows[1].heldOutRegate, { head: r.receipt.head, pass: true });
   assert.equal(readLedger().filter((x) => x.role === 'held-out-author').length, 2);
   for (const c of builderCalls()) {
     assert.ok(!c.prompt.includes(PRIVATE), 'the builder never sees the held-out output');
