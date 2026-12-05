@@ -4,7 +4,9 @@ import { missingSignIn, workerEnv } from './env.js';
 /** Build the provider command for one tier. `exec` runs any CLI; the prompt goes to its stdin. */
 // The prompt goes on stdin: an argument has a size limit (cmux's claude wrapper: 120 KiB; Linux: 128 KiB) (REQ-RUN-31).
 // `resume` continues that CLI session (REQ-RUN-33): the worker keeps what it already read instead of exploring again.
-export function workerCommand(tier, prompt, config, resume = null) {
+// `schema` (a JSON Schema) asks a Claude reviewer for its answer in `structured_output` (REQ-GATE-84); other providers
+// answer in text, so it changes nothing for them, and builder calls pass none.
+export function workerCommand(tier, prompt, config, resume = null, schema = null) {
   const { provider, model, effort } = tier;
   const extra = config.workerArgs?.[provider] ?? [];
   if (provider === 'claude') {
@@ -21,6 +23,7 @@ export function workerCommand(tier, prompt, config, resume = null) {
         effort,
         '--permission-mode',
         config.claudePermissionMode,
+        ...(schema ? ['--json-schema', JSON.stringify(schema)] : []),
         ...extra,
       ],
       input: prompt,
@@ -103,6 +106,18 @@ export function resultText(provider, stdout) {
   return stdout;
 }
 
+/**
+ * Claude's answer to `--json-schema` (REQ-GATE-84): the `structured_output` field of its last JSON result, else
+ * undefined. The caller validates it; a reply without it is no answer (REQ-GATE-85).
+ */
+export function structuredOutput(stdout) {
+  return stdout
+    .split('\n')
+    .map(parseLine)
+    .filter(Boolean)
+    .findLast((e) => typeof e === 'object' && 'structured_output' in e)?.structured_output;
+}
+
 /** The CLI session to continue (REQ-RUN-33): Codex's thread.started `thread_id`, else the last JSON `session_id`. */
 export function sessionId(provider, stdout) {
   const events = stdout.split('\n').map(parseLine).filter(Boolean);
@@ -179,8 +194,8 @@ export function classifyFailure(output) {
  * Run one worker attempt in cwd. Exec workers get the tier's model and effort as KEEL_MODEL / KEEL_EFFORT, and the
  * session to continue as KEEL_RESUME (REQ-RUN-33).
  */
-export function runWorker(tier, prompt, cwd, config, resume = null) {
-  const { cmd, args, input } = workerCommand(tier, prompt, config, resume);
+export function runWorker(tier, prompt, cwd, config, resume = null, schema = null) {
+  const { cmd, args, input } = workerCommand(tier, prompt, config, resume, schema);
   const env = {
     ...workerEnv(tier.provider, process.env, config.workerEnvAllow), // REQ-RUN-12, REQ-RUN-50: its own sign-in only
     KEEL_MODEL: tier.model ?? '',
@@ -204,5 +219,7 @@ export function runWorker(tier, prompt, cwd, config, resume = null) {
   const text = resultText(tier.provider, r.stdout ?? '').slice(-100000);
   const session = sessionId(tier.provider, r.stdout ?? '');
   const cost = parsed.cost ?? priceUsage(tier, parsed.usage); // REQ-LED-12: Codex prints usage but no cost
-  return { status, usage: parsed.usage, cost, durationMs: Date.now() - started, output, text, session };
+  // REQ-GATE-84: only a Claude call given a schema has a structured answer.
+  const structured = schema && tier.provider === 'claude' ? { structured: structuredOutput(r.stdout ?? '') } : {};
+  return { status, usage: parsed.usage, cost, durationMs: Date.now() - started, output, text, session, ...structured };
 }
