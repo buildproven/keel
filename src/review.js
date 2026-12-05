@@ -119,6 +119,79 @@ export function parseFindings(text, changed) {
 }
 const VERDICT = /^VERDICT:\s*(pass|block)\s*$/im;
 
+/**
+ * Whether `value` fits `schema`, for the subset of JSON Schema Keel sends with `--json-schema` (REQ-GATE-85): `type`
+ * object, array, string or integer, `enum`, `properties`, `required`, `items`, `minLength`, `minimum`. Keel checks the
+ * answer itself, so a reply the CLI let through off-schema is still no answer.
+ */
+function fits(schema, value) {
+  if (schema.enum && !schema.enum.includes(value)) return false;
+  switch (schema.type) {
+    case 'object':
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+      if (!(schema.required ?? []).every((k) => Object.hasOwn(value, k))) return false;
+      return Object.entries(schema.properties ?? {}).every(([k, s]) => !Object.hasOwn(value, k) || fits(s, value[k]));
+    case 'array':
+      return Array.isArray(value) && (!schema.items || value.every((v) => fits(schema.items, v)));
+    case 'string':
+      return typeof value === 'string' && value.trim().length >= (schema.minLength ?? 0);
+    case 'integer':
+      return Number.isInteger(value) && value >= (schema.minimum ?? -Infinity);
+    default:
+      throw new Error(`fits: schema type ${JSON.stringify(schema.type)} is not supported`);
+  }
+}
+
+/** The review answer a Claude reviewer gives in `structured_output` (REQ-GATE-84), the same fields as a FINDING line. */
+const REVIEW_SCHEMA = {
+  type: 'object',
+  properties: {
+    findings: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low', 'info'] },
+          path: { type: 'string', minLength: 1, description: 'a path from the diff' },
+          line: { type: 'integer', minimum: 0 },
+          text: { type: 'string', minLength: 1, description: 'what is wrong and why' },
+        },
+        required: ['severity', 'path', 'line', 'text'],
+      },
+    },
+    verdict: { type: 'string', enum: ['pass', 'block'] },
+  },
+  required: ['findings', 'verdict'],
+};
+
+/** A one-word answer with its reason (REQ-GATE-84): `pattern` reads a text reply, `schema` a Claude reply. */
+const answerForm = (pattern, words) => ({
+  pattern,
+  words,
+  schema: {
+    type: 'object',
+    properties: {
+      word: { type: 'string', enum: words },
+      reason: { type: 'string', minLength: 1, description: `the reason that follows ${words.join(' or ')}` },
+    },
+    required: ['word', 'reason'],
+  },
+});
+
+/** Whether a tier answers through `--json-schema` (REQ-GATE-84, REQ-GATE-86): Claude does; Codex and exec answer in text. */
+const structured = (tier) => tier.provider === 'claude';
+
+/**
+ * The sentence that asks for a `form` answer, `reasons` giving what follows each word (REQ-GATE-84): one text line, or
+ * for a Claude tier (`json`) the `word` and `reason` fields of its --json-schema.
+ */
+const askFor = (form, reasons, json) => {
+  const [yes, no] = form.words;
+  return json
+    ? `Set word to ${yes}, with reason ${reasons[0]}, or to ${no}, with reason ${reasons[1]}.`
+    : `Answer with exactly one line: ${yes}: ${reasons[0]} or ${no}: ${reasons[1]}.`;
+};
+
 const clip = (diff) =>
   diff.length > MAX_DIFF_CHARS ? `${diff.slice(0, MAX_DIFF_CHARS)}\n…(truncated; read the files in this checkout)` : diff;
 
@@ -141,17 +214,32 @@ const previousSection = (previous) =>
       ]
     : [];
 
-const reviewPrompt = (card, diff, previous) =>
+// How a reviewer writes its answer: text lines, or the `--json-schema` fields for a Claude reviewer (REQ-GATE-84).
+const ANSWER = {
+  text: {
+    finding: 'One line per defect: FINDING <critical|high|medium|low> <path>:<line> <what is wrong and why>. Use a path from the diff.',
+    info: '`FINDING info <path>:<line> <text>`',
+    verdict: 'End with exactly one line: VERDICT: pass or VERDICT: block.',
+  },
+  structured: {
+    finding:
+      'Report each defect as one finding: severity (critical, high, medium or low), path (a path from the diff), line, and text (what is wrong and why).',
+    info: 'a finding at severity info',
+    verdict: 'Set verdict to pass or block.',
+  },
+};
+
+const reviewPrompt = (card, diff, previous, form = ANSWER.text) =>
   [
     'You review a change another model made in this git checkout. Do not edit files.',
     'Report only real defects: behavior that contradicts the card, a bug, a security hole, or broken existing behavior. No style notes.',
-    'One line per defect: FINDING <critical|high|medium|low> <path>:<line> <what is wrong and why>. Use a path from the diff.',
+    form.finding,
     ...(previous
       ? [
-          'This change was reviewed before; the findings and the change since then are below. Use medium or higher only for a previous finding that is not fixed, or a defect in the change since the previous review. Report any other defect at low. Report again, at its own severity, any previous finding that is not fixed; a previous info note that is not fixed is `FINDING info <path>:<line> <text>`, which never blocks.',
+          `This change was reviewed before; the findings and the change since then are below. Use medium or higher only for a previous finding that is not fixed, or a defect in the change since the previous review. Report any other defect at low. Report again, at its own severity, any previous finding that is not fixed; a previous info note that is not fixed is ${form.info}, which never blocks.`,
         ]
       : []),
-    'End with exactly one line: VERDICT: pass or VERDICT: block.',
+    form.verdict,
     '',
     '# Card',
     builderText(card),
@@ -279,10 +367,14 @@ function reviewWith({ repo, base, head, card, config, changed, reviewer, previou
     head,
     checkout,
   )((dir) => {
-    const w = runWorker(effort ? { ...reviewer, effort } : reviewer, reviewPrompt(card, diff, previous), dir, config);
+    // A Claude reviewer answers through --json-schema, read from structured_output only (REQ-GATE-84, REQ-GATE-85).
+    const json = structured(reviewer);
+    const prompt = reviewPrompt(card, diff, previous, json ? ANSWER.structured : ANSWER.text);
+    const w = runWorker(effort ? { ...reviewer, effort } : reviewer, prompt, dir, config, null, json ? REVIEW_SCHEMA : null);
     recordReviewSpend(spendFile, family(reviewer), w.usage); // The window is shared by every session (REQ-GATE-24).
     const meta = { reviewer: label(reviewer), ...(effort ? { effort } : {}), cost: w.cost, usage: w.usage };
-    if (w.status !== 'ok' || !VERDICT.test(w.text))
+    const answered = w.status === 'ok' && (json ? fits(REVIEW_SCHEMA, w.structured) : VERDICT.test(w.text));
+    if (!answered)
       return {
         name: 'review',
         pass: false,
@@ -290,10 +382,13 @@ function reviewWith({ repo, base, head, card, config, changed, reviewer, previou
         output: w.output.slice(-2000),
         ...meta,
       };
-    const findings = parseFindings(
-      w.text,
-      changed.map((f) => f.path),
-    );
+    const paths = changed.map((f) => f.path);
+    // As in the text path, a finding on an unchanged file is dropped (REQ-GATE-21).
+    const findings = json
+      ? w.structured.findings
+          .filter((f) => paths.includes(f.path))
+          .map((f) => ({ severity: f.severity, path: f.path, line: f.line, text: f.text.trim() }))
+      : parseFindings(w.text, paths);
     // An info finding never blocks, whatever reviewBlock is (REQ-GATE-41).
     const blocks = (f) => SEVERITIES.includes(f.severity) && SEVERITIES.indexOf(f.severity) <= SEVERITIES.indexOf(config.reviewBlock);
     const unparsed = findings.filter((f) => f.unparsed).map((f) => f.unparsed);
@@ -310,15 +405,25 @@ function reviewWith({ repo, base, head, card, config, changed, reviewer, previou
   });
 }
 
-const APPROVAL = /^(APPROVE|DENY):\s*(.+)$/m;
+const APPROVAL = answerForm(/^(APPROVE|DENY):\s*(.+)$/m, ['APPROVE', 'DENY']);
+
+/** The `{ word, reason }` a tier answered in `form` (REQ-GATE-84..86), or null: Claude from structured_output only. */
+function answerOf(t, w, form) {
+  if (w.status !== 'ok') return null;
+  if (structured(t)) return fits(form.schema, w.structured) ? { word: w.structured.word, reason: w.structured.reason.trim() } : null;
+  const m = form.pattern.exec(w.text);
+  return m ? { word: m[1], reason: m[2].trim() } : null;
+}
 
 /**
  * Ask `tiers` in turn, in a scratch checkout of `ref` (whatever they write never reaches the build), until one answers
- * a line `pattern` matches: `APPROVE: …` or `DENY: …` (REQ-RUN-30, REQ-GATE-44), or `DEFECT: …` or `VALID: …`
- * (REQ-RUN-46). Returns { answer: { word, approved, by, reason } | null, missed, spent: { cost, usage, unpriced? } }:
- * how each tier that gave no answer ended (REQ-GATE-44), and what every tier that ran spent (REQ-LED-13).
+ * in `form`: `APPROVE: …` or `DENY: …` (REQ-RUN-30, REQ-GATE-44), or `DEFECT: …` or `VALID: …` (REQ-RUN-46), as a
+ * text line, or for a Claude tier as `{ word, reason }` through --json-schema (REQ-GATE-84). `prompt(json)` builds the
+ * prompt for one tier, so a Claude tier is asked for the schema fields and others for the line. Returns { answer: { word,
+ * approved, by, reason } | null, missed, spent: { cost, usage, unpriced? } }: how each tier that gave no answer ended
+ * (REQ-GATE-44), and what every tier that ran spent (REQ-LED-13).
  */
-function askApproval({ tiers, prompt, repo, ref, config, pattern = APPROVAL, checkout = null }) {
+function askApproval({ tiers, prompt, repo, ref, config, form = APPROVAL, checkout = null }) {
   let cost = null;
   let usage = null;
   let unknown = false;
@@ -330,17 +435,26 @@ function askApproval({ tiers, prompt, repo, ref, config, pattern = APPROVAL, che
   )((dir) => {
     let answer = null;
     for (const t of tiers) {
-      const w = runWorker(t, prompt, dir, config);
+      const w = runWorker(t, prompt(structured(t)), dir, config, null, structured(t) ? form.schema : null);
       cost = addCost(cost, w.cost);
       usage = addUsage(usage, w.usage);
       unknown ||= unpriced(w);
-      const m = w.status === 'ok' ? pattern.exec(w.text) : null;
-      if (m) {
-        answer = { word: m[1], approved: m[1] === 'APPROVE', by: label(t), reason: m[2].trim() };
+      const a = answerOf(t, w, form);
+      if (a) {
+        answer = { word: a.word, approved: a.word === 'APPROVE', by: label(t), reason: a.reason };
         break;
       }
       const at = retryAt(w.output);
-      missed.push({ reviewer: label(t), family: family(t), status: w.status, ...(at ? { retryAt: at } : {}), output: w.output });
+      // A Claude tier that ran but gave no valid structured_output (REQ-GATE-85) is named as such in `why`.
+      const offSchema = w.status === 'ok' && structured(t) ? { structured: true } : {};
+      missed.push({
+        reviewer: label(t),
+        family: family(t),
+        status: w.status,
+        ...offSchema,
+        ...(at ? { retryAt: at } : {}),
+        output: w.output,
+      });
     }
     return { answer, missed, spent: { cost, usage, ...(unknown ? { unpriced: true } : {}) } };
   });
@@ -348,13 +462,14 @@ function askApproval({ tiers, prompt, repo, ref, config, pattern = APPROVAL, che
 
 /**
  * How each asked tier ended when none answered (REQ-GATE-44): `<tier>: <status> (<first 200 chars of its output>)` for
- * a failed worker, `<tier>: no <words> line` for one that ran and answered off-format. On 2026-10-21 three gates said
- * only "gave no APPROVE or DENY line" while `codex exec` was out of quota.
+ * a failed worker, `<tier>: no <words> line` for one that ran and answered off-format, `<tier>: no valid
+ * structured_output` for a Claude tier that did (REQ-GATE-85). On 2026-10-21 three gates said only "gave no APPROVE or
+ * DENY line" while `codex exec` was out of quota.
  */
 function missedLine(missed, words) {
   return missed
     .map((m) => {
-      if (m.status === 'ok') return `${m.reviewer}: no ${words} line`;
+      if (m.status === 'ok') return m.structured ? `${m.reviewer}: no valid structured_output` : `${m.reviewer}: no ${words} line`;
       const failure = m.output.replace(/\s+/g, ' ').trim().slice(0, 200);
       return `${m.reviewer}: ${m.status}${failure ? ` (${failure})` : ''}`;
     })
@@ -372,27 +487,28 @@ const allOut = (missed) => missed.length > 0 && missed.every((m) => m.status ===
 export function approveEdits({ config, builder, card, request, paths, cwd }) {
   const first = reviewerFor(config, builder);
   if (!first) return null;
-  const prompt = [
-    'A builder working on the card below asks to edit existing test files that Keel locks. Do not edit files.',
-    "Approve only if the card's requirements make what a test currently asserts wrong, so the test must change with the fix.",
-    'Deny a request that would weaken, skip, or delete a check to make a failing test pass, or that the card does not need.',
-    'Answer with exactly one line: APPROVE: <the requirement that makes the test wrong> or DENY: <why>.',
-    '',
-    '# Card',
-    builderText(card),
-    '',
-    '# Files',
-    ...paths,
-    '',
-    "# The builder's reason",
-    request,
-  ].join('\n');
+  const prompt = (json) =>
+    [
+      'A builder working on the card below asks to edit existing test files that Keel locks. Do not edit files.',
+      "Approve only if the card's requirements make what a test currently asserts wrong, so the test must change with the fix.",
+      'Deny a request that would weaken, skip, or delete a check to make a failing test pass, or that the card does not need.',
+      askFor(APPROVAL, ['<the requirement that makes the test wrong>', '<why>'], json),
+      '',
+      '# Card',
+      builderText(card),
+      '',
+      '# Files',
+      ...paths,
+      '',
+      "# The builder's reason",
+      request,
+    ].join('\n');
   const tiers = [first, ...(config.reviewFallback ? fallbackReviewers(config, first) : [])];
   const { answer, spent } = askApproval({ tiers, prompt, repo: cwd, ref: 'HEAD', config });
   return answer ? { approved: answer.approved, by: answer.by, reason: answer.reason, ...spent } : null;
 }
 
-const HELD_OUT_VERDICT = /^(DEFECT|VALID):\s*(.+)$/m;
+const HELD_OUT_VERDICT = answerForm(/^(DEFECT|VALID):\s*(.+)$/m, ['DEFECT', 'VALID']);
 
 /**
  * Ask the other family whether held-out tests that failed the same way on two builds are defective (REQ-RUN-46): the
@@ -407,21 +523,22 @@ const HELD_OUT_VERDICT = /^(DEFECT|VALID):\s*(.+)$/m;
 export function judgeHeldOut({ config, builder, card, files, output, cwd, head, reserved = new Map() }) {
   const first = reviewerFor(config, builder);
   if (!first) return { answer: null, why: 'no verdict: no tier of another family than the builder', cost: null, usage: null };
-  const prompt = [
-    'Held-out acceptance tests, written by another model from the card below, failed on two builds of the card in a row with the same failing test. The builder never sees these tests. This checkout is the latest build. Do not edit files.',
-    'Decide whether the tests are defective, so that no correct implementation of the card could pass them: they assert what the card does not require or contradict it, depend on names or structure the card does not give, contradict themselves, or wait for a state that never occurs.',
-    'Otherwise they are valid and the build does not meet the card.',
-    'Answer with exactly one line: DEFECT: <why> or VALID: <why>.',
-    '',
-    '# Card',
-    builderText(card),
-    '',
-    '# Held-out tests',
-    clip(files.map((f) => `## ${f.path}\n${f.text}`).join('\n\n')),
-    '',
-    '# Held-out output on this build',
-    output,
-  ].join('\n');
+  const prompt = (json) =>
+    [
+      'Held-out acceptance tests, written by another model from the card below, failed on two builds of the card in a row with the same failing test. The builder never sees these tests. This checkout is the latest build. Do not edit files.',
+      'Decide whether the tests are defective, so that no correct implementation of the card could pass them: they assert what the card does not require or contradict it, depend on names or structure the card does not give, contradict themselves, or wait for a state that never occurs.',
+      'Otherwise they are valid and the build does not meet the card.',
+      askFor(HELD_OUT_VERDICT, ['<why>', '<why>'], json),
+      '',
+      '# Card',
+      builderText(card),
+      '',
+      '# Held-out tests',
+      clip(files.map((f) => `## ${f.path}\n${f.text}`).join('\n\n')),
+      '',
+      '# Held-out output on this build',
+      output,
+    ].join('\n');
   const chain = [first, ...(config.reviewFallback ? fallbackReviewers(config, first) : [])];
   const window = (t) => reserved.get(t.provider) ?? reserved.get(family(t));
   // Not asked: the builder's own tier judging its own failure, and a provider kept for its plan reserve (REQ-RUN-46a).
@@ -434,7 +551,7 @@ export function judgeHeldOut({ config, builder, card, files, output, cwd, head, 
     );
   const tiers = chain.filter((t) => !skipped.some((s) => s.reviewer === label(t)));
   const asked = tiers.length
-    ? askApproval({ tiers, prompt, repo: cwd, ref: head, config, pattern: HELD_OUT_VERDICT })
+    ? askApproval({ tiers, prompt, repo: cwd, ref: head, config, form: HELD_OUT_VERDICT })
     : { answer: null, missed: [], spent: { cost: null, usage: null } };
   const { answer, spent } = asked;
   const at = (m) => chain.findIndex((t) => label(t) === m.reviewer);
@@ -464,18 +581,20 @@ export function testEditStage({ repo, from, head, card, config, reviewer, files,
     ...extra,
   });
   if (!reviewer) return result(false, 'no cross-family reviewer to approve the edit');
-  const prompt = [
-    'Another model changed existing test files that Keel locks, while building the card below. Do not edit files.',
-    'Decide whether the test diff weakens what the tests check: an assertion removed or loosened, a narrower input, an expected value changed to fit wrong behavior, or a case skipped, deleted, or made unreachable.',
-    "A test may change an expected value only where the card's requirements make the old value wrong.",
-    'Answer with exactly one line: APPROVE: <why the edited tests check at least as much as before> or DENY: <what the edit weakens>.',
-    '',
-    '# Card',
-    builderText(card),
-    '',
-    '# Test diff',
-    clip(git(['diff', '--text', '--no-textconv', from, head, '--', ...files], repo)),
-  ].join('\n');
+  const testDiff = clip(git(['diff', '--text', '--no-textconv', from, head, '--', ...files], repo));
+  const prompt = (json) =>
+    [
+      'Another model changed existing test files that Keel locks, while building the card below. Do not edit files.',
+      'Decide whether the test diff weakens what the tests check: an assertion removed or loosened, a narrower input, an expected value changed to fit wrong behavior, or a case skipped, deleted, or made unreachable.',
+      "A test may change an expected value only where the card's requirements make the old value wrong.",
+      askFor(APPROVAL, ['<why the edited tests check at least as much as before>', '<what the edit weakens>'], json),
+      '',
+      '# Card',
+      builderText(card),
+      '',
+      '# Test diff',
+      testDiff,
+    ].join('\n');
   const tiers = [
     reviewer,
     ...(config.reviewFallback ? fallbackReviewers(config, reviewer).filter((t) => family(t) === family(reviewer)) : []),
