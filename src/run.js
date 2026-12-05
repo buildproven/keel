@@ -482,6 +482,31 @@ function checkHeldOut({ repo, card, hash, config, t, baseSha, runId, heldDir, wt
   return false;
 }
 
+/**
+ * Gate the head against a replaced held-out set (REQ-RUN-46e, -46f): the row records `heldOutRegate: { head, pass }`
+ * and takes this gate's result, time, and pending review; its review spend adds to the defect check's (REQ-LED-13).
+ */
+function regateHeldOut({ row, wt, baseSha, card, config, t, log, continues }) {
+  const start = Date.now();
+  const receipt = gateWorktree({ wt, baseSha, card, config, t, log, continues });
+  row.heldOutRegate = { head: receipt.head, pass: receipt.pass };
+  Object.assign(row, { gatePass: receipt.pass, head: receipt.head, gateMs: (row.gateMs ?? 0) + Date.now() - start });
+  delete row.pendingReview;
+  if (receipt.results.every((r) => r.pass || (r.name === 'review' && r.problems.every((p) => p.rule === 'review-unavailable'))))
+    row.pendingReview = !receipt.pass;
+  const spent = reviewSpend(receipt.results);
+  if (spent) {
+    const costs = [row.reviewCost, spent.reviewCost].filter((c) => typeof c === 'number');
+    Object.assign(row, {
+      reviewer: spent.reviewer,
+      reviewCost: costs.length ? costs.reduce((a, b) => a + b, 0) : null,
+      reviewUsage: addUsage(row.reviewUsage ?? null, spent.reviewUsage),
+      reviewUnpriced: Boolean(row.reviewUnpriced) || spent.reviewUnpriced,
+    });
+  }
+  return receipt;
+}
+
 function excludeShared(repo, dirs) {
   const file = resolve(repo, git(['rev-parse', '--git-common-dir'], repo).trim(), 'info', 'exclude');
   const current = existsSync(file) ? readFileSync(file, 'utf8') : '';
@@ -1408,6 +1433,11 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
         if (heldOutReplaced) {
           card = { ...card, heldOut: heldDir };
           heldOutChecked = false;
+          // The head may already meet the card: gate it against the new set before another build or a stop (REQ-RUN-46e).
+          if (w.status === 'ok' && !configFailure && !baseRed && revParse('HEAD', wt) === receipt.head && !isDirty(wt)) {
+            log(`gating ${receipt.head} against the new held-out tests before another build`);
+            receipt = regateHeldOut({ row, wt, baseSha, card, config, t, log, continues: carriedFrom });
+          }
         }
       }
       heldOutFailed = heldOutReplaced ? null : failing;
