@@ -167,6 +167,7 @@ const REVIEW_SCHEMA = {
 /** A one-word answer with its reason (REQ-GATE-84): `pattern` reads a text reply, `schema` a Claude reply. */
 const answerForm = (pattern, words) => ({
   pattern,
+  words,
   schema: {
     type: 'object',
     properties: {
@@ -179,6 +180,17 @@ const answerForm = (pattern, words) => ({
 
 /** Whether a tier answers through `--json-schema` (REQ-GATE-84, REQ-GATE-86): Claude does; Codex and exec answer in text. */
 const structured = (tier) => tier.provider === 'claude';
+
+/**
+ * The sentence that asks for a `form` answer, `reasons` giving what follows each word (REQ-GATE-84): one text line, or
+ * for a Claude tier (`json`) the `word` and `reason` fields of its --json-schema.
+ */
+const askFor = (form, reasons, json) => {
+  const [yes, no] = form.words;
+  return json
+    ? `Set word to ${yes}, with reason ${reasons[0]}, or to ${no}, with reason ${reasons[1]}.`
+    : `Answer with exactly one line: ${yes}: ${reasons[0]} or ${no}: ${reasons[1]}.`;
+};
 
 const clip = (diff) =>
   diff.length > MAX_DIFF_CHARS ? `${diff.slice(0, MAX_DIFF_CHARS)}\n…(truncated; read the files in this checkout)` : diff;
@@ -406,7 +418,8 @@ function answerOf(t, w, form) {
 /**
  * Ask `tiers` in turn, in a scratch checkout of `ref` (whatever they write never reaches the build), until one answers
  * in `form`: `APPROVE: …` or `DENY: …` (REQ-RUN-30, REQ-GATE-44), or `DEFECT: …` or `VALID: …` (REQ-RUN-46), as a
- * text line, or for a Claude tier as `{ word, reason }` through --json-schema (REQ-GATE-84). Returns { answer: { word,
+ * text line, or for a Claude tier as `{ word, reason }` through --json-schema (REQ-GATE-84). `prompt(json)` builds the
+ * prompt for one tier, so a Claude tier is asked for the schema fields and others for the line. Returns { answer: { word,
  * approved, by, reason } | null, missed, spent: { cost, usage, unpriced? } }: how each tier that gave no answer ended
  * (REQ-GATE-44), and what every tier that ran spent (REQ-LED-13).
  */
@@ -422,7 +435,7 @@ function askApproval({ tiers, prompt, repo, ref, config, form = APPROVAL, checko
   )((dir) => {
     let answer = null;
     for (const t of tiers) {
-      const w = runWorker(t, prompt, dir, config, null, structured(t) ? form.schema : null);
+      const w = runWorker(t, prompt(structured(t)), dir, config, null, structured(t) ? form.schema : null);
       cost = addCost(cost, w.cost);
       usage = addUsage(usage, w.usage);
       unknown ||= unpriced(w);
@@ -474,21 +487,22 @@ const allOut = (missed) => missed.length > 0 && missed.every((m) => m.status ===
 export function approveEdits({ config, builder, card, request, paths, cwd }) {
   const first = reviewerFor(config, builder);
   if (!first) return null;
-  const prompt = [
-    'A builder working on the card below asks to edit existing test files that Keel locks. Do not edit files.',
-    "Approve only if the card's requirements make what a test currently asserts wrong, so the test must change with the fix.",
-    'Deny a request that would weaken, skip, or delete a check to make a failing test pass, or that the card does not need.',
-    'Answer with exactly one line: APPROVE: <the requirement that makes the test wrong> or DENY: <why>.',
-    '',
-    '# Card',
-    builderText(card),
-    '',
-    '# Files',
-    ...paths,
-    '',
-    "# The builder's reason",
-    request,
-  ].join('\n');
+  const prompt = (json) =>
+    [
+      'A builder working on the card below asks to edit existing test files that Keel locks. Do not edit files.',
+      "Approve only if the card's requirements make what a test currently asserts wrong, so the test must change with the fix.",
+      'Deny a request that would weaken, skip, or delete a check to make a failing test pass, or that the card does not need.',
+      askFor(APPROVAL, ['<the requirement that makes the test wrong>', '<why>'], json),
+      '',
+      '# Card',
+      builderText(card),
+      '',
+      '# Files',
+      ...paths,
+      '',
+      "# The builder's reason",
+      request,
+    ].join('\n');
   const tiers = [first, ...(config.reviewFallback ? fallbackReviewers(config, first) : [])];
   const { answer, spent } = askApproval({ tiers, prompt, repo: cwd, ref: 'HEAD', config });
   return answer ? { approved: answer.approved, by: answer.by, reason: answer.reason, ...spent } : null;
@@ -509,21 +523,22 @@ const HELD_OUT_VERDICT = answerForm(/^(DEFECT|VALID):\s*(.+)$/m, ['DEFECT', 'VAL
 export function judgeHeldOut({ config, builder, card, files, output, cwd, head, reserved = new Map() }) {
   const first = reviewerFor(config, builder);
   if (!first) return { answer: null, why: 'no verdict: no tier of another family than the builder', cost: null, usage: null };
-  const prompt = [
-    'Held-out acceptance tests, written by another model from the card below, failed on two builds of the card in a row with the same failing test. The builder never sees these tests. This checkout is the latest build. Do not edit files.',
-    'Decide whether the tests are defective, so that no correct implementation of the card could pass them: they assert what the card does not require or contradict it, depend on names or structure the card does not give, contradict themselves, or wait for a state that never occurs.',
-    'Otherwise they are valid and the build does not meet the card.',
-    'Answer with exactly one line: DEFECT: <why> or VALID: <why>.',
-    '',
-    '# Card',
-    builderText(card),
-    '',
-    '# Held-out tests',
-    clip(files.map((f) => `## ${f.path}\n${f.text}`).join('\n\n')),
-    '',
-    '# Held-out output on this build',
-    output,
-  ].join('\n');
+  const prompt = (json) =>
+    [
+      'Held-out acceptance tests, written by another model from the card below, failed on two builds of the card in a row with the same failing test. The builder never sees these tests. This checkout is the latest build. Do not edit files.',
+      'Decide whether the tests are defective, so that no correct implementation of the card could pass them: they assert what the card does not require or contradict it, depend on names or structure the card does not give, contradict themselves, or wait for a state that never occurs.',
+      'Otherwise they are valid and the build does not meet the card.',
+      askFor(HELD_OUT_VERDICT, ['<why>', '<why>'], json),
+      '',
+      '# Card',
+      builderText(card),
+      '',
+      '# Held-out tests',
+      clip(files.map((f) => `## ${f.path}\n${f.text}`).join('\n\n')),
+      '',
+      '# Held-out output on this build',
+      output,
+    ].join('\n');
   const chain = [first, ...(config.reviewFallback ? fallbackReviewers(config, first) : [])];
   const window = (t) => reserved.get(t.provider) ?? reserved.get(family(t));
   // Not asked: the builder's own tier judging its own failure, and a provider kept for its plan reserve (REQ-RUN-46a).
@@ -566,18 +581,20 @@ export function testEditStage({ repo, from, head, card, config, reviewer, files,
     ...extra,
   });
   if (!reviewer) return result(false, 'no cross-family reviewer to approve the edit');
-  const prompt = [
-    'Another model changed existing test files that Keel locks, while building the card below. Do not edit files.',
-    'Decide whether the test diff weakens what the tests check: an assertion removed or loosened, a narrower input, an expected value changed to fit wrong behavior, or a case skipped, deleted, or made unreachable.',
-    "A test may change an expected value only where the card's requirements make the old value wrong.",
-    'Answer with exactly one line: APPROVE: <why the edited tests check at least as much as before> or DENY: <what the edit weakens>.',
-    '',
-    '# Card',
-    builderText(card),
-    '',
-    '# Test diff',
-    clip(git(['diff', '--text', '--no-textconv', from, head, '--', ...files], repo)),
-  ].join('\n');
+  const testDiff = clip(git(['diff', '--text', '--no-textconv', from, head, '--', ...files], repo));
+  const prompt = (json) =>
+    [
+      'Another model changed existing test files that Keel locks, while building the card below. Do not edit files.',
+      'Decide whether the test diff weakens what the tests check: an assertion removed or loosened, a narrower input, an expected value changed to fit wrong behavior, or a case skipped, deleted, or made unreachable.',
+      "A test may change an expected value only where the card's requirements make the old value wrong.",
+      askFor(APPROVAL, ['<why the edited tests check at least as much as before>', '<what the edit weakens>'], json),
+      '',
+      '# Card',
+      builderText(card),
+      '',
+      '# Test diff',
+      testDiff,
+    ].join('\n');
   const tiers = [
     reviewer,
     ...(config.reviewFallback ? fallbackReviewers(config, reviewer).filter((t) => family(t) === family(reviewer)) : []),

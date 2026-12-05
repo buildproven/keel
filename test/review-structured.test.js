@@ -27,16 +27,16 @@ const codexEvents = (text) =>
   ].join('\n');
 
 /**
- * Stand-in `claude` and `codex` CLIs that print `out[name]` and append their argv as one JSON line to the log, put
- * first on PATH while `fn` runs. Returns fn's result and the logged argv per CLI.
+ * Stand-in `claude` and `codex` CLIs that print `out[name]` and append their argv and prompt as one JSON line to the
+ * log, put first on PATH while `fn` runs. Returns fn's result and the logged calls.
  */
 function withClis(out, fn) {
   const bin = tmp('keel-clis-');
   const log = join(bin, 'argv.jsonl');
   for (const name of ['claude', 'codex']) {
     const file = join(bin, name);
-    const body = `const fs = require('fs'); fs.readFileSync(0);
-fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cli: ${JSON.stringify(name)}, argv: process.argv.slice(2) }) + '\\n');
+    const body = `const fs = require('fs'); const prompt = fs.readFileSync(0, 'utf8');
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cli: ${JSON.stringify(name)}, argv: process.argv.slice(2), prompt }) + '\\n');
 process.stdout.write(${JSON.stringify(out[name] ?? '')});`;
     writeFileSync(file, `#!${process.execPath}\n${body}\n`);
     chmodSync(file, 0o755);
@@ -191,4 +191,50 @@ test('REQ-GATE-86 a Codex reviewer still answers in text, with no --json-schema'
   const reviewed = review([codex], { codex: codexEvents('VERDICT: pass\n') });
   assert.equal(reviewed.result.pass, true);
   assert.ok(!reviewed.calls[0].argv.includes('--json-schema'));
+});
+
+test('REQ-GATE-84 an approval, test-edit, or held-out prompt asks a Claude tier for the schema fields and a Codex tier for the line', () => {
+  const builder = { provider: 'exec', family: 'other', model: 'b', effort: 'low', command: ['true'] };
+  // Both tiers give no answer, so each is asked and its prompt logged.
+  const out = { claude: claudeResult('none'), codex: codexEvents('none') };
+  const config = fixtureConfig({ review: true, reviewFallback: true, tiers: [codex, claude] });
+  const { dir, base } = fixtureRepo();
+  const head = commit(dir, { 'test/basic.test.js': "import assert from 'node:assert';\nassert.ok(true);\nassert.ok(1);\n" });
+  const asks = {
+    approval: [
+      /Set word to APPROVE, with reason <the requirement that makes the test wrong>, or to DENY, with reason <why>\./,
+      'Answer with exactly one line: APPROVE: <the requirement that makes the test wrong> or DENY: <why>.',
+    ],
+    held: [
+      /Set word to DEFECT, with reason <why>, or to VALID, with reason <why>\./,
+      'Answer with exactly one line: DEFECT: <why> or VALID: <why>.',
+    ],
+    edits: [
+      /Set word to APPROVE, with reason <why the edited tests check at least as much as before>, or to DENY, with reason <what the edit weakens>\./,
+      'Answer with exactly one line: APPROVE: <why the edited tests check at least as much as before> or DENY: <what the edit weakens>.',
+    ],
+  };
+  const runs = {
+    approval: () => approveEdits({ config, builder, card, request: 'need it', paths: ['test/basic.test.js'], cwd: dir }),
+    held: () => judgeHeldOut({ config, builder, card, files: [{ path: 'h.test.js', text: 'x' }], output: 'fail', cwd: dir, head }),
+    // Same-family fallbacks only: a second Claude tier stands in for the reviewer's own family.
+    edits: () =>
+      testEditStage({
+        repo: dir,
+        from: base,
+        head,
+        card,
+        config: { ...config, tiers: [claude, { ...claude, model: 'sonnet' }] },
+        reviewer: { ...claude, model: 'sonnet' },
+        files: ['test/basic.test.js'],
+      }),
+  };
+  for (const [kind, [structuredAsk, textLine]] of Object.entries(asks)) {
+    const { calls } = withClis(out, runs[kind]);
+    const claudeCall = calls.find((c) => c.cli === 'claude');
+    assert.match(claudeCall.prompt, structuredAsk, kind);
+    assert.ok(!claudeCall.prompt.includes('Answer with exactly one line'), `${kind}: no text-line wording with --json-schema`);
+    if (kind === 'edits') continue; // no Codex tier is asked for a Claude reviewer's test edits
+    assert.ok(calls.find((c) => c.cli === 'codex').prompt.includes(textLine), `${kind}: the Codex prompt keeps its line`);
+  }
 });
