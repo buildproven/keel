@@ -1312,7 +1312,12 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
       if (resume) row.continued = true;
       session = r.session ? { tier: t, id: r.session } : null;
       if (r.session) row.session = r.session;
-      return r;
+      if (r.status !== 'unchecked') return r;
+      // REQ-RUN-91: the worker finished, but auto mode could not check some of its actions, so they did not run. Its
+      // diff is gated like an `ok` attempt's, a gate failure escalates like every other one, and the row keeps the mark.
+      row.unchecked = true;
+      log(`attempt ${attempt}: auto mode could not check some worker actions, so they did not run; gating its diff`);
+      return { ...r, status: 'ok' };
     };
     try {
       // The first attempt of a resumed run gates the kept head instead of building (REQ-RUN-25).
