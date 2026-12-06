@@ -17,6 +17,15 @@ export class CardError extends UsageError {}
 /** Review finding severities, most severe first (REQ-GATE-21). */
 export const SEVERITIES = ['critical', 'high', 'medium', 'low'];
 
+/**
+ * Linear's Free plan allows 250 issues; archived issues do not count, and at the limit no issue can be created
+ * (linear.app/pricing, read 2026-12-06; REQ-CLI-16). `keel doctor` warns from LINEAR_WARN_AT, and `keel poll` holds
+ * follow-ups there by default (REQ-LINEAR-60), so both agree. Defined here, not in doctor.js, which imports gate.js:
+ * config.js stays free of that import cycle.
+ */
+export const LINEAR_ISSUE_LIMIT = 250;
+export const LINEAR_WARN_AT = LINEAR_ISSUE_LIMIT - 50;
+
 export const DEFAULTS = {
   // No default checks/testCommand (REQ-CFG-1): the gate is language-free (REQ-PROJ-1) and must not
   // guess a project's toolchain. Run `keel init` to propose them, or set them in keel.json yourself.
@@ -136,8 +145,9 @@ export const DEFAULTS = {
   followUpsPerDay: 20,
   // Most Keel-filed follow-ups a project may hold unbuilt (Backlog or Todo) before filing waits (REQ-LINEAR-42); 0 = no limit.
   followUpOpenMax: 8,
-  // Unarchived Linear issues in the workspace at which `keel poll` stops filing found work (REQ-LINEAR-37, REQ-LINEAR-57); 0 = off.
-  followUpHoldAt: 50,
+  // Unarchived Linear issues in the workspace at which `keel poll` stops filing found work (REQ-LINEAR-37); 0 = off. The
+  // `keel doctor` WARN level, 50 below Linear's limit (REQ-LINEAR-60); `followUpOpenMax` paces the backlog per project.
+  followUpHoldAt: LINEAR_WARN_AT,
   // Days with no activity after which `keel poll` cancels an open issue (REQ-LINEAR-57); 0 = off.
   staleDays: 14,
   // Days with no activity after which `keel poll` cancels an unbuilt `Review:` or `Audit #` follow-up (REQ-LINEAR-57); 0 = off.

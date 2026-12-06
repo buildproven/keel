@@ -78,7 +78,7 @@ test('REQ-LINEAR-39 archiveClosed reads every page of the project closed issues 
   ]);
   assert.deepEqual(await linearHttpClient().archiveClosed(), ['BUI-1', 'BUI-2']);
   // No project filter: closed issues of unpolled projects, and of none, count toward the limit too.
-  assert.deepEqual(calls[0].variables.filter, { state: { type: { in: ['completed', 'canceled'] } } });
+  assert.deepEqual(calls[0].variables.filter, { state: { type: { in: ['completed', 'canceled', 'duplicate'] } } });
   assert.equal(calls[1].variables.after, 'c1');
   assert.deepEqual(
     calls.slice(2).map((c) => [/issueArchive/.test(c.query), c.variables.id]),

@@ -42,7 +42,8 @@ const fileOnly = (dir, client, over = {}) => {
     repo: dir,
     project: 'x',
     client,
-    config: fixtureConfig({ followUpsPerDay: 5, ...over }),
+    // These tests pin the hold mechanism at 50; the default (200) is REQ-LINEAR-60's test.
+    config: fixtureConfig({ followUpsPerDay: 5, followUpHoldAt: 50, ...over }),
     runFn: () => assert.fail('file-only must not build'),
     fileOnly: true,
     capacityFn: () => client.capacity(),
@@ -127,8 +128,8 @@ test('REQ-LINEAR-37 with nothing queued the count is not read', async () => {
   assert.equal(client.reads(), 0);
 });
 
-test('REQ-LINEAR-37 followUpHoldAt defaults to 50 and must be an integer >= 0', () => {
-  assert.equal(DEFAULTS.followUpHoldAt, 50);
+test('REQ-LINEAR-37 followUpHoldAt defaults to 200 and must be an integer >= 0', () => {
+  assert.equal(DEFAULTS.followUpHoldAt, 200);
   const { dir } = fixtureRepo();
   const at = (cfg) => commit(dir, { 'keel.json': JSON.stringify({ checks: { test: FIXTURE_TEST }, testCommand: FIXTURE_TEST, ...cfg }) });
   for (const bad of [-1, 1.5, '200', null]) assert.throws(() => loadConfig(dir, at({ followUpHoldAt: bad })), /followUpHoldAt/);
