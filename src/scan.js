@@ -36,7 +36,6 @@ const BYPASS_MARKERS = [
   /\/\*\s*eslint\s+[@\w/-]+\s*:/, // JS/TS inline rule config (`/* eslint rule: "off" */`)
   /\b(?:oxlint-disable|deno-lint-ignore|biome-ignore|prettier-ignore)\b/, // JS/TS linters and formatter
   /@ts-(?:ignore|nocheck|expect-error)\b/, // TS
-  /:\s*any\b|\bas\s+any\b|<any>/, // TS
   /#\s*type:\s*ignore/, // Python (mypy)
   /#\s*noqa\b/, // Python (flake8/ruff)
   /#\s*ruff:\s*noqa\b/, // Python (ruff, file-level)
@@ -56,13 +55,24 @@ const BYPASS_MARKERS = [
   /#\s*shellcheck\s+disable=/, // shell
 ];
 
-const hits = (lines, patterns, rule) =>
-  lines
-    .filter(({ text }) => patterns.some((p) => p.test(text)))
-    .map(({ path, line, text }) => ({ rule, path, line, text: text.trim().slice(0, 160) }));
+const hits = (lines, isHit, rule) =>
+  lines.filter(isHit).map(({ path, line, text }) => ({ rule, path, line, text: text.trim().slice(0, 160) }));
+const matches =
+  (patterns) =>
+  ({ text }) =>
+    patterns.some((p) => p.test(text));
 
-export const findSkipMarkers = (lines) => hits(lines, SKIP_MARKERS, 'skip-marker');
-export const findBypassMarkers = (lines) => hits(lines, BYPASS_MARKERS, 'bypass-marker');
+// The TypeScript `any` escape counts only on a code line of a JS/TS file: in a comment or another language,
+// `: any` is English ("open: any GitHub login"), as in 10 of 12 hits in 14 days to 2026-12-06 (REQ-GATE-87, REQ-GATE-88).
+const ANY_TYPE = /:\s*any\b|\bas\s+any\b|<any>/;
+const JS_TS = /\.(?:jsx?|[cm]js|tsx?|[cm]ts|vue|svelte)$/i;
+// A JSDoc `*` line, not a generator method (`*items(): Iterator<any>`); a `#` line, not a private field (`#cache: any`).
+const COMMENT_START = /^\s*(?:\/\/|\/\*|\*(?![\w$[])|#(?![\w$]))/;
+const anyType = ({ path, text }) => JS_TS.test(path) && !COMMENT_START.test(text) && ANY_TYPE.test(text);
+const bypass = matches(BYPASS_MARKERS);
+
+export const findSkipMarkers = (lines) => hits(lines, matches(SKIP_MARKERS), 'skip-marker');
+export const findBypassMarkers = (lines) => hits(lines, (l) => bypass(l) || anyType(l), 'bypass-marker');
 
 /** Changed paths that match none of the allowed globs. */
 export const outOfScope = (paths, allowed) => (allowed.length ? paths.filter((p) => !matchesAny(p, allowed)) : []);
