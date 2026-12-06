@@ -181,6 +181,7 @@ if (values.version && command) {
     if (values.status && command !== 'gate') throw new UsageError('--status is an option of gate only');
     if (values['wait-review'] !== undefined && command !== 'gate') throw new UsageError('--wait-review is an option of gate only');
     if (values.ship && command !== 'chain') throw new UsageError('--ship is an option of chain only');
+    if (values.headless && command !== 'doctor') throw new UsageError('--headless is an option of doctor only'); // REQ-CLI-21
     if (values.days !== undefined && !(command === 'report' && values.value))
       throw new UsageError('--days is an option of report --value only');
     const waitReviewHours = values['wait-review'] === undefined ? 0 : Number(values['wait-review']);

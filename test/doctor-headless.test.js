@@ -115,3 +115,21 @@ test('REQ-CLI-21 with no claude tier in keel.json, keel doctor --headless starts
   assert.match(r.stderr, /INFO headless no claude tier in keel\.json; nothing to probe/);
   assert.deepEqual(calls(log), []);
 });
+
+test('REQ-CLI-21 --headless on a command other than doctor is a usage error', () => {
+  const { dir } = fixtureRepo();
+  for (const args of [
+    ['gate', '--headless'],
+    ['run', 'card.md', '--headless'],
+    ['report', '--headless'],
+  ]) {
+    const r = spawnSync(process.execPath, [BIN, ...args], {
+      cwd: dir,
+      encoding: 'utf8',
+      env: { ...process.env, KEEL_STATE_DIR: tmp('keel-state-') },
+    });
+    assert.equal(r.status, 2, `${args.join(' ')}: ${r.stderr}`);
+    assert.match(r.stderr, /^keel: --headless is an option of doctor only$/m);
+    assert.doesNotMatch(r.stderr, /\n\s+at /, 'no stack trace');
+  }
+});
