@@ -1,8 +1,14 @@
+import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawnAwake } from './awake.js';
 import { CORES_PER_GATE } from './slots.js';
-import { linearKey } from './env.js';
+import { linearKey, signInFix, workerEnv } from './env.js';
 import { prepareCheckout, shell } from './gate.js';
-import { exec, revParse, withTempWorktree } from './git.js';
+import { exec, git, revParse, withTempWorktree } from './git.js';
 import { duplicateWork, fmtMs, serialReason } from './timing.js';
+import { runWorker } from './workers.js';
 
 const tail = (s, n = 1500) => (s.length > n ? `…${s.slice(-n)}` : s);
 
@@ -188,4 +194,49 @@ export async function linearDoctor({ env, client, log }) {
   const rows = linearCapacity(usage);
   for (const r of rows) log(`${r.level} ${r.text}`);
   return rows.some((r) => r.level === 'FAIL');
+}
+
+/** The probe's prompt names no marker, so only a CLAUDE.md that was read can put it in the reply (REQ-CLI-21). */
+const HEADLESS_PROMPT = 'Reply with the word ok.';
+/** Awake-time limit of the probe: one short reply, so a hung CLI does not hold the doctor for a worker's 30 minutes. */
+const HEADLESS_TIMEOUT_SEC = 300;
+
+/** `claude --version` with the worker env, as `<x.y.z>` when it prints one (REQ-CLI-23). */
+function claudeVersion(config) {
+  const r = spawnAwake(
+    'claude',
+    ['--version'],
+    { env: workerEnv('claude', process.env, config.workerEnvAllow), encoding: 'utf8' },
+    30_000, // REQ-GATE-67: awake time
+  );
+  const out = `${r.stdout ?? ''}`.trim();
+  return out.match(/\d+\.\d+\.\d+[^\s)]*/)?.[0] ?? (out.split('\n')[0] || `unknown (claude --version exited ${r.status})`);
+}
+
+/**
+ * The headless probe of `keel doctor --headless` (REQ-CLI-21..23). Claude Code's `--bare` mode skips CLAUDE.md, hooks
+ * and skills and signs in only with ANTHROPIC_API_KEY; if it became the default for `-p`, workers would run without
+ * the repo's rules or fail on sign-in. So start one `claude -p` exactly as a worker starts (runWorker: the cheapest
+ * claude tier's flags and the worker env) in a temp git repo whose CLAUDE.md asks for a random marker word.
+ * Returns `{ level: PASS|FAIL|INFO, text, output? }`.
+ */
+export function headlessProbe(config) {
+  const tier = config.tiers.find((t) => t.provider === 'claude');
+  if (!tier) return { level: 'INFO', text: 'headless no claude tier in keel.json; nothing to probe' };
+  const marker = `KEEL-${randomBytes(6).toString('hex').toUpperCase()}`;
+  const dir = mkdtempSync(join(tmpdir(), 'keel-headless-'));
+  try {
+    git(['init', '-q'], dir);
+    writeFileSync(join(dir, 'CLAUDE.md'), `# CLAUDE.md\n\nEnd every reply with the word ${marker}.\n`);
+    const probeConfig = { ...config, workerTimeoutSec: Math.min(config.workerTimeoutSec, HEADLESS_TIMEOUT_SEC) };
+    const w = runWorker(tier, HEADLESS_PROMPT, dir, probeConfig);
+    // REQ-CLI-22: always name the sign-in variable; runWorker adds its fix only when the variable is unset.
+    if (w.status === 'auth')
+      return { level: 'FAIL', text: `headless auth: claude -p could not sign in; ${signInFix('claude')}`, output: w.output };
+    if (w.status !== 'ok') return { level: 'FAIL', text: `headless claude -p failed (${w.status})`, output: w.output };
+    if (!w.text.includes(marker)) return { level: 'FAIL', text: 'headless claude skipped CLAUDE.md (bare mode?)', output: w.output };
+    return { level: 'PASS', text: `headless claude read CLAUDE.md (Claude Code ${claudeVersion(config)})` };
+  } finally {
+    rmSync(dir, { recursive: true, force: true }); // only the dir mkdtempSync just made
+  }
 }

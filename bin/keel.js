@@ -7,7 +7,7 @@ import { ISSUE_ID, checkCard, gateCardForIssue, issueBranchHint } from '../src/c
 import { expectedBranch, listParkedWorktrees, removeParkedWorktree } from '../src/clean.js';
 import { CardError, loadConfig, readTrustedCard } from '../src/config.js';
 import { BaseError, branchCard, cardBase, defaultBase, findDefaultBase, policyRef } from '../src/defaults.js';
-import { doctor, keelGateRequired, linearDoctor, mergeReadiness, setupAdvice } from '../src/doctor.js';
+import { doctor, headlessProbe, keelGateRequired, linearDoctor, mergeReadiness, setupAdvice } from '../src/doctor.js';
 import { exec, git } from '../src/git.js';
 import { dora, formatDora } from '../src/dora.js';
 import { escapedDefects, formatEscaped } from '../src/escaped.js';
@@ -67,7 +67,9 @@ const USAGE = `keel — quality gate that picks the model
                                                                check a card before it is built: it parses, and every exact
                                                                path is on base (the base of run) or marked "(new)";
                                                                exits 1 with the fix otherwise
-  keel doctor [--repo <dir>] [--base <ref>]                  run the configured checks on a clean checkout of base; find red ones before a card does
+  keel doctor [--repo <dir>] [--base <ref>] [--headless]     run the configured checks on a clean checkout of base; find red ones before a card does;
+                                                               --headless also starts one claude -p as a worker does and fails
+                                                               when it skips CLAUDE.md (bare mode) or cannot sign in
   keel report [--escaped] [--dora] [--value [--days N]] [--recur]
                                                                ledger summary; --escaped lists fix: commits on files of merged
                                                                Keel changes; --dora prints DORA metrics per repo (30 days);
@@ -117,6 +119,7 @@ try {
       status: { type: 'boolean' },
       'wait-review': { type: 'string' },
       ship: { type: 'boolean' },
+      headless: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
       version: { type: 'boolean', short: 'v' },
     },
@@ -178,6 +181,7 @@ if (values.version && command) {
     if (values.status && command !== 'gate') throw new UsageError('--status is an option of gate only');
     if (values['wait-review'] !== undefined && command !== 'gate') throw new UsageError('--wait-review is an option of gate only');
     if (values.ship && command !== 'chain') throw new UsageError('--ship is an option of chain only');
+    if (values.headless && command !== 'doctor') throw new UsageError('--headless is an option of doctor only'); // REQ-CLI-21
     if (values.days !== undefined && !(command === 'report' && values.value))
       throw new UsageError('--days is an option of report --value only');
     const waitReviewHours = values['wait-review'] === undefined ? 0 : Number(values['wait-review']);
@@ -357,6 +361,15 @@ if (values.version && command) {
       );
       // Room for new Linear issues, when this machine polls Linear (REQ-CLI-16).
       if (await linearDoctor({ env: process.env, client: linearHttpClient, log })) process.exitCode = 1;
+      // Opt-in: one real `claude -p` started as a worker, to catch bare mode or a lost sign-in (REQ-CLI-21..23).
+      if (values.headless) {
+        const probe = headlessProbe(config);
+        log(`${probe.level} ${probe.text}`);
+        if (probe.level === 'FAIL') {
+          if (probe.output) process.stderr.write(`${probe.output.trimEnd()}\n`);
+          process.exitCode = 1;
+        }
+      }
     } else if (command === 'audit') {
       // Cross-family re-review of merges only a fallback reviewer saw (REQ-CLI-11).
       const limit = limitOption(values.limit, 500);
