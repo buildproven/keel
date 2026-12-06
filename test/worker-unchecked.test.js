@@ -14,6 +14,7 @@ const UNCHECKED =
   'Auto mode could not check some actions Claude tried, so they did not run: Bash. To run them, try again or use another permission mode. [auto_mode_unchecked]';
 const OFF_SWITCH = 'CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR';
 const REGRESSION = "import assert from 'node:assert';\nimport { add } from '../src/add.js';\nassert.strictEqual(add(2, 3), 5);\n";
+const NEG_TEST = "import assert from 'node:assert';\nimport { add } from '../src/add.js';\nassert.strictEqual(add(-1, -1), -2);\n";
 
 /**
  * A stub `claude` first on PATH. Its `--model` picks the behaviour: `fix` writes the fix and its regression test, `none`
@@ -32,14 +33,17 @@ const argv = process.argv.slice(2);
 const model = argv[argv.indexOf('--model') + 1];
 fs.readFileSync(0, 'utf8');
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ model, offSwitch: process.env.${OFF_SWITCH} ?? null }) + '\\n');
-if (model.endsWith('fix')) {
+// then-unchecked builds the fix cleanly, then ends its resumed findings turn unchecked after adding a test.
+const findingsTurn = model === 'then-unchecked' && argv.includes('--resume');
+if (findingsTurn) fs.writeFileSync('test/add-neg.test.js', ${JSON.stringify(NEG_TEST)});
+if (model.endsWith('fix') || (model === 'then-unchecked' && !findingsTurn)) {
   fs.writeFileSync('src/add.js', 'export const add = (a, b) => a + b;\\n');
   fs.mkdirSync('test', { recursive: true });
   fs.writeFileSync('test/add.test.js', ${JSON.stringify(REGRESSION)});
 }
 const usage = { input_tokens: 10, output_tokens: 5 };
 const base = { type: 'result', subtype: 'success', is_error: false, total_cost_usd: 0.01, usage, session_id: 's-' + model };
-if (model.startsWith('unchecked')) {
+if (model.startsWith('unchecked') || findingsTurn) {
   const denial = { tool_name: 'Bash', tool_use_id: 't1', tool_input: { command: 'npm test' }, auto_mode_unchecked: 'no_verdict' };
   // The model's own text may name a network error; the structured marker decides, not the text.
   console.log(JSON.stringify({ ...base, is_error: true, result: 'Done; fixed the ECONNRESET retry.', permission_denials: [denial], errors: [${JSON.stringify(UNCHECKED)}] }));
@@ -141,4 +145,41 @@ test('REQ-RUN-91 an unchecked attempt whose gate fails escalates as for any gate
     calls(stub.log).map((c) => c.model),
     ['unchecked-none', 'fix'],
   );
+});
+
+test('REQ-RUN-91 a findings turn that ends unchecked is gated like an ok one, and its row has unchecked: true', () => {
+  const { dir } = fixtureRepo();
+  const scripts = tmp('keel-scripts-');
+  const replies = join(scripts, 'replies.json');
+  writeFileSync(replies, JSON.stringify(['FINDING low src/add.js:1 negative sums are not tested\nVERDICT: pass', 'VERDICT: pass']));
+  // A reviewer that gives the next reply on each call.
+  const reviewer = join(scripts, 'reviewer.js');
+  writeFileSync(
+    reviewer,
+    `const fs = require('fs');
+fs.readFileSync(0);
+const n = fs.existsSync(process.argv[2] + '.n') ? Number(fs.readFileSync(process.argv[2] + '.n', 'utf8')) : 0;
+fs.writeFileSync(process.argv[2] + '.n', String(n + 1));
+const all = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+console.log(all[Math.min(n, all.length - 1)]);
+`,
+  );
+  const tiers = [
+    { ...claudeTier('then-unchecked'), family: 'claude' },
+    { provider: 'exec', family: 'codex', model: 'r', effort: 'high', command: ['node', reviewer, replies] },
+  ];
+  const lines = [];
+  const r = run({ repo: dir, card: card(), config: fixtureConfig({ review: true, learnStart: false, tiers }), log: (l) => lines.push(l) });
+  assert.equal(r.pass, true, `${r.failure ?? ''}\n${lines.join('\n')}`);
+  const [row] = readLedger().filter((x) => x.role === 'fix-findings');
+  assert.equal(row.unchecked, true, lines.join('\n'));
+  assert.equal(row.workerStatus, 'ok');
+  assert.equal(row.outcome, 'fixed', 'the turn was gated and its diff accepted');
+  assert.equal(r.receipt.head, row.head);
+  assert.ok(
+    lines.some((l) => /^findings turn: auto mode could not check/.test(l)),
+    lines.join('\n'),
+  );
+  const [attemptRow] = readLedger().filter((x) => x.card === 'T-91' && x.role === undefined);
+  assert.equal(attemptRow.unchecked, undefined, 'the clean attempt has no unchecked mark');
 });
