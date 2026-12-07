@@ -27,7 +27,7 @@ function mergedChange() {
   return { dir, base, head, valid: row({ card: 'add-fix', repo: dir, base, head }) };
 }
 
-test('REQ-LED-6 a receipt whose head commit git no longer has is skipped and counted unreadable', () => {
+test('REQ-LED-6 a receipt whose head commit git no longer has is listed in notFound with its reason and counted unreadable', () => {
   const { dir, base, valid } = mergedChange();
   const gone = row({ card: 'lost-head', repo: dir, base, head: GONE });
   const out = escapedDefects([gone, valid]);
@@ -36,10 +36,10 @@ test('REQ-LED-6 a receipt whose head commit git no longer has is skipped and cou
     out.merged.map((m) => m.card),
     ['add-fix'],
   );
-  assert.deepEqual(out.notFound, []);
+  assert.deepEqual(out.notFound, [{ card: 'lost-head', repo: dir, reason: 'commit gone (garbage-collected)' }]);
 });
 
-test('REQ-LED-6 a receipt whose base commit git no longer has is skipped and counted unreadable', () => {
+test('REQ-LED-6 a receipt whose base commit git no longer has is listed in notFound with its reason and counted unreadable', () => {
   const { dir, base, valid } = mergedChange();
   g(dir, 'checkout', '-q', '-b', 'keel/other', base);
   const head = commit(dir, { 'src/other.js': 'export const other = 1;\n' }, 'feat: other');
@@ -51,6 +51,7 @@ test('REQ-LED-6 a receipt whose base commit git no longer has is skipped and cou
     out.merged.map((m) => m.card),
     ['add-fix'],
   );
+  assert.deepEqual(out.notFound, [{ card: 'lost-base', repo: dir, reason: 'commit gone (garbage-collected)' }]);
 });
 
 test('REQ-LED-6 with every commit present nothing is unreadable', () => {

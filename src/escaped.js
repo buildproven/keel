@@ -264,6 +264,7 @@ export function escapedDefects(rows, { windowDays = 30 } = {}) {
       // A deleted branch's commits are garbage-collected after a squash merge; one stale receipt must not stop the report.
       if (![base, r.head].every((sha) => hasCommit(sha, repo))) {
         unreadable++;
+        notFound.push({ card: r.card, repo, reason: 'commit gone (garbage-collected)' }); // REQ-LED-6: listed, never dropped
         continue;
       }
       const target = patchIds(`commit ${r.head}\n${git(['diff', base, r.head], repo)}`, repo)[0]?.[0];
