@@ -203,6 +203,18 @@ export function laterFailures(commits, index, repo, windowDays = 30) {
   return { candidates, reverts };
 }
 
+const hasCommit = (sha, repo) => exec('git', ['cat-file', '-e', `${sha}^{commit}`], repo).status === 0;
+
+const reported = new Set();
+/** The skipped-receipts line, printed once per distinct count so `--dora --value` does not repeat it (REQ-LED-7, REQ-LED-8). */
+function reportUnreadable(count) {
+  if (!count) return;
+  const line = `skipped ${count} receipts whose commits git no longer has`;
+  if (reported.has(line)) return;
+  reported.add(line);
+  process.stdout.write(`${line}\n`);
+}
+
 /**
  * Escaped-defect candidates for judging value (REQ-LED-6, REQ-LED-8). A Keel change counts as merged when a commit on
  * the default branch has the same patch identity as base..head (a clean squash) or, for a Linear-style card ID,
@@ -218,6 +230,7 @@ export function escapedDefects(rows, { windowDays = 30 } = {}) {
   for (const r of accepted.values()) if (!runs.has(`${r.repo}\0${r.head}`)) runs.set(`${r.repo}\0${r.head}`, r);
   const merged = [];
   const notFound = [];
+  let unreadable = 0; // receipts whose head or base commit git no longer has
   const byRepo = new Map();
   // Earliest first, so when two accepted runs of a card land as one merge, the merge counts once, from its first run.
   const ordered = [...runs.values()].sort((x, y) => Date.parse(x.at) - Date.parse(y.at));
@@ -248,8 +261,16 @@ export function escapedDefects(rows, { windowDays = 30 } = {}) {
         notFound.push({ card: r.card, repo, reason: 'base unknown' });
         continue;
       }
-      const target = patchIds(`commit ${r.head}\n${git(['diff', base, r.head], repo)}`, repo)[0]?.[0];
+      // A deleted branch's commits are garbage-collected after a squash merge; one stale receipt must not stop the report.
+      // Without them only the patch-identity match is lost: a Linear-style ID in the merge subject still finds the merge.
+      const commitsKept = [base, r.head].every((sha) => hasCommit(sha, repo));
       const named = LINEAR_ID.test(r.card) ? new RegExp(`\\b${r.card}\\b`) : null;
+      if (!commitsKept && !named) {
+        unreadable++;
+        notFound.push({ card: r.card, repo, reason: 'commit gone (garbage-collected)' }); // REQ-LED-6: listed, never dropped
+        continue;
+      }
+      const target = commitsKept ? patchIds(`commit ${r.head}\n${git(['diff', base, r.head], repo)}`, repo)[0]?.[0] : null;
       let found;
       for (const candidate of refs) {
         const history = historyFor(candidate);
@@ -264,7 +285,9 @@ export function escapedDefects(rows, { windowDays = 30 } = {}) {
         const labels = refs.map((candidate) => candidate.label).filter(Boolean);
         const onlyRemotes = refs.filter((candidate) => candidate.label).every((candidate) => candidate.remote);
         const looked = labels.length ? ` (looked at ${onlyRemotes ? 'remotes' : 'refs'}: ${labels.join(', ')})` : '';
-        notFound.push({ card: r.card, repo, reason: `not on the default branch${looked}` });
+        if (!commitsKept) unreadable++;
+        const gone = commitsKept ? '' : `commit gone (garbage-collected) and no merge names ${r.card}; `;
+        notFound.push({ card: r.card, repo, reason: `${gone}not on the default branch${looked}` });
         continue;
       }
       const merge = found.commits[found.index];
@@ -283,7 +306,8 @@ export function escapedDefects(rows, { windowDays = 30 } = {}) {
       });
     }
   }
-  return { merged, notFound };
+  reportUnreadable(unreadable);
+  return { merged, notFound, unreadable };
 }
 
 export function formatEscaped({ merged, notFound }) {

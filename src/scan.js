@@ -36,7 +36,6 @@ const BYPASS_MARKERS = [
   /\/\*\s*eslint\s+[@\w/-]+\s*:/, // JS/TS inline rule config (`/* eslint rule: "off" */`)
   /\b(?:oxlint-disable|deno-lint-ignore|biome-ignore|prettier-ignore)\b/, // JS/TS linters and formatter
   /@ts-(?:ignore|nocheck|expect-error)\b/, // TS
-  /:\s*any\b|\bas\s+any\b|<any>/, // TS
   /#\s*type:\s*ignore/, // Python (mypy)
   /#\s*noqa\b/, // Python (flake8/ruff)
   /#\s*ruff:\s*noqa\b/, // Python (ruff, file-level)
@@ -56,13 +55,55 @@ const BYPASS_MARKERS = [
   /#\s*shellcheck\s+disable=/, // shell
 ];
 
-const hits = (lines, patterns, rule) =>
-  lines
-    .filter(({ text }) => patterns.some((p) => p.test(text)))
-    .map(({ path, line, text }) => ({ rule, path, line, text: text.trim().slice(0, 160) }));
+const hits = (lines, isHit, rule) =>
+  lines.filter(isHit).map(({ path, line, text }) => ({ rule, path, line, text: text.trim().slice(0, 160) }));
+const matches =
+  (patterns) =>
+  ({ text }) =>
+    patterns.some((p) => p.test(text));
 
-export const findSkipMarkers = (lines) => hits(lines, SKIP_MARKERS, 'skip-marker');
-export const findBypassMarkers = (lines) => hits(lines, BYPASS_MARKERS, 'bypass-marker');
+// The TypeScript `any` escape counts only on a code line of a JS/TS file: in a comment or another language,
+// `: any` is English ("open: any GitHub login"), as in 10 of 12 hits in 14 days to 2026-12-06 (REQ-GATE-87, REQ-GATE-88).
+const ANY_TYPE = /:\s*any\b|\bas\s+any\b|<any>/;
+const JS_TS = /\.(?:jsx?|[cm]js|tsx?|[cm]ts|vue|svelte)$/i;
+// A JSDoc `* text` line (not `* (expr)`, a continued product); a `#` line, not a private field (`#cache: any`).
+const COMMENT_LINE = /^\s*(?:\*(?=\s|$)(?!\s*\()|#(?![\w$]))/;
+/**
+ * The code left on a line once its comments are removed, so a comment cannot hide code that follows it, and a `//` or
+ * `/*` inside a string ('**\/*.ts', "http://x") is not a comment (REQ-GATE-88). One pass tracks strings and comments.
+ */
+export function codeOf(text) {
+  let s = text;
+  const close = /^\s*\*\//.exec(s); // the end of a block comment opened on an earlier line
+  if (close) s = s.slice(close[0].length);
+  else if (COMMENT_LINE.test(s)) return '';
+  let out = '';
+  let quote = null; // the open string's quote, or null
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (quote) {
+      out += c;
+      if (c === '\\') out += s[++i] ?? '';
+      else if (c === quote) quote = null;
+    } else if (c === '"' || c === "'" || c === '`') {
+      quote = c;
+      out += c;
+    } else if (c === '/' && s[i + 1] === '/') {
+      break; // a line comment runs to the end
+    } else if (c === '/' && s[i + 1] === '*') {
+      const end = s.indexOf('*/', i + 2);
+      if (end === -1) break; // a block comment that runs past this line
+      out += ' ';
+      i = end + 1;
+    } else out += c;
+  }
+  return out;
+}
+const anyType = ({ path, text }) => JS_TS.test(path) && ANY_TYPE.test(codeOf(text));
+const bypass = matches(BYPASS_MARKERS);
+
+export const findSkipMarkers = (lines) => hits(lines, matches(SKIP_MARKERS), 'skip-marker');
+export const findBypassMarkers = (lines) => hits(lines, (l) => bypass(l) || anyType(l), 'bypass-marker');
 
 /** Changed paths that match none of the allowed globs. */
 export const outOfScope = (paths, allowed) => (allowed.length ? paths.filter((p) => !matchesAny(p, allowed)) : []);
