@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnAwake } from './awake.js';
+import { LINEAR_ISSUE_LIMIT, LINEAR_WARN_AT } from './config.js';
 import { CORES_PER_GATE } from './slots.js';
 import { linearKey, signInFix, workerEnv } from './env.js';
 import { prepareCheckout, shell } from './gate.js';
@@ -139,9 +140,8 @@ export function keelGateRequired(repo, branch) {
   });
 }
 
-/** Linear's Free plan allows 250 issues; archived issues do not count, and at the limit no issue can be created (REQ-CLI-16). */
-export const LINEAR_ISSUE_LIMIT = 250;
-const LINEAR_WARN_AT = 200;
+/** Linear's Free-plan limit and the WARN level, shared with the follow-up hold default (REQ-CLI-16, REQ-LINEAR-60). */
+export { LINEAR_ISSUE_LIMIT, LINEAR_WARN_AT };
 
 /**
  * Doctor lines for the Linear workspace's room for new issues (REQ-CLI-16): `open` unarchived issues against

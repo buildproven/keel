@@ -142,8 +142,8 @@ test('REQ-LINEAR-57 a network failure stops the poll', async () => {
   await assert.rejects(pollWith(client), /fetch failed/);
 });
 
-test('REQ-LINEAR-57 followUpHoldAt defaults to 50; the config rejects a negative staleDays and checks the new keys', () => {
-  assert.equal(DEFAULTS.followUpHoldAt, 50);
+test('REQ-LINEAR-57 followUpHoldAt defaults to 200 (REQ-LINEAR-60); the config rejects a negative staleDays and checks the new keys', () => {
+  assert.equal(DEFAULTS.followUpHoldAt, 200);
   assert.equal(DEFAULTS.staleDays, 14);
   assert.equal(DEFAULTS.followUpStaleDays, 7);
   assert.deepEqual(DEFAULTS.staleSkipProjects, []);

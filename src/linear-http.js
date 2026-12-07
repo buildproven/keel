@@ -190,12 +190,12 @@ export function linearHttpClient() {
       return { open, teams };
     },
     /**
-     * Archive the workspace's closed (completed or canceled) issues, in every project and in none, so they stop
-     * counting toward Linear's Free-plan limit (REQ-LINEAR-39); returns their identifiers.
+     * Archive the workspace's closed (completed, canceled or duplicate) issues, in every project and in none, so they
+     * stop counting toward Linear's Free-plan limit (REQ-LINEAR-39, REQ-LINEAR-61); returns their identifiers.
      */
     async archiveClosed() {
       const apiKey = key();
-      const filter = { state: { type: { in: ['completed', 'canceled'] } } };
+      const filter = { state: { type: { in: ['completed', 'canceled', 'duplicate'] } } };
       const closed = [];
       let after = null;
       do {
