@@ -47,6 +47,12 @@ test('REQ-GATE-88 code any and other markers are still found', () => {
     ['a.ts', '  * (a as any)'],
     ['a.ts', '/** @type {Foo} */ let w: any = q;'],
     ['a.ts', 'const u = "http://x"; const v = z as any;'],
+    // A `/*` or `*/` inside a string is not a comment (second review of BUI-2368).
+    ['a.ts', "const g = '**/*.ts'; const x: any = f(g);"],
+    ['a.ts', 'const s = "/*"; let t: any; // */'],
+    ['a.ts', "const g2 = ['src/*.ts'] as any;"],
+    ['a.ts', "const k = 'a/*' + b + '*/c' as any;"],
+    ['a.ts', 'const e = "say \\"/*\\""; let q: any;'],
   );
   const found = findBypassMarkers(marked);
   assert.deepEqual(
