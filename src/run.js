@@ -842,6 +842,18 @@ export const fixFindingsText = (notes) =>
   ].join('\n');
 
 /**
+ * A builder turn (an attempt's, or the findings turn's) that ended `unchecked` (REQ-RUN-91): the worker finished, but
+ * auto mode could not check some of its actions, so they did not run. Its diff is gated like an `ok` turn's, a gate
+ * failure is handled like every other one, and its ledger row gets `unchecked: true`.
+ */
+function checkedTurn(w, row, log, what) {
+  if (w.status !== 'unchecked') return w;
+  row.unchecked = true;
+  log(`${what}: auto mode could not check some worker actions, so they did not run; gating its diff`);
+  return { ...w, status: 'ok' };
+}
+
+/**
  * One corrective turn on the review notes of a passing attempt (REQ-RUN-36), continuing the attempt's session
  * (REQ-RUN-33). Returns the receipt to accept and the turn's cost: the new one when the re-gate passes, else the earlier
  * passing one with the worktree reset to its head (REQ-RUN-37). Appends its own ledger row (REQ-RUN-38).
@@ -874,7 +886,7 @@ function fixFindings({ wt, card, config, t, attempt, branch, baseSha, receipt, n
   let accepted = receipt;
   let gateStart = null;
   try {
-    const w = runWorker(t, fixFindingsText(notes), wt, config, session.id);
+    const w = checkedTurn(runWorker(t, fixFindingsText(notes), wt, config, session.id), out, log, 'findings turn');
     Object.assign(out, { workerStatus: w.status, usage: w.usage, cost: w.cost, durationMs: w.durationMs });
     if (w.session) out.session = w.session;
     out.dismissed = [...(w.text ?? '').matchAll(DISMISS)].map((m) => ({ path: m[1], line: Number(m[2]), reason: m[3].trim() }));
@@ -1312,7 +1324,7 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
       if (resume) row.continued = true;
       session = r.session ? { tier: t, id: r.session } : null;
       if (r.session) row.session = r.session;
-      return r;
+      return checkedTurn(r, row, log, `attempt ${attempt}`);
     };
     try {
       // The first attempt of a resumed run gates the kept head instead of building (REQ-RUN-25).
