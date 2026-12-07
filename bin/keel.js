@@ -14,6 +14,7 @@ import { escapedDefects, formatEscaped } from '../src/escaped.js';
 import { gate, stageLine } from '../src/gate.js';
 import { fmtMs, formatSlowest, slowestChecks } from '../src/timing.js';
 import { audit } from '../src/audit.js';
+import { bench, benchCardsFile, benchOptions, readBenchCards } from '../src/bench.js';
 import { chain, chainSteps, memoryLine, spawnRun, spawnShip } from '../src/chain.js';
 import { keelTest } from '../src/keel-test.js';
 import { authorFamily, fallbackReviewers, family, label, reviewerFor, windowFallback } from '../src/review.js';
@@ -59,6 +60,14 @@ const USAGE = `keel — quality gate that picks the model
                                                                ship; waits out plan limits and low memory (KEEL_MEMORY_LINE,
                                                                default 40 %), saves a killed run's worktree to
                                                                wip/<id>-<time>, and resumes from <state>/chain/<repo>.json
+  keel bench [--k N] [--tier <n>] [--only <id>] [--dry-run] [--repo <dir>]
+                                                               rebuild each card of <repo>/bench/cards.json (else Keel's own
+                                                               list) N times (default 3) from its base in a temp clone with
+                                                               keel run (no push, PR, or Linear); records pass@1, pass^N, attempts, tier, tokens and
+                                                               cost in <state>/bench-results.jsonl and names the cards that
+                                                               regressed since the last run with the same --tier; waits out
+                                                               plan limits as chain does; --dry-run only checks the cards
+                                                               and their commits
   keel poll [--project <name>] [--base <ref>] [--repo <dir>] [--pr | --merge] [--limit N | --issue <ID> | --file-only]
                                                                pick, build, and report on the next N Linear issues (needs LINEAR_API_KEY),
                                                                on the base of run;
@@ -120,6 +129,10 @@ try {
       'wait-review': { type: 'string' },
       ship: { type: 'boolean' },
       headless: { type: 'boolean' },
+      k: { type: 'string' },
+      tier: { type: 'string' },
+      only: { type: 'string' },
+      'dry-run': { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
       version: { type: 'boolean', short: 'v' },
     },
@@ -172,7 +185,7 @@ if (values.version && command) {
   // An issue ID that is not a file builds that Linear issue (REQ-CLI-8).
   const isIssueRun = command === 'run' && ISSUE_ID.test(arg ?? '') && !existsSync(arg);
   try {
-    if (['init', 'gate', 'run', 'poll', 'check-card', 'doctor', 'audit', 'test'].includes(command) && !isDirectory(repo)) {
+    if (['init', 'gate', 'run', 'poll', 'check-card', 'doctor', 'audit', 'test', 'bench'].includes(command) && !isDirectory(repo)) {
       throw new UsageError(`--repo ${repo} is not a directory`);
     }
     // Commands that read keel.json from git need a work tree; outside one, say so instead of a git stack trace (REQ-CLI-18).
@@ -182,6 +195,9 @@ if (values.version && command) {
     if (values['wait-review'] !== undefined && command !== 'gate') throw new UsageError('--wait-review is an option of gate only');
     if (values.ship && command !== 'chain') throw new UsageError('--ship is an option of chain only');
     if (values.headless && command !== 'doctor') throw new UsageError('--headless is an option of doctor only'); // REQ-CLI-21
+    // REQ-BENCH-5: the bench options belong to bench only.
+    for (const o of ['k', 'tier', 'only', 'dry-run'])
+      if (values[o] !== undefined && command !== 'bench') throw new UsageError(`--${o} is an option of bench only`);
     if (values.days !== undefined && !(command === 'report' && values.value))
       throw new UsageError('--days is an option of report --value only');
     const waitReviewHours = values['wait-review'] === undefined ? 0 : Number(values['wait-review']);
@@ -291,6 +307,17 @@ if (values.version && command) {
       const { repo: chainRepo, steps } = chainSteps(parsed.tokens);
       if (!isDirectory(chainRepo)) throw new UsageError(`chain repo ${chainRepo} is not a directory`);
       const result = await chain({ repo: chainRepo, steps, runCard: spawnRun(chainRepo), ship: spawnShip, killLine: memoryLine(), log });
+      process.exitCode = result.exitCode;
+    } else if (command === 'bench') {
+      // Past cards rebuilt from their base commits, k times each, to measure a change to Keel (REQ-BENCH-4..8).
+      // The list is the repo's own bench/cards.json, else Keel's; the bench's lines go to stdout, the runs' to stderr.
+      const options = benchOptions({ k: values.k, tier: values.tier, only: values.only });
+      const file = benchCardsFile(repo);
+      log(`bench: cards from ${file}`);
+      const cards = readBenchCards(file);
+      if (!values['dry-run']) autoClean({ log }); // REQ-CLEAN-3, as each run starts
+      const out = (m) => process.stdout.write(`${m}\n`);
+      const result = await bench({ ...options, cards, dryRun: Boolean(values['dry-run']), log, out });
       process.exitCode = result.exitCode;
     } else if (command === 'poll' || isIssueRun) {
       // `keel run <ISSUE-ID>` is `keel poll --issue <ISSUE-ID>` (REQ-CLI-8).

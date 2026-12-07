@@ -1,0 +1,233 @@
+{
+  "about": "Past cards Keel built and merged, replayed by keel bench (REQ-BENCH-3). base: the commit the build started from; head: the merged commit; firstTier/passTier/attempts/firstFailed: how the original run went. install: the dependency install for a fresh clone, used only when the repo's keel.json sets none.",
+  "cards": [
+    {
+      "id": "BUI-2436",
+      "repo": "https://github.com/buildproven/mcp-oauth.git",
+      "base": "d304973b8f836549e1344bdc0df839134801a144",
+      "head": "d8713580d393178f69dded3045e893231d6d50ee",
+      "firstTier": 0,
+      "passTier": 0,
+      "firstFailed": false,
+      "attempts": 1,
+      "card": "# BUI-2436: reconcile MCP_PATH\nkind: chore\nsize: S\npaths: src/**, tests/**, **/*.md\n\n## Requirements\n\nFound by keel while building BUI-2098.\nKeel found this outside that card, so it was filed, not fixed; seen at commit a983b1441f89.\nKeel adds later findings in `src/http-auth.ts` to this card.\n\n## Problem\n\n* reconcile MCP_PATH (src/http-auth.ts defines MCP_PATH and RESOURCE_METADATA_PATH; BUI-2097 puts MCP_PATH in src/paths.ts, so after both merge, import it from paths.ts and move RESOURCE_METADATA_PATH there (src/http-auth.ts:12, src/index.ts exports))\n\n`src/http-auth.ts:12` reads:\n\n> /\\*\\* Path of the RFC 9728 protected resource metadata document. \\*/\n\n## Requirements\n\n* When this change is in, the project shall have: reconcile MCP_PATH, with behavior unchanged.\n\n## Acceptance\n\n- [ ] New tests in a new test file prove the requirement; no existing test file changes.\n"
+    },
+    {
+      "id": "BUI-2366",
+      "repo": "https://github.com/buildproven/keel.git",
+      "base": "74edba547b1b8eaa08109f371d9bbba4abf1e262",
+      "head": "c2074e087a5954063363f93e8ea79c5429d81a9f",
+      "install": "npm ci",
+      "firstTier": 0,
+      "passTier": 0,
+      "firstFailed": false,
+      "attempts": 1,
+      "card": "# BUI-2366: keel report --dora and --value survive a commit git no longer has\nkind: bug\nsize: S\npaths: [\"src/escaped.js\", \"test/escaped-missing-commit.test.js (new)\"]\n\n## Requirements\n\n`keel report --dora` and `keel report --value --days 30` both crash on 2026-12-06 with `git diff 15fe837d… dcfdac24… failed: fatal: bad object dcfdac24…`. Keel's delivery and value metrics are unreadable.\n\n## Root cause\n\n`escapedDefects` (`src/escaped.js:251`) runs `git diff` on a head SHA recorded in a receipt. The commit is gone: its branch was deleted after a squash merge and git garbage-collected it. `git()` (`src/git.js:29`) throws, and nothing catches the error, so the whole report dies on one stale receipt.\n\n## Prevention\n\nA test with a receipt whose head is not in the repo locks the skip path.\n\n## Requirements\n\n* When a receipt's head or base commit is missing from the repo, `escapedDefects` shall skip that receipt, count it as `unreadable`, and keep going.\n* When any receipts were skipped, `keel report --dora` and `--value` shall print `skipped N receipts whose commits git no longer has`.\n\n## Acceptance\n\n* `test/escaped-missing-commit.test.js`: a temp repo with one receipt naming a made-up SHA and one valid receipt. The report exits 0, counts the valid one, and prints the skipped line.\n"
+    },
+    {
+      "id": "BUI-2334",
+      "repo": "https://github.com/buildproven/keel.git",
+      "base": "f44e36dc4a5da754559fdcb21902ad2309183b99",
+      "head": "74edba547b1b8eaa08109f371d9bbba4abf1e262",
+      "install": "npm ci",
+      "firstTier": 1,
+      "passTier": 1,
+      "firstFailed": false,
+      "attempts": 1,
+      "card": "# BUI-2334: keel doctor fails when headless claude skips CLAUDE.md or hooks\nkind: feature\nsize: S\npaths: [\"src/doctor.js\", \"test/doctor-headless.test.js (new)\", \"docs/DESIGN.md\"]\n\n## Requirements\n\nThe Claude Code headless doc says `--bare` will become the default for `-p` ([https://code.claude.com/docs/en/headless.md](<https://code.claude.com/docs/en/headless.md>)). Bare mode skips hooks, skills, plugins, CLAUDE.md and auto memory, and needs `ANTHROPIC_API_KEY`. Keel workers sign in with `CLAUDE_CODE_OAUTH_TOKEN` (REQ-RUN-50) and depend on the repo's CLAUDE.md and the guard hook. If the default flips in an auto-update, every nightly build fails on sign-in or runs without the guard, with no clear signal.\n\n## Requirements\n\n* When `keel doctor` runs, it shall start one `claude -p` in the same way Keel starts a worker (same flags and env) in a temp repo whose CLAUDE.md asks for a marker word, and fail with \"headless claude skipped CLAUDE.md (bare mode?)\" when the reply lacks the marker.\n* When that probe fails on sign-in, `keel doctor` shall fail with the stop class `auth` and name `CLAUDE_CODE_OAUTH_TOKEN`.\n* When the probe passes, `keel doctor` shall print the Claude Code version it checked.\n\n## Acceptance\n\n* `test/doctor-headless.test.js`: stub `claude` that echoes the marker → pass with version; stub that ignores CLAUDE.md → the bare-mode failure; stub that exits with an auth error → `auth`.\n\nExisting tests that import `src/doctor.js` stay unchanged: the probe is a new doctor check, and they stub `claude`.\n"
+    },
+    {
+      "id": "BUI-2333",
+      "repo": "https://github.com/buildproven/keel.git",
+      "base": "0e5dda288002decef2f96c6db89a7eafe8530292",
+      "head": "2a729936f31e2e75bd879ad96c5bf0161ff3a59c",
+      "install": "npm ci",
+      "firstTier": 1,
+      "passTier": 1,
+      "firstFailed": false,
+      "attempts": 1,
+      "card": "# BUI-2333: Claude reviewers answer through --json-schema, not regex lines\nkind: feature\nsize: M\npaths: [\"src/review.js\", \"src/workers.js\", \"test/review-structured.test.js (new)\", \"docs/DESIGN.md\"]\n\n## Requirements\n\nKeel reads review verdicts and findings from free text with regexes (`src/review.js:313` APPROVAL, `:395` HELD_OUT_VERDICT, and the findings parser that keeps an `unparsed` list). Claude Code `-p` now takes `--json-schema` and returns the answer in a `structured_output` field ([https://code.claude.com/docs/en/headless.md](<https://code.claude.com/docs/en/headless.md>)). A schema removes unparsed findings and format-retry turns for Claude reviewers. Codex reviewers keep the text parser.\n\n## Requirements\n\n* When Keel starts a Claude reviewer (gate review, approval, held-out verdict), it shall pass `--json-schema` with the schema for that answer and read the answer from `structured_output`.\n* When the result has no valid `structured_output`, Keel shall treat that tier as giving no answer (REQ-GATE-44 path), never fall back to regex on the same Claude reply.\n* When the reviewer is a Codex tier, Keel shall parse its text answer as it does now.\n\n## Acceptance\n\n* `test/review-structured.test.js`: a stub `claude` that prints a JSON result with `structured_output` gives the same `{ approved, findings }` as today's text path; a stub with a missing or invalid `structured_output` gives \"no answer\" and moves to the fallback tier; the Claude argv contains `--json-schema`.\n* Same test: a Codex stub still parses `APPROVE: …` text.\n* First step of the build: run one real `claude -p --json-schema` probe and record the result field name in `docs/DESIGN.md` (REQ-GATE row) before using it.\n\nExisting tests that import `src/workers.js` stay unchanged: the schema flag is added only for reviewer calls, so builder argv is as before.\n"
+    },
+    {
+      "id": "BUI-2271",
+      "repo": "https://github.com/buildproven/keel.git",
+      "base": "ac82520b02431659b77d464428bd7c599b820a68",
+      "head": "205f5986b6915ec4302cd527ddff2fd5b75fc403",
+      "install": "npm ci",
+      "firstTier": 1,
+      "passTier": 1,
+      "firstFailed": false,
+      "attempts": 1,
+      "card": "# BUI-2271: Autoclean keeps a parked worktree while a keel gate runs in it\nkind: bug\nsize: S\npaths: src/gate.js, src/autoclean.js, src/run-lock.js, test/autoclean-gate-lock.test.js (new), docs/DESIGN.md\n\n## Requirements\n\nOn 2026-11-29 `keel gate --card BUI-2253 --status`, run by hand in the parked worktree `~/.local/state/keel/worktrees/keel-7f4c93bb-BUI-2253`, crashed: `git worktree add … failed: spawnSync git ENOENT` (`src/gate.js:1224`). The nightly `keel run BUI-2048` had started meanwhile, and its cleanup (REQ-CLEAN-3) removed the worktree, the gate's working directory, while the gate was still using it.\n\n## Root cause\n\n`src/autoclean.js:102` skips a parked worktree only when `runLockHeld(<stateDir>/locks/<name>)`, and only `keel run` takes that lock. A `keel gate` (or `ship`) running in the worktree holds no lock, so the worktree looks finished. Its cwd disappears, and every later `git` spawn fails with ENOENT, a crash message that does not name the cause.\n\n## Prevention\n\n`keel gate` takes the same lock as `keel run` for a worktree under the state dir, so cleanup in any process sees it as in use.\n\n## Requirements\n\n* When `keel gate` runs with `--repo` (or cwd) inside a parked worktree under the state dir, it shall hold that worktree's run lock (`<stateDir>/locks/<name>`) until it exits.\n* When the cleanup (REQ-CLEAN-3) finds a worktree whose run lock a live `keel gate` holds, it shall keep it and log `kept <path>: in use`.\n* When `keel gate`'s repo dir disappears mid-gate, the gate shall fail with `repo dir <path> was removed during the gate`, not a raw spawn ENOENT.\n\n## Acceptance\n\n* `test/autoclean-gate-lock.test.js` (new): one test per requirement. A gate fixture holds the lock while a cleanup runs and keeps the worktree. A removed repo dir gives the named error.\n\nThe change is additive: existing autoclean and gate tests stay unchanged.\n"
+    },
+    {
+      "id": "BUI-2360",
+      "repo": "https://github.com/buildproven/keel.git",
+      "base": "74edba547b1b8eaa08109f371d9bbba4abf1e262",
+      "head": "762457e249921926683890312c592b5d1370300c",
+      "install": "npm ci",
+      "firstTier": 1,
+      "passTier": 1,
+      "firstFailed": true,
+      "attempts": 2,
+      "card": "# BUI-2360: Worker run that ends unchecked by auto mode is gated, not lost\nkind: bug\nsize: S\npaths: [\"src/workers.js\", \"src/run.js\", \"src/ledger.js\", \"test/worker-unchecked.test.js (new)\", \"docs/DESIGN.md\"]\n\n## Requirements\n\nClaude Code 2.1.337 (2026-12-04) changed `claude -p` to end with `is_error: true` and exit 1 when auto mode could not check an action ([changelog](<https://code.claude.com/docs/en/changelog.md>)). Keel workers run `--permission-mode auto`. This machine is on 2.1.336, so the change arrives with the next auto-update.\n\n## Root cause\n\n`src/workers.js:215` sets `status = classifyFailure(output)` for any non-zero exit or `is_error`. `classifyFailure` (`src/workers.js:186`) knows only quota, auth and network, so this case becomes a generic `error`. The attempt then fails and escalates to a dearer tier, even when the worker finished a diff that the gate could judge.\n\n## Prevention\n\nA test with a stub `claude` that prints the 2.1.337 result locks the new class. `keel doctor` prints the Claude Code version, so a future change in `-p` exit rules shows up there.\n\n## Requirements\n\n* When a Claude worker result has `is_error: true` and its text says that auto mode could not check an action, `runWorker` shall return status `unchecked`, not `error`.\n* When an attempt ends `unchecked`, Keel shall run the gate on its diff as for an `ok` attempt, and the ledger row shall record `unchecked: true`.\n* When an attempt ends `unchecked` and the gate fails, Keel shall escalate as for any gate failure.\n* Keel shall not set `CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR`: the signal stays visible.\n\n## Acceptance\n\n* `test/worker-unchecked.test.js`: a stub `claude` printing `{\"is_error\":true,...}` with the unchecked-action text and exit 1 gives status `unchecked`. A stub with another error still gives `error`.\n* Same test: a `keel run` with that stub and a passing diff reaches the gate, and the ledger row has `unchecked: true`.\n* First step of the build: run one real 2.1.337+ `claude -p` probe, or read the changelog and headless docs, and record the exact result text in `docs/DESIGN.md` before matching on it.\n\nExisting tests that import `src/workers.js` stay unchanged: other statuses are as before.\n"
+    },
+    {
+      "id": "BUI-2133",
+      "repo": "https://github.com/buildproven/keel.git",
+      "base": "89b74ec6fe5080c8860ff4e30518d6d858578fcc",
+      "head": "f27914d4666851643378a7ee06857914fb1c184a",
+      "install": "npm ci",
+      "firstTier": 1,
+      "passTier": 1,
+      "firstFailed": true,
+      "attempts": 2,
+      "card": "# BUI-2133: keel gate --card accepts a Linear issue ID and its held-out dir\nkind: feature\nsize: S\npaths: bin/keel.js, src/gate.js, src/check-card.js, test/gate-card-issue.test.js (new), docs/DESIGN.md\n\n## Requirements\n\nOn 2026-11-22, a review fix pushed to wander-page `keel/BUI-2095` (#116) needed a fresh gate. `keel gate --status` without `--card` treated it as a size-S card with no `allowEdits`, so it failed `runner-script-changed`. Running with a hand-written card.md then failed `held-out-required`, until the card also named `~/.local/state/keel/heldout/<repo>-<id>-BUI-2095`. That took three gates (about 6 minutes of slot time) and one review at 94% of the Claude week.\n\n## Requirements\n\n* When `keel gate --card <ISSUE-ID>` runs (`ISSUE_ID` pattern, REQ-CARD-7), Keel shall map the open issue to its card as `keel run` does (`cardFromIssue`) and gate with that card's kind, size, paths and `allowEdits`.\n* When the per-card held-out dir that `keel run` wrote for that issue exists (`heldout/<repo>-<id>-<ISSUE-ID>`), `keel gate` shall use it as `heldOut`. When it does not exist and the card's size needs held-out tests, the gate shall fail `held-out-required` and name the expected dir.\n* When `keel gate` runs on a branch named `keel/<ISSUE-ID>` without `--card`, it shall log `branch keel/<ISSUE-ID>: pass --card <ISSUE-ID> to gate with its card` before it gates.\n\n## Acceptance\n\n* `test/gate-card-issue.test.js`: an issue ID maps to the card's size and `allowEdits`; an existing per-card held-out dir is used; a missing one fails, naming the dir; a `keel/BUI-1` branch without `--card` logs the hint.\n"
+    },
+    {
+      "id": "BUI-2153",
+      "repo": "https://github.com/buildproven/keel.git",
+      "base": "a0b613622570e074091617a5c2468ec5df49cf01",
+      "head": "7e4fe57f0cebb5948097141cdfcd0470f3b4e7b1",
+      "install": "npm ci",
+      "firstTier": 0,
+      "passTier": 2,
+      "firstFailed": true,
+      "attempts": 3,
+      "card": "# BUI-2153: Audit #50: Team-scoped Linear API keys only return accessible issues, so capacity silently undercounts the workspace-wide 250-issue quota and can miss the required warning or failure.\nkind: bug\nsize: S\npaths: src/**, test/**, **/*.md\n\n## Requirements\n\nFound by keel.\nKeel found this in a review of merged work, so it was filed, not fixed; seen at commit b743e8263f5d, PR #50.\nKeel adds later findings in `src/linear-http.js` to this card.\n\n## Problem\n\n* Audit #50: Team-scoped Linear API keys only return accessible issues, so capacity silently undercounts the workspace-wide 250-issue quota and can miss the required warning or failure. (medium src/linear-http.js:85)\n\n`src/linear-http.js:85` reads:\n\n> issues(first: 250, after: $after) { pageInfo { hasNextPage endCursor } nodes { id } }\n\n* a missing Linear key crashes check-card and gate --card <ISSUE-ID> with a stack trace (linearHttpClient key() throws a plain Error (src/linear-http.js:123) that bin/keel.js's catch rethrows; it should be one line and a set exit code, as CardError and BaseError are.)\n\n`src/linear-http.js:123` reads:\n\n> throw new Error(\n\n## Requirements\n\n* When the case this finding describes runs, the code in `src/linear-http.js` shall no longer show this problem: Audit #50: Team-scoped Linear API keys only return accessible issues, so capacity silently undercounts the workspace-wide 250-issue quota and can miss the required warning or failure.\n\n\n* When the case this finding describes runs, the code in `src/linear-http.js` shall no longer show this problem: a missing Linear key crashes check-card and gate --card <ISSUE-ID> with a stack trace.\n\n## Acceptance\n\n- [ ] A new test that fails before the change and passes after it proves the requirement.\n"
+    },
+    {
+      "id": "BUI-1703",
+      "repo": "https://github.com/buildproven/keel.git",
+      "base": "8717bb676b5ebe7fa3efa3e9bf3b5593505d9478",
+      "head": "db29d3a2b80b60e6e7d7af1932099aa55d58db41",
+      "install": "npm ci",
+      "firstTier": 1,
+      "passTier": 2,
+      "firstFailed": true,
+      "attempts": 2,
+      "card": "# BUI-1703: Audit #5: Literal-block lines are matched without shell context, so npm test inside a heredoc or quoted multiline argument falsely proves that the job executes the configured command and permits arbit\nkind: bug\nsize: S\npaths: src/**, test/**, **/*.md\n\n## Requirements\n\nFound by keel while building BUI-1310.\nKeel found this outside that card, so it was filed, not fixed; seen at commit 1c136efc9d68, PR #5.\nKeel adds later findings in `src/workflow.js` to this card.\n\n## Problem\n\n* Audit #5: Literal-block lines are matched without shell context, so npm test inside a heredoc or quoted multiline argument falsely proves that the job executes the configured command and permits arbit (medium src/workflow.js:261)\n\n`src/workflow.js:261` reads:\n\n> return (run.startsWith('b>') ? \\[text.replace(/\\\\n/g, ' ')\\] : text.split('\\\\n')).map((l) => l.trim());\n\n## Requirements\n\n* When the case this finding describes runs, the code in `src/workflow.js` shall no longer show this problem: Audit #5: Literal-block lines are matched without shell context, so npm test inside a heredoc or quoted multiline argument falsely proves that the job executes the configured command and permits arbit.\n\n## Acceptance\n\n- [ ] A new test that fails before the change and passes after it proves the requirement.\n"
+    },
+    {
+      "id": "BUI-2165",
+      "repo": "https://github.com/buildproven/lifescape.git",
+      "base": "6c7cc7409cfb98bfb7e0c4ed017a2d7da80578f4",
+      "head": "f94bece85a38607c131c218642f36843242b594b",
+      "firstTier": 0,
+      "passTier": 0,
+      "firstFailed": false,
+      "attempts": 1,
+      "card": "# BUI-2165: Traceability NFR Privacy still says all data stays local\nkind: chore\nsize: S\npaths: docs/**, tests/**, **/*.md\n\n## Requirements\n\nFound by keel while building BUI-2021.\nKeel found this outside that card, so it was filed, not fixed; seen at commit e427fdc9bff6, PR [https://github.com/buildproven/lifescape/pull/102](<https://github.com/buildproven/lifescape/pull/102>).\nKeel adds later findings in `docs/traceability.md` to this card.\n\n## Problem\n\n* Traceability NFR Privacy still says all data stays local (docs/traceability.md:44 predates the hosted MCP, which stores research packets and report indexes in the owner's database.)\n\n`docs/traceability.md:44` reads:\n\n> | NFR Privacy | Search profiles and user decisions remain local. | `docs/decisions/ADR-place-discovery-contract.md::Migration and rollback` | `src/lifescape/web.py::recommend_places` `src/lifescape/static/scenario.js::save` | `tests/test_web.py::test_discovery_recommendations_return_the_documented_body_without_running_evidence` | `tests/test_user_journey.py::test_discovery_journey_from_example_town_to_recovered_shortlist` |\n\n## Requirements\n\n* When this change is in, the project shall have: Traceability NFR Privacy still says all data stays local, with behavior unchanged.\n\n## Acceptance\n\n- [ ] New tests in a new test file prove the requirement; no existing test file changes.\n"
+    },
+    {
+      "id": "BUI-2009",
+      "repo": "https://github.com/buildproven/lifescape.git",
+      "base": "6a4f976d0de6856a4b2e8aa4256de47e94b98dbb",
+      "head": "2927826d6239296ef413a50170b3efa4c2272676",
+      "firstTier": 0,
+      "passTier": 0,
+      "firstFailed": false,
+      "attempts": 1,
+      "card": "# BUI-2009: docs: Trace the MCP agent surface in the PRD and traceability matrix\nkind: chore\nsize: S\n\n## Requirements\n\nFound by keel while building BUI-1779.\nKeel found this outside that card, so it was filed, not fixed; seen at commit e137f3cb9b59, PR [https://github.com/buildproven/lifescape/pull/84](<https://github.com/buildproven/lifescape/pull/84>).\n\n## Problem\n\n* docs: Trace the MCP agent surface in the PRD and traceability matrix (REQ-MCP-1..4 (BUI-1779) have no PRD requirement or row in docs/traceability.md, which the project rule requires for every product change.)\n\n## Requirements\n\n* When this change is in, the project shall have: docs: Trace the MCP agent surface in the PRD and traceability matrix, with behavior unchanged.\n\n## Acceptance\n\n- [ ] New tests in a new test file prove the requirement; no existing test file changes.\n"
+    },
+    {
+      "id": "BUI-2166",
+      "repo": "https://github.com/buildproven/lifescape.git",
+      "base": "3f7b7a8553b8fcaaddcc8c4089b0da457592b4a1",
+      "head": "11381ecc6a495ec31d920472e3b383e9f5a28ca0",
+      "firstTier": 1,
+      "passTier": 1,
+      "firstFailed": false,
+      "attempts": 1,
+      "card": "# BUI-2166: Hosted explain_town and inspect_evidence still read manifest_path from server disk\nkind: bug\nsize: S\n\n## Requirements\n\nFound by keel while building BUI-2018.\nKeel found this outside that card, so it was filed, not fixed; seen at commit 0a8153995549, PR [https://github.com/buildproven/lifescape/pull/103](<https://github.com/buildproven/lifescape/pull/103>).\n\n## Problem\n\n* Hosted explain_town and inspect_evidence still read manifest_path from server disk (under LIFESCAPE_STORE=database a manifest path is meaningless and reads an arbitrary server file; refuse it like evidence_path (src/lifescape/mcp_server.py explain_town/inspect_evidence manifest_path parameter))\n\n## Requirements\n\n* When the case this finding describes runs, the code shall no longer show this problem: Hosted explain_town and inspect_evidence still read manifest_path from server disk.\n\n## Acceptance\n\n- [ ] A new test that fails before the change and passes after it proves the requirement.\n"
+    },
+    {
+      "id": "BUI-2164",
+      "repo": "https://github.com/buildproven/lifescape.git",
+      "base": "69941d9bc1237fd7083defffe89dbeb198f5a5bc",
+      "head": "6c7cc7409cfb98bfb7e0c4ed017a2d7da80578f4",
+      "firstTier": 1,
+      "passTier": 1,
+      "firstFailed": false,
+      "attempts": 1,
+      "card": "# BUI-2164: Link the privacy policy from the landing and demo page footers\nkind: feature\nsize: S\npaths: src/lifescape/templates/**, tests/**, **/*.md\n\n## Requirements\n\nFound by keel while building BUI-2021.\nKeel found this outside that card, so it was filed, not fixed; seen at commit e427fdc9bff6, PR [https://github.com/buildproven/lifescape/pull/102](<https://github.com/buildproven/lifescape/pull/102>).\nKeel adds later findings in `src/lifescape/templates/landing.html` to this card.\n\n## Problem\n\n* Link the privacy policy from the landing and demo page footers (/privacy is served (BUI-2021) but no page links to it; src/lifescape/templates/landing.html:323 and demo.html footers name only GitHub.)\n\n`src/lifescape/templates/landing.html:323` reads:\n\n> <footer class=\"site-footer\">\n\n## Requirements\n\n* When this change is in, the code in `src/lifescape/templates/landing.html` shall provide: Link the privacy policy from the landing and demo page footers.\n\n## Acceptance\n\n- [ ] A new test that fails before the change and passes after it proves the requirement.\n"
+    },
+    {
+      "id": "BUI-2361",
+      "repo": "https://github.com/buildproven/lifescape.git",
+      "base": "c817547bfd7306db78ba5410d456d1c1584eb25f",
+      "head": "41a06eb91a7d6123fa014f2315adab1ac38220bf",
+      "firstTier": 1,
+      "passTier": 1,
+      "firstFailed": true,
+      "attempts": 2,
+      "card": "# BUI-2361: Lifescape OAuth accepts Client ID Metadata Documents\nkind: feature\nsize: M\npaths: [\"src/lifescape/oauth.py\", \"tests/test_oauth_cimd.py (new)\", \"docs/architecture.md\"]\n\n## Requirements\n\nMCP spec 2026-07-28 deprecates Dynamic Client Registration (DCR) in favor of Client ID Metadata Documents (CIMD) ([spec](<https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/client-registration.md>)). DCR stays in the spec for at least 12 months. [claude.ai](<http://claude.ai>) uses CIMD only when the authorization server metadata has `client_id_metadata_document_supported: true` and `\"none\"` in `token_endpoint_auth_methods_supported`, and otherwise falls back to DCR ([Claude connector auth](<https://claude.com/docs/connectors/building/authentication.md>)). The Wanderpage server already advertises CIMD. Lifescape's metadata does not (`src/lifescape/oauth.py:405`), so it depends on the deprecated path.\n\n## Requirements\n\n* The authorization server metadata shall include `client_id_metadata_document_supported: true`, and keep `registration_endpoint` (DCR stays during the deprecation window).\n* When `/authorize` gets a `client_id` that is an `https` URL with a path, the server shall fetch that document (HTTPS only, 5 s timeout, 64 KB cap, no redirects to non-HTTPS URLs) and accept the request only if the document's `client_id` equals the URL and the `redirect_uri` is in its `redirect_uris` (exact match; loopback port rules as `_loopback_redirect`).\n* When the fetch fails, the document is invalid, or the redirect does not match, the server shall answer with an OAuth `invalid_client` or `invalid_request` error page and never redirect to the unverified URI.\n* When `/token` gets a CIMD `client_id`, the server shall treat it as a public client (`none` auth plus PKCE S256), the same as a DCR public client.\n\n## Acceptance\n\n* `tests/test_oauth_cimd.py`, with an httpx mock transport serving the metadata document:\n  * The discovery metadata has the CIMD flag.\n  * A valid document completes authorize then token.\n  * A mismatched `client_id`, a redirect not in the list, an oversize document, a non-HTTPS URL, and a fetch timeout are each rejected without a redirect.\n* `tests/test_oauth.py` DCR tests stay unchanged and green.\n\nExisting tests that import `src/lifescape/oauth.py` (`tests/test_oauth*.py`, `tests/test_store_per_user.py`) stay unchanged: CIMD is a new branch for URL client IDs, so DCR clients and the store behave as before.\n"
+    },
+    {
+      "id": "BUI-2020",
+      "repo": "https://github.com/buildproven/lifescape.git",
+      "base": "92b66225ad191b6569af53d036b04ef215ee573d",
+      "head": "110a49cafe1b17545796cdf14f04d1542d3706bf",
+      "firstTier": 0,
+      "passTier": 2,
+      "firstFailed": true,
+      "attempts": 3,
+      "card": "# BUI-2020: one-command extension build with a pinned mcpb devDependency\nkind: feature\nsize: S\npaths: package.json, package-lock.json, Makefile, README.md, tests/test_mcpb_pin.py (new)\nallowEdits: package.json, Makefile\n\n## Requirements\n\nFound by keel while building BUI-1787.\nKeel found this outside that card, so it was filed, not fixed; seen at commit ee39862f87f6, PR [https://github.com/buildproven/lifescape/pull/87](<https://github.com/buildproven/lifescape/pull/87>).\n\n## Problem\n\n* one-command extension build with a pinned mcpb devDependency (README.md \"Use Lifescape in Claude\" builds the .mcpb through git archive into dist/bundle because the repo has no .mcpbignore and package.json has no `mcpb` script or `@anthropic-ai/mcpb` devDependency (tests/test_agent_package.py)\n\n## Requirements\n\n* When this change is in, the project shall have: one-command extension build with a pinned mcpb devDependency, with behavior unchanged.\n\n## Acceptance\n\n- [ ] New tests in a new test file prove the requirement; no existing test file changes.\n"
+    },
+    {
+      "id": "BUI-2170",
+      "repo": "https://github.com/buildproven/wanderpage.git",
+      "base": "0e225b6aba635eb8d46a6616a95e716bfd4b8f52",
+      "head": "cff4b74b2493a3320efa5d31439b645ecc59dd87",
+      "firstTier": 1,
+      "passTier": 1,
+      "firstFailed": false,
+      "attempts": 1,
+      "card": "# BUI-2170: Review: The fix tells users to run npx @buildproven/wanderpage@latest ~/wanderpage-claude \"(a version after 1.1.0)\". But npm view @buildproven/wanderpage version returns 1.1.0, and package.json and ma\nkind: bug\nsize: S\npaths: README.md, tests/**, **/*.test.*, **/*.md\n\n## Requirements\n\nFound by keel while building BUI-1788.\nKeel found this outside that card, so it was filed, not fixed; seen at commit 50115f84e134, PR [https://github.com/buildproven/wanderpage/pull/87](<https://github.com/buildproven/wanderpage/pull/87>).\nKeel adds later findings in `README.md` to this card.\n\n## Problem\n\n* Review: The fix tells users to run npx @buildproven/wanderpage@latest \\~/wanderpage-claude \"(a version after 1.1.0)\". But npm view @buildproven/wanderpage version returns 1.1.0, and package.json and ma (low [README.md:16](<http://README.md:16>))\n\n`README.md:16` reads:\n\n> `npx @buildproven/wanderpage@latest ~/wanderpage-claude` (a version after 1.1.0) and choose that folder, or choose a checkout of this\n\n## Requirements\n\n* When the case this finding describes runs, the code in `README.md` shall no longer show this problem: Review: The fix tells users to run npx @buildproven/wanderpage@latest \\~/wanderpage-claude \"(a version after 1.1.0)\". But npm view @buildproven/wanderpage version returns 1.1.0, and package.json and ma.\n\n## Acceptance\n\n- [ ] A new test that fails before the change and passes after it proves the requirement.\n"
+    },
+    {
+      "id": "BUI-2093",
+      "repo": "https://github.com/buildproven/wanderpage.git",
+      "base": "32e72c981f1e215a0dbd82df5c4a73fcc85da407",
+      "head": "cd67a1b8135f8350517b202f2a5e7d4cd2d46358",
+      "firstTier": 1,
+      "passTier": 1,
+      "firstFailed": false,
+      "attempts": 1,
+      "card": "# BUI-2093: release:minor stops re-running the full suite outside Keel slots\nkind: bug\nsize: S\npaths: package.json, scripts/release-preflight.ts, tests/release/release.test.ts, docs/TRACEABILITY.md\nallowEdits: tests/release/release.test.ts\n\n## Requirements\n\n`pnpm release:minor` failed twice on 2026-11-21 with 1 and then 8 timeout failures (5 s test timeouts, load average 96 on 18 cores) while main's CI had passed. `package.json:85-87` run `pnpm check` (the full suite) raw before `release-open-pr.ts`, outside the machine-wide Keel slot, and the release PR's CI and `release.yml` (`pnpm check` before `npm publish`) run the same checks again.\n\n## Root cause\n\nThe release scripts duplicate CI with an unslotted local full-suite run that fails on a busy Mac.\n\n## Prevention\n\n`release:*` checks that main's HEAD has a successful CI run instead of re-running the suite; a test asserts the release scripts do not call `pnpm check`.\n\n## Requirements\n\n* When `pnpm release:<bump>` runs, it shall run the preflight and confirm main's HEAD has a successful `quality` workflow run before it opens the release PR, and shall not run `pnpm check`.\n* When main's HEAD has no successful `quality` run, the release script shall stop and name the commit and the run state.\n\n## Acceptance\n\n* `tests/release/release.test.ts`: the `release:*` scripts contain no `pnpm check`; a missing or failed CI run stops the script naming the commit.\n"
+    },
+    {
+      "id": "BUI-2181",
+      "repo": "https://github.com/buildproven/wanderpage.git",
+      "base": "612849d68005fdfcb5f465aed4168c3a4df395d2",
+      "head": "5652cae2b44e5f1d13c10d6b853b4bbef239ea68",
+      "firstTier": 1,
+      "passTier": 1,
+      "firstFailed": true,
+      "attempts": 2,
+      "card": "# BUI-2181: run quality checks once per PR-branch push\nkind: chore\nsize: S\npaths: .github/workflows/**, tests/**, **/*.test.*, **/*.md\nallowEdits: .github/workflows/quality.yml\n\n## Requirements\n\nFound by keel while building BUI-1770.\nKeel found this outside that card, so it was filed, not fixed; seen at commit 34face733d5a, PR [https://github.com/buildproven/wanderpage/pull/89](<https://github.com/buildproven/wanderpage/pull/89>).\nKeel adds later findings in `.github/workflows/quality.yml` to this card.\n\n## Problem\n\n* run quality checks once per PR-branch push (after BUI-1770 widened the push trigger (.github/workflows/quality.yml:12), a push to a branch with an open PR runs the full suite twice (push + pull_request events, different concurrency refs at quality.yml:22); measure Actions minutes and dedupe)\n\n`.github/workflows/quality.yml:12` reads:\n\n> # No branch or path filter: REQ-INST-3 parses install.ps1 on every push to any branch (BUI-1770)\n\n## Requirements\n\n* When this change is in, the project shall have: run quality checks once per PR-branch push, with behavior unchanged.\n\nThe fix edits `.github/workflows/quality.yml`, a file the gate locks because it defines what passing means; `allowEdits` allows that edit. The edit must not remove or weaken any check, job, or test step.\n\n## Acceptance\n\n- [ ] New tests in a new test file prove the requirement; no existing test file changes.\n"
+    },
+    {
+      "id": "BUI-2036",
+      "repo": "https://github.com/buildproven/wanderpage.git",
+      "base": "d92fc39aecda1a16b184ae75a3aa152767138a27",
+      "head": "883554e7d086154c6e061a05f6f6e48288515a86",
+      "firstTier": 0,
+      "passTier": 1,
+      "firstFailed": true,
+      "attempts": 2,
+      "card": "# BUI-2036: re-running npx @buildproven/wanderpage never updates an existing project folder\nkind: bug\nsize: S\npaths: bin/**, tests/**, **/*.test.*, **/*.md\n\n## Requirements\n\nFound by keel while building BUI-1788.\nKeel found this outside that card, so it was filed, not fixed; seen at commit 50115f84e134, PR [https://github.com/buildproven/wanderpage/pull/87](<https://github.com/buildproven/wanderpage/pull/87>).\nKeel adds later findings in `bin/wanderpage.js` to this card.\n\n## Problem\n\n* re-running npx @buildproven/wanderpage never updates an existing project folder (bin/wanderpage.js:50-57 returns early for a non-empty folder, so a project from an older version keeps old code and lacks mcp/server.ts that the Claude extension (manifest.json) starts; it should refresh the shipp)\n\n`bin/wanderpage.js:50` reads:\n\n> if (!(await isEmptyOrMissing(targetDir))) {\n\n## Requirements\n\n* When the case this finding describes runs, the code in `bin/wanderpage.js` shall no longer show this problem: re-running npx @buildproven/wanderpage never updates an existing project folder.\n\n## Acceptance\n\n- [ ] A new test that fails before the change and passes after it proves the requirement.\n"
+    },
+    {
+      "id": "BUI-1770",
+      "repo": "https://github.com/buildproven/wanderpage.git",
+      "base": "7d7469f10723d38af9bdee937d177f4be5145333",
+      "head": "7e11ff7200adde9f30d32d6d34ac87ace60d2ff0",
+      "firstTier": 1,
+      "passTier": 2,
+      "firstFailed": true,
+      "attempts": 2,
+      "card": "# BUI-1770: installer-parse job does not block the required summary check\nkind: bug\nsize: S\npaths: .github/workflows/**, tests/**, **/*.test.*, **/*.md\nallowEdits: .github/workflows/quality.yml\n\n## Requirements\n\nFound by keel while building BUI-1662.\nKeel found this outside that card, so it was filed, not fixed; seen at commit 19bd313e81f7, PR [https://github.com/buildproven/wanderpage/pull/82](<https://github.com/buildproven/wanderpage/pull/82>).\nKeel adds later findings in `.github/workflows/quality.yml` to this card.\n\n## Problem\n\n* installer-parse job does not block the required summary check (the summary job's needs (.github/workflows/quality.yml:626-631) and its \"Enforce check results\" step omit installer-parse (quality.yml:597), so a broken install.ps1 fails only a non-required job and a PR can still merge.)\n\n`.github/workflows/quality.yml:626` reads:\n\n> needs:\n\n* Audit #81: The enforcement omits installer-parse and summary.needs does not wait for it, so a broken PowerShell installer can still produce a green required summary check and auto-merge. (high .github/workflows/quality.yml:717)\n\n`.github/workflows/quality.yml:717` reads:\n\n> check documentation \"$DOCUMENTATION_RESULT\"\n\n* Audit #78: The job is outside the required summary job’s dependencies, so summary can pass and allow merging even when the installer parse fails. (medium .github/workflows/quality.yml:600)\n\n`.github/workflows/quality.yml:600` reads:\n\n> installer-parse:\n\n* Audit #78: The job inherits a push trigger limited to main, master, and develop, so it does not parse install.ps1 on every push as the card requires. (medium .github/workflows/quality.yml:600)\n\n`.github/workflows/quality.yml:600` reads:\n\n> installer-parse:\n\n## Requirements\n\n* When the case this finding describes runs, the code in `.github/workflows/quality.yml` shall no longer show this problem: installer-parse job does not block the required summary check.\n\nThe fix edits `.github/workflows/quality.yml`, a file the gate locks because it defines what passing means; `allowEdits` allows that edit. The edit must not remove or weaken any check, job, or test step.\n\n* When the case this finding describes runs, the code in `.github/workflows/quality.yml` shall no longer show this problem: Audit #81: The enforcement omits installer-parse and summary.needs does not wait for it, so a broken PowerShell installer can still produce a green required summary check and auto-merge.\n* When the case this finding describes runs, the code in `.github/workflows/quality.yml` shall no longer show this problem: Audit #78: The job is outside the required summary job’s dependencies, so summary can pass and allow merging even when the installer parse fails.\n* When the case this finding describes runs, the code in `.github/workflows/quality.yml` shall no longer show this problem: Audit #78: The job inherits a push trigger limited to main, master, and develop, so it does not parse install.ps1 on every push as the card requires.\n\n## Acceptance\n\n- [ ] A new test that fails before the change and passes after it proves the requirement.\n"
+    }
+  ]
+}
