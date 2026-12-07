@@ -66,9 +66,29 @@ const matches =
 // `: any` is English ("open: any GitHub login"), as in 10 of 12 hits in 14 days to 2026-12-06 (REQ-GATE-87, REQ-GATE-88).
 const ANY_TYPE = /:\s*any\b|\bas\s+any\b|<any>/;
 const JS_TS = /\.(?:jsx?|[cm]js|tsx?|[cm]ts|vue|svelte)$/i;
-// A JSDoc `*` line, not a generator method (`*items(): Iterator<any>`); a `#` line, not a private field (`#cache: any`).
-const COMMENT_START = /^\s*(?:\/\/|\/\*|\*(?![\w$[])|#(?![\w$]))/;
-const anyType = ({ path, text }) => JS_TS.test(path) && !COMMENT_START.test(text) && ANY_TYPE.test(text);
+// A JSDoc `* text` line (not `* (expr)`, a continued product); a `#` line, not a private field (`#cache: any`).
+const COMMENT_LINE = /^\s*(?:\*(?=\s|$)(?!\s*\()|#(?![\w$]))/;
+// `//` starts a comment only outside a string: an even number of each quote before it.
+const lineCommentAt = (s) => {
+  for (let i = s.indexOf('//'); i !== -1; i = s.indexOf('//', i + 2)) {
+    const before = s.slice(0, i);
+    if (['"', "'", '`'].every((q) => before.split(q).length % 2 === 1)) return i;
+  }
+  return -1;
+};
+/** The code left on a line once its comments are removed, so a comment cannot hide code that follows it (REQ-GATE-88). */
+export function codeOf(text) {
+  let s = text;
+  const close = /^\s*\*\//.exec(s); // the end of a block comment opened on an earlier line
+  if (close) s = s.slice(close[0].length);
+  else if (COMMENT_LINE.test(s)) return '';
+  s = s.replace(/\/\*.*?\*\//g, ' '); // block comments closed on this line
+  const open = s.indexOf('/*');
+  if (open !== -1) s = s.slice(0, open);
+  const line = lineCommentAt(s);
+  return line === -1 ? s : s.slice(0, line);
+}
+const anyType = ({ path, text }) => JS_TS.test(path) && ANY_TYPE.test(codeOf(text));
 const bypass = matches(BYPASS_MARKERS);
 
 export const findSkipMarkers = (lines) => hits(lines, matches(SKIP_MARKERS), 'skip-marker');

@@ -41,6 +41,12 @@ test('REQ-GATE-88 code any and other markers are still found', () => {
     ['a.ts', '  #cache: any = null;'],
     ['a.ts', '  *items(): Iterator<any> {'],
     ['a.ts', '  *[Symbol.iterator](): Iterator<any> {'],
+    // A comment in front of code does not hide the code (review of BUI-2368).
+    ['a.ts', '/**/ const x: any = 1;'],
+    ['a.ts', '*/ let y: any;'],
+    ['a.ts', '  * (a as any)'],
+    ['a.ts', '/** @type {Foo} */ let w: any = q;'],
+    ['a.ts', 'const u = "http://x"; const v = z as any;'],
   );
   const found = findBypassMarkers(marked);
   assert.deepEqual(
