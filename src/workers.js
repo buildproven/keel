@@ -77,6 +77,19 @@ function parseResultJson(stdout) {
   return { usage, cost: j.total_cost_usd ?? null, isError: Boolean(j.is_error) };
 }
 
+/**
+ * Claude Code 2.1.337+ ends a `-p` run with `is_error: true` and exit 1 when auto mode could not check an action, and
+ * puts this text last in the result's `errors` (REQ-RUN-91). Only Claude Code's own `errors` count: the model writes
+ * `result`, so the same words there say nothing. Codex prints no such result.
+ */
+const UNCHECKED_MARK = /^Auto mode could not check some actions\b[\s\S]*\[auto_mode_unchecked\]$/;
+function uncheckedResult(provider, stdout) {
+  if (provider === 'codex') return false;
+  const j = parseLine(stdout.trim().split('\n').at(-1) ?? '');
+  const last = Array.isArray(j?.errors) ? j.errors.at(-1) : null;
+  return j?.is_error === true && typeof last === 'string' && UNCHECKED_MARK.test(last);
+}
+
 /** Codex prints JSONL events; usage arrives on turn.completed, where input_tokens includes cached_input_tokens. */
 function parseCodexEvents(stdout) {
   const usage = { in: 0, out: 0, cached: 0 };
@@ -202,6 +215,7 @@ export function runWorker(tier, prompt, cwd, config, resume = null, schema = nul
     KEEL_EFFORT: tier.effort ?? '',
   };
   delete env.KEEL_RESUME; // only Keel decides what a worker continues; an inherited value would resume a stranger's session
+  delete env.CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR; // REQ-RUN-91: an unchecked action stays visible to Keel
   if (resume && tier.provider === 'exec') env.KEEL_RESUME = resume;
   const started = Date.now();
   // REQ-GATE-67: `workerTimeoutSec` counts only time the machine is awake.
@@ -212,6 +226,9 @@ export function runWorker(tier, prompt, cwd, config, resume = null, schema = nul
   if (r.error?.code === 'ETIMEDOUT') status = 'timeout';
   // An early exit before the prompt is read gives EPIPE on stdin; the exit and output still classify it (REQ-RUN-29).
   else if (r.error && !(r.error.code === 'EPIPE' && r.status !== null)) status = `spawn-error: ${r.error.message}`;
+  // REQ-RUN-91: a run that ended only because auto mode could not check an action finished its work; the gate judges
+  // it. Its output also holds the model's text, which may name a network error, so this comes before classifyFailure.
+  else if (uncheckedResult(tier.provider, r.stdout ?? '')) status = 'unchecked';
   else if (r.status !== 0 || parsed.isError) status = classifyFailure(output);
   // REQ-RUN-50: every caller (builder, held-out author, reviewer) reports the sign-in fix with the failure.
   const fix = status === 'auth' ? missingSignIn(tier.provider, process.env) : null;
