@@ -262,13 +262,15 @@ export function escapedDefects(rows, { windowDays = 30 } = {}) {
         continue;
       }
       // A deleted branch's commits are garbage-collected after a squash merge; one stale receipt must not stop the report.
-      if (![base, r.head].every((sha) => hasCommit(sha, repo))) {
+      // Without them only the patch-identity match is lost: a Linear-style ID in the merge subject still finds the merge.
+      const commitsKept = [base, r.head].every((sha) => hasCommit(sha, repo));
+      const named = LINEAR_ID.test(r.card) ? new RegExp(`\\b${r.card}\\b`) : null;
+      if (!commitsKept && !named) {
         unreadable++;
         notFound.push({ card: r.card, repo, reason: 'commit gone (garbage-collected)' }); // REQ-LED-6: listed, never dropped
         continue;
       }
-      const target = patchIds(`commit ${r.head}\n${git(['diff', base, r.head], repo)}`, repo)[0]?.[0];
-      const named = LINEAR_ID.test(r.card) ? new RegExp(`\\b${r.card}\\b`) : null;
+      const target = commitsKept ? patchIds(`commit ${r.head}\n${git(['diff', base, r.head], repo)}`, repo)[0]?.[0] : null;
       let found;
       for (const candidate of refs) {
         const history = historyFor(candidate);
@@ -283,7 +285,9 @@ export function escapedDefects(rows, { windowDays = 30 } = {}) {
         const labels = refs.map((candidate) => candidate.label).filter(Boolean);
         const onlyRemotes = refs.filter((candidate) => candidate.label).every((candidate) => candidate.remote);
         const looked = labels.length ? ` (looked at ${onlyRemotes ? 'remotes' : 'refs'}: ${labels.join(', ')})` : '';
-        notFound.push({ card: r.card, repo, reason: `not on the default branch${looked}` });
+        if (!commitsKept) unreadable++;
+        const gone = commitsKept ? '' : `commit gone (garbage-collected) and no merge names ${r.card}; `;
+        notFound.push({ card: r.card, repo, reason: `${gone}not on the default branch${looked}` });
         continue;
       }
       const merge = found.commits[found.index];

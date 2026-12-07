@@ -54,6 +54,25 @@ test('REQ-LED-6 a receipt whose base commit git no longer has is listed in notFo
   assert.deepEqual(out.notFound, [{ card: 'lost-base', repo: dir, reason: 'commit gone (garbage-collected)' }]);
 });
 
+test('REQ-LED-6 a Linear-style card whose commits git no longer has is still found by the ID in the merge subject', () => {
+  const { dir, base, valid } = mergedChange();
+  commit(dir, { 'src/named.js': 'export const named = 1;\n' }, 'feat(BUI-9001): named change (#2)');
+  const gone = row({ card: 'BUI-9001', repo: dir, base, head: GONE });
+  const out = escapedDefects([gone, valid]);
+  assert.equal(out.unreadable, 0);
+  assert.deepEqual(out.merged.map((m) => m.card).sort(), ['BUI-9001', 'add-fix']);
+  assert.deepEqual(out.notFound, []);
+});
+
+test('REQ-LED-6 a Linear-style card whose commits are gone and whose ID no merge names is listed and counted unreadable', () => {
+  const { dir, base, valid } = mergedChange();
+  const gone = row({ card: 'BUI-9002', repo: dir, base, head: GONE });
+  const out = escapedDefects([gone, valid]);
+  assert.equal(out.unreadable, 1);
+  assert.equal(out.notFound.length, 1);
+  assert.match(out.notFound[0].reason, /^commit gone \(garbage-collected\) and no merge names BUI-9002; not on the default branch/);
+});
+
 test('REQ-LED-6 with every commit present nothing is unreadable', () => {
   const { valid } = mergedChange();
   assert.equal(escapedDefects([valid]).unreadable, 0);
