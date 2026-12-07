@@ -11,6 +11,7 @@ import {
   readFileSync,
   readSync,
   readdirSync,
+  readlinkSync,
   realpathSync,
   rmSync,
   statSync,
@@ -429,11 +430,88 @@ export function shell(command, dir, config, extraEnv = {}) {
       env: { ...checkEnv(process.env, config.workerEnvAllow), ...extraEnv },
       timeoutSec: commandLimitSec(command, config),
     });
+    // A run that failed or was stopped may leave a dev server it started holding its port (REQ-GATE-18); one that
+    // passed stopped its own (a test runner closes its webServer). Only those are looked for: a lookup costs ~40 ms.
+    if (r.code !== 0) stopListeners(dir);
     // The pipes hold only what the launcher printed itself: a crash of it, shown, never lost.
     return { ...r, out: `${readOutput(stdout)}${readOutput(stderr)}${r.out}` };
   } finally {
     rmSync(files, { recursive: true, force: true });
   }
+}
+
+/**
+ * Stop what a command left listening on a port in its checkout `dir` (REQ-GATE-18), once it failed or timed out: a dev
+ * server in a session or process group of its own (Playwright's `webServer`) is out of the launcher's reach (REQ-GATE-74)
+ * and would hold the port that the retry, on the same checkout, needs. A process counts when its working directory is
+ * in `dir`, a gate checkout only the gate's commands run in. Each gets SIGTERM, and SIGKILL `LEFTOVER_GRACE_MS` later.
+ */
+function stopListeners(dir) {
+  const root = realpathSync(dir);
+  const inside = (cwd) => cwd === root || cwd?.startsWith(`${root}${sep}`);
+  const pids = (process.platform === 'linux' ? procListeners(inside) : lsofListeners(inside)).filter((pid) => pid !== process.pid);
+  const signal = (pid, name) => {
+    try {
+      process.kill(pid, name);
+      return true;
+    } catch (err) {
+      if (err.code === 'ESRCH') return false; // it ended by itself
+      throw err;
+    }
+  };
+  let left = pids.filter((pid) => signal(pid, 'SIGTERM'));
+  for (const until = Date.now() + LEFTOVER_GRACE_MS; left.length && Date.now() < until; sleepMs(20))
+    left = left.filter((pid) => signal(pid, 0));
+  left.forEach((pid) => signal(pid, 'SIGKILL'));
+}
+
+/** Listening TCP sockets' processes whose working directory passes `inside`, read from lsof (macOS and other Unix). */
+function lsofListeners(inside) {
+  const lsof = (args) => {
+    // -b and -w: no stat or readlink of each file, no warnings; it halves the ~40 ms a lookup takes on macOS.
+    const r = exec('lsof', ['-nPbw', ...args, '-F', 'pn'], '/');
+    const why = r.error?.message ?? (r.status !== 0 && r.stdout === '' ? r.stderr.trim() : '');
+    if (why) throw new Error(`lsof could not look for a command's leftover listeners: ${why}`);
+    if (r.status !== 0 && r.stdout === '') return []; // lsof exits 1, silent, when it finds nothing
+    const found = [];
+    for (const line of r.stdout.split('\n')) {
+      if (line.startsWith('p')) found.push({ pid: Number(line.slice(1)), names: [] });
+      else if (line.startsWith('n')) found.at(-1)?.names.push(line.slice(1));
+    }
+    return found;
+  };
+  const listening = lsof(['-iTCP', '-sTCP:LISTEN']).map((p) => p.pid);
+  if (!listening.length) return [];
+  return lsof(['-a', '-p', listening.join(','), '-d', 'cwd'])
+    .filter((p) => p.names.some(inside))
+    .map((p) => p.pid);
+}
+
+/** Listening TCP sockets' processes whose working directory passes `inside`, read from /proc (Linux, no lsof needed). */
+function procListeners(inside) {
+  // REQ-GATE-18: a process that ends while it is read, or one of another user, has nothing to read; that is no error.
+  const read = (fn) => {
+    try {
+      return fn();
+    } catch (err) {
+      if (['ENOENT', 'EACCES', 'ESRCH', 'EPERM'].includes(err.code)) return null;
+      throw err;
+    }
+  };
+  const sockets = new Set();
+  for (const table of ['/proc/net/tcp', '/proc/net/tcp6']) {
+    for (const row of (read(() => readFileSync(table, 'utf8')) ?? '').split('\n').slice(1)) {
+      const cols = row.trim().split(/\s+/);
+      if (cols[3] === '0A') sockets.add(`socket:[${cols[9]}]`); // 0A: TCP_LISTEN
+    }
+  }
+  if (!sockets.size) return [];
+  return readdirSync('/proc')
+    .filter((name) => /^\d+$/.test(name) && inside(read(() => readlinkSync(`/proc/${name}/cwd`))))
+    .filter((name) =>
+      (read(() => readdirSync(`/proc/${name}/fd`)) ?? []).some((fd) => sockets.has(read(() => readlinkSync(`/proc/${name}/fd/${fd}`)))),
+    )
+    .map(Number);
 }
 
 const OUTPUT_MAX = 64 * 1024 * 1024; // bytes kept of each output file, as the 64 MiB pipe buffer kept before (REQ-GATE-74)
@@ -567,8 +645,20 @@ function runHead(command, dir, { config, clock }) {
   const ms = Math.round(clock() - start);
   if (first.code === 0) return { code: 0, out: first.out, ms };
   const again = shell(command, dir, config);
-  return again.code === 0 ? { code: 0, out: first.out, flaky: true, ms } : { ...again, ms };
+  if (again.code === 0) return { code: 0, out: first.out, flaky: true, ms };
+  // The first failure is the one reported, its timeout included: a retry can fail only because of what the first run
+  // left, as a port a dev server still held did (BUI-2389). The retry's failure follows as a second note.
+  return { ...first, ms, retry: again };
 }
+
+/** How a failed run ended, for the retry note (REQ-GATE-18). */
+const ended = (r) => (r.timedOut ? 'stopped at its limit' : r.signal ? `stopped by ${r.signal}` : `exit ${r.code}`);
+/**
+ * The retry's failure as a second note beside the first run's (REQ-GATE-18): how it ended and its tail, in the stage's
+ * `retry` field, so `output` stays the first run's tail. Nothing when the retry did not run or passed.
+ */
+const retryNote = (r) =>
+  r.retry ? { retry: `keel: the retry (REQ-GATE-18) failed too (${ended(r.retry)}):\n${tail(r.retry.out, 1000)}` } : {};
 
 const headResult = (name, r, rule, { limitSec = COMMAND_TIMEOUT_SEC, isTest = false } = {}) => ({
   ...(r.code === 0
@@ -581,6 +671,7 @@ const headResult = (name, r, rule, { limitSec = COMMAND_TIMEOUT_SEC, isTest = fa
   ...(typeof r.ms === 'number' ? { ms: r.ms } : {}),
   ...(r.flaky ? { flaky: true } : {}),
   ...(r.code !== 0 || r.flaky ? { output: tail(r.out) } : {}),
+  ...retryNote(r),
 });
 
 /** Why a stage stopped at its limit (REQ-GATE-75): the limit and the keel.json key that sets it, never a bare failure. */
@@ -881,7 +972,7 @@ function baseRed(ctx, dir, proof, onBase, baseline) {
     };
   }
   const files = named(baseTests());
-  return { ...fail('red-proof', 'baseline-not-green', files.length ? { files } : {}), output };
+  return { ...fail('red-proof', 'baseline-not-green', files.length ? { files } : {}), output, ...retryNote(baseline) };
 }
 
 /**
@@ -1449,7 +1540,13 @@ export function failureSummary(receipt, maxChars) {
     .map((r) =>
       r.name === 'held-out'
         ? `## held-out\n${r.problems.map((p) => p.rule).join(', ')} (details withheld)`
-        : [`## ${r.name}`, ...r.problems.map((p) => JSON.stringify(p)), ...repairLines(r, receipt.base), r.output ?? ''].join('\n'),
+        : [
+            `## ${r.name}`,
+            ...r.problems.map((p) => JSON.stringify(p)),
+            ...repairLines(r, receipt.base),
+            r.output ?? '',
+            ...(r.retry ? [r.retry] : []),
+          ].join('\n'),
     )
     .join('\n\n');
   return text.length > maxChars ? `${text.slice(0, maxChars)}\n…(truncated)` : text;

@@ -3,6 +3,8 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { afterEach, test } from 'node:test';
+import { once } from 'node:events';
+import { createServer } from 'node:net';
 import { parseCard } from '../src/config.js';
 import { failureSummary, gate, stageLine, writeInside } from '../src/gate.js';
 import { BUGGY, FIXED_SRC, FIXTURE_TEST, REGRESSION_TEST, commit, fixtureConfig, fixtureRepo, g, tmp, write } from './helpers.js';
@@ -736,4 +738,84 @@ test('REQ-GATE-23 a head that carries a failed head uncommitted (continues) gets
   assert.match(prompt, new RegExp(`# Previous review \\(at ${first.head.slice(0, 12)}\\)`));
   assert.match(prompt, /- medium src\/add\.js:1 add ignores NaN/);
   assert.match(prompt, /# Change since the previous review\n[\s\S]*Number\(a\) \+ Number\(b\)/);
+});
+
+// BUI-2389: a games gate's first test run timed out at testTimeoutSec, and the retry failed on a port its dev server left
+// in use, so the report showed only the port error.
+test('REQ-GATE-18 a retry that fails after a timed-out first run reports command-timeout, with the retry as a second note', () => {
+  const { dir, base } = fixtureRepo();
+  commit(dir, { 'notes.md': 'a change\n' });
+  const seen = join(tmp('keel-timeout-'), 'seen');
+  const cmd = `if [ -f "${seen}" ]; then echo 'Error: http://localhost:33131 is already used'; exit 1; fi; touch "${seen}"; sleep 30`;
+  const config = fixtureConfig({ checks: { test: cmd }, testCommand: cmd, testTimeoutSec: 1 });
+  const r = gate({ repo: dir, base, card: card('kind: chore\nsize: S'), config });
+  const stage = r.results.find((x) => x.name === 'test');
+  assert.equal(stage?.pass, false, JSON.stringify(r.results, null, 2));
+  assert.deepEqual(
+    stage.problems.map((p) => p.rule),
+    ['command-timeout'],
+  );
+  assert.doesNotMatch(stage.output, /already used/, 'the output is the first run’s');
+  assert.match(stage.retry, /^keel: the retry \(REQ-GATE-18\) failed too \(exit 1\):\nError: http:\/\/localhost:33131 is already used/);
+  assert.match(failureSummary(r, 4000), /## test\n\{"rule":"command-timeout"[\s\S]*\nkeel: the retry \(REQ-GATE-18\) failed too/);
+});
+
+const SUITE_LISTENER = `import { spawn } from 'node:child_process';
+import { existsSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+const [port, seen, pidFile] = process.argv.slice(2);
+const serve = "require('node:net').createServer().listen(Number(process.argv[1]), '127.0.0.1', () => require('node:fs').writeFileSync(process.argv[2], String(process.pid)))";
+const probe = createServer();
+probe.on('error', (err) => {
+  console.log('Error: http://localhost:' + port + ' is already used (' + err.code + ')');
+  process.exitCode = 1;
+});
+probe.listen(Number(port), '127.0.0.1', () =>
+  probe.close(async () => {
+    if (existsSync(seen)) return console.log('bound the port');
+    writeFileSync(seen, '');
+    // A dev server in a session of its own, as Playwright's webServer runs: out of the launcher's process group.
+    spawn(process.execPath, ['-e', serve, port, pidFile], { detached: true, stdio: 'ignore' }).unref();
+    while (!existsSync(pidFile)) await new Promise((r) => setTimeout(r, 10));
+    process.exitCode = 1;
+  }),
+);
+`;
+
+test('REQ-GATE-18 a listener the first run leaves outside its process group is stopped, so the retry binds the same port', async (t) => {
+  const probe = createServer().listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const { port } = probe.address();
+  await new Promise((r) => probe.close(r));
+  const work = tmp('keel-listener-');
+  const [seen, pidFile] = [join(work, 'seen'), join(work, 'pid')];
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      if (err.code === 'ESRCH') return false;
+      throw err;
+    }
+  };
+  const leftover = () => (existsSync(pidFile) ? Number(readFileSync(pidFile, 'utf8')) : null);
+  t.after(() => {
+    const pid = leftover();
+    if (pid && alive(pid)) process.kill(pid, 'SIGKILL');
+  });
+  // The suite is on base, so the candidate does not change a runner file (REQ-GATE-4).
+  const { dir, base } = fixtureRepo({ 'suite.mjs': SUITE_LISTENER });
+  commit(dir, { 'notes.md': 'a change\n' });
+  const cmd = `node suite.mjs ${port} '${seen}' '${pidFile}'`;
+  const r = gate({
+    repo: dir,
+    base,
+    card: card('kind: chore\nsize: S'),
+    config: fixtureConfig({ checks: { test: cmd }, testCommand: cmd }),
+  });
+  const stage = r.results.find((x) => x.name === 'test');
+  assert.equal(stage?.pass, true, JSON.stringify(r.results, null, 2));
+  assert.equal(stage.flaky, true);
+  assert.ok(leftover(), 'the first run left no listener');
+  assert.equal(alive(leftover()), false, 'the leftover listener still runs after the gate');
 });
