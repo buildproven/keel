@@ -65,9 +65,10 @@ issues; `keel poll` (nightly, or `keel poll --issue <ID> --merge`) builds them.
    `paths` file that is not on the base and not marked new; mark a file the card creates `<path> (new)`. A card that
    fails it is deferred or skipped by `keel poll`, a night later (32 deferrals across 17 issues by 2026-11-07,
    BUI-1889). Then fix or explain every warning: a `warning:` line names a locked file the fix likely needs in
-   `allowEdits`, an existing test that imports a source file in `paths`, or `package.json` (or a runner file) when the
-   requirements mention a script, CI, build or test command. Add the file to `allowEdits`, split the card, or say in
-   the card why the fix leaves the file unchanged. Warnings do not change the exit code, but a missed one costs a full
+   `allowEdits`, an existing test that imports a source file in `paths`, an existing test named in `paths` whose edit
+   would need the other model family's approval (which one provider's quota can block), or `package.json` (or a
+   runner file) when the requirements mention a script, CI, build or test command. Add the file to `allowEdits`,
+   split the card, or say in the card why the fix leaves the file unchanged. Warnings do not change the exit code, but a missed one costs a full
    gate round (BUI-2252).
 
    A card that only adds tests for existing behavior sets `kind: chore` in its `keel` block (such tests pass on the

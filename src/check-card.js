@@ -253,14 +253,45 @@ export function scriptConfigsWithoutAllow(repo, sha, card, exclude = []) {
 }
 
 /**
- * The warnings `keel check-card` prints after its judgment (REQ-CARD-20, REQ-CARD-21): locked files the card likely
- * needs in `allowEdits`. They predict, so they do not change the exit code, and `keel poll` does not defer on them.
+ * The existing test files at `sha` that a bug or feature card's `paths` names exactly and `allowEdits` does not name,
+ * when the base's `keel.json` sets `approveAllowEdits` and `testFilesCommand` (REQ-CARD-23): the gate then passes an
+ * edit of one only on the other family's `test-edits` verdict (REQ-GATE-44), which one provider's quota can block
+ * (machine-setup BUI-1540, 2026-12-07). A path in `exclude` (already reported) is left out.
+ */
+export function approvalTests(repo, sha, card, exclude = []) {
+  if (!['bug', 'feature'].includes(card.kind)) return [];
+  const named = exactPaths({ ...card, paths: card.paths.filter((p) => !p.endsWith('/')) });
+  // REQ-CARD-22: a card with no exact path reads no policy here, so its output stays as before.
+  if (!named.length) return [];
+  const pick = basePolicy(repo, sha);
+  // Without both, the gate cannot prove the edit and locks it; REQ-CARD-12 covers that case.
+  if (!pick('approveAllowEdits') || !pick('testFilesCommand')) return [];
+  const testGlobs = pick('testGlobs');
+  return named.filter(
+    (p) =>
+      matchesAny(p, testGlobs) &&
+      !matchesAny(p, card.allowEdits ?? []) &&
+      !exclude.includes(p) &&
+      exec('git', ['cat-file', '-e', `${sha}:${p}`], repo).status === 0,
+  );
+}
+
+/**
+ * The warnings `keel check-card` prints after its judgment (REQ-CARD-20, REQ-CARD-21, REQ-CARD-23): locked files the
+ * card likely needs in `allowEdits`. They predict, so they do not change the exit code, and `keel poll` does not defer
+ * on them.
  */
 export function cardWarnings(repo, sha, card, judged) {
+  const importing = importingTests(repo, sha, card);
+  const reported = [...judged.lockedWithoutAllow, ...importing.map(({ test }) => test)];
   return [
-    ...importingTests(repo, sha, card).map(
+    ...importing.map(
       ({ test, source }) =>
         `warning: ${test} imports ${source}; it likely needs allowEdits (add it, or say in the card why the fix leaves it unchanged)`,
+    ),
+    ...approvalTests(repo, sha, card, reported).map(
+      (p) =>
+        `warning: ${p} is an existing test file in paths; the gate passes an edit of it only with the other model family's approval (test-edits, REQ-GATE-44), which one provider's quota can block; add it to allowEdits if the card must change it`,
     ),
     ...scriptConfigsWithoutAllow(repo, sha, card, judged.lockedWithoutAllow).map(
       (p) =>
