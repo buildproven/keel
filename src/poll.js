@@ -30,7 +30,7 @@ import { finishSelfMerges, pendingSelfMerges, recordSelfMerge } from './merge.js
 import { REFINED_HEADING, refineIssue, refineReason } from './refine.js';
 import { networkFailure } from './network.js';
 import { nextReset, ownerPlanLimits, planLine, readPlan, reservedProviders, savePlan } from './plan.js';
-import { run } from './run.js';
+import { run, takeFollowUps } from './run.js';
 import { LOCKED, acquireRunLock } from './run-lock.js';
 import { locksAny, matchesAny } from './scan.js';
 import { GATE_CONTEXT, gateDescription, gateState, postGateStatus } from './status.js';
@@ -257,6 +257,23 @@ function followUpText(source, f, config, repo, base, origin = null) {
       `## Requirements\n\n- ${earsLine(f, path)}${lockNote}`,
       `## Acceptance\n\n- [ ] ${acceptance}`,
       `\`\`\`keel\n${block.join('\n')}\n\`\`\``,
+    ].join('\n\n') + '\n'
+  );
+}
+
+/** The label that keeps an issue out of the loop (REQ-LINEAR-62): Keel files the card, a human does the work. */
+const NO_KEEL = 'no-keel';
+
+/**
+ * A `human` finding as a card for a person (REQ-LINEAR-62): the context and the problem, with no keel block, EARS lines,
+ * or `Found by keel` start, so neither the loop nor the followUpOpenMax count takes it for Keel-buildable work.
+ */
+function humanText(source, f) {
+  const seen = f.found?.commit ? `; seen at commit ${f.found.commit.slice(0, 12)}` : '';
+  return (
+    [
+      `Human work keel filed${source ? ` while building ${source}` : ' from a check outside Keel'}${seen}. It carries the \`${NO_KEEL}\` label, so Keel does not build it; close it when done.`,
+      `## Problem\n\n${problemItem(f)}`,
     ].join('\n\n') + '\n'
   );
 }
@@ -643,14 +660,15 @@ async function fileFollowUpsLocked({ repo, project, config, client, log, base = 
       }
       // Fixed on the base since it was found: filing it would only make a builder report "already satisfied" (REQ-LINEAR-27).
       const stale = home ? null : staleReason(repo, base, f.cite);
+      const human = f.kind === 'human'; // filed as a no-keel card, never built (REQ-LINEAR-62)
       if (stale) {
         recordPollAttempt(repo, { issue: f.source, outcome: 'stale', detail: { source: f.source, title: f.title, reason: stale } });
         log(`follow-up "${f.title}" dropped as stale: ${stale}`);
         continue;
       }
       // A finding on a file an open findings card names goes into that card: it adds no issue, so neither the daily
-      // cap nor the workspace hold applies (REQ-LINEAR-38).
-      const path = home ? null : findingPath(f, repo, base);
+      // cap nor the workspace hold applies (REQ-LINEAR-38). A human finding never joins a card Keel builds (REQ-LINEAR-62).
+      const path = home || human ? null : findingPath(f, repo, base);
       if (path) {
         cards ??= (await client.listIssues(project, { stateTypes: APPEND_STATES })).sort((a, b) =>
           String(a.createdAt).localeCompare(String(b.createdAt)),
@@ -690,8 +708,9 @@ async function fileFollowUpsLocked({ repo, project, config, client, log, base = 
         break;
       }
       // Each project's unbuilt follow-ups are counted once; at followUpOpenMax its items wait until the loop builds some
-      // (REQ-LINEAR-42), and the queue goes on to items for a project with room (REQ-LINEAR-48).
-      if (config.followUpOpenMax > 0) {
+      // (REQ-LINEAR-42), and the queue goes on to items for a project with room (REQ-LINEAR-48). The loop never builds a
+      // human item, so it neither waits for that room nor takes it (REQ-LINEAR-62).
+      if (config.followUpOpenMax > 0 && !human) {
         if (!unbuilt.has(dest))
           unbuilt.set(
             dest,
@@ -720,17 +739,19 @@ async function fileFollowUpsLocked({ repo, project, config, client, log, base = 
       const blockedBy = f.source && (await isOpen(f.source)) ? { blockedBy: [f.source] } : {};
       // No source for a Keel finding, so the client files it in Keel's project, not the source's; its card is built
       // against Keel's checkout, without the line this repo's commit holds at that path (REQ-LINEAR-48).
-      const description = home
-        ? followUpText(f.source, { ...f, cite: undefined }, home.config, home.repo, 'HEAD', basename(resolve(repo)))
-        : followUpText(f.source, f, config, repo, base);
+      const description = human
+        ? humanText(f.source, f)
+        : home
+          ? followUpText(f.source, { ...f, cite: undefined }, home.config, home.repo, 'HEAD', basename(resolve(repo)))
+          : followUpText(f.source, f, config, repo, base);
       const id = await client.createIssue(
         home || gone.has(f.source) ? null : f.source,
-        { title: f.title.trim(), description, priority: 4, ...blockedBy },
+        { title: f.title.trim(), description, priority: 4, ...blockedBy, ...(human ? { labels: [NO_KEEL] } : {}) },
         dest,
       );
       current = null;
       if (unarchived !== null) unarchived++;
-      if (unbuilt.has(dest)) unbuilt.set(dest, unbuilt.get(dest) + 1);
+      if (!human && unbuilt.has(dest)) unbuilt.set(dest, unbuilt.get(dest) + 1);
       recordPollAttempt(repo, {
         issue: id,
         outcome: 'filed',
@@ -1562,6 +1583,13 @@ export async function poll({
 }) {
   // A project that is not this repo's stops before Linear is read or a worktree made (REQ-LINEAR-34).
   resolveProject(project, config, repo);
+  // Work a check outside Keel left in the repo's KEEL_FOLLOWUP joins the queue with no source, and the file goes, so a
+  // later poll does not queue it again (REQ-LINEAR-62).
+  const inbox = takeFollowUps(repo);
+  if (inbox.length) {
+    queueFollowUps(repo, null, inbox);
+    log(`queued ${inbox.length} follow-up(s) from KEEL_FOLLOWUP in ${repo}`);
+  }
   // File the queued follow-ups and stop: no issue is built, commented on, or recorded (REQ-LINEAR-31).
   // Stale open issues are canceled, then closed issues stop counting toward Linear's limit before anything is filed
   // (REQ-LINEAR-57, REQ-LINEAR-39).

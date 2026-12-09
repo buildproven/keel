@@ -30,7 +30,8 @@ const BLOCKED_FILE = 'KEEL_BLOCKED';
 const DONE_FILE = 'KEEL_DONE'; // the card is already satisfied (REQ-LINEAR-30)
 const FOLLOWUP_FILE = 'KEEL_FOLLOWUP';
 const MAX_FOLLOWUPS = 5;
-const FOLLOWUP_KINDS = ['bug', 'feature', 'chore'];
+// `human` is work Keel files but never builds: a no-keel card (REQ-LINEAR-62).
+const FOLLOWUP_KINDS = ['bug', 'feature', 'chore', 'human'];
 
 const touchesProtected = (paths, config) => paths.some((p) => matchesAny(p.replace(/\*.*$/, 'x'), config.protected));
 
@@ -640,9 +641,10 @@ function restartFromBase(wt, branch, baseSha, card, attempt, log) {
 
 /**
  * Work the worker found outside the card (REQ-RUN-26): read and remove FOLLOWUP_FILE so it is never committed.
- * Lines are `<kind>: <title> — <detail>`; a line without a known kind is a chore.
+ * Lines are `<kind>: <title> — <detail>`; a line without a known kind is a chore. `keel poll` takes the same file from
+ * the polled repo's root, so a nightly check outside Keel can queue work there (REQ-LINEAR-62).
  */
-function takeFollowUps(wt) {
+export function takeFollowUps(wt) {
   const file = join(wt, FOLLOWUP_FILE);
   if (!existsSync(file)) return [];
   const lines = readFileSync(file, 'utf8').split('\n');
