@@ -82,6 +82,19 @@ const PROJECT_HOME = `query ($name: String!) { projects(filter: { name: { eq: $n
 
 const CREATE_ISSUE = `mutation ($input: IssueCreateInput!) { issueCreate(input: $input) { success issue { identifier } } }`;
 
+const LABELS = `query ($name: String!) { issueLabels(filter: { name: { eqIgnoreCase: $name } }, first: 50) { nodes { id name team { id } } } }`;
+
+/**
+ * The ID of the label named `name` (any case) that an issue of team `teamId` can carry: the team's own label first, else
+ * a workspace label (REQ-LINEAR-63). None is an error, so the issue is never filed without the label it needs.
+ */
+async function labelId(apiKey, name, teamId) {
+  const nodes = (await gql(apiKey, LABELS, { name })).issueLabels.nodes;
+  const label = nodes.find((l) => l.team?.id === teamId) ?? nodes.find((l) => !l.team);
+  if (!label) throw new Error(`no Linear label "${name}" in the workspace or the issue's team; create it in Linear`);
+  return label.id;
+}
+
 const BLOCKS = `mutation ($input: IssueRelationCreateInput!) { issueRelationCreate(input: $input) { success } }`;
 
 const DELETE_ISSUE = `mutation ($id: String!) { issueDelete(id: $id) { success } }`;
@@ -251,11 +264,16 @@ export function linearHttpClient() {
     },
     /**
      * File found work in the source issue's team and project (REQ-LINEAR-22); returns the new identifier. Each
-     * `blockedBy` issue gets a `blocks` relation to it, so the loop waits for that issue (REQ-LINEAR-28, -20).
+     * `blockedBy` issue gets a `blocks` relation to it, so the loop waits for that issue (REQ-LINEAR-28, -20). Each name in
+     * `labels` becomes a label of the issue (REQ-LINEAR-63).
      */
-    async createIssue(sourceId, { title, description, priority, blockedBy = [], parent = null }, project) {
+    async createIssue(sourceId, { title, description, priority, blockedBy = [], parent = null, labels = [] }, project) {
       const apiKey = key();
       const input = { ...(await home(apiKey, sourceId, project)), title, description, priority };
+      if (labels.length) {
+        input.labelIds = [];
+        for (const name of labels) input.labelIds.push(await labelId(apiKey, name, input.teamId));
+      }
       // A split card is a sub-issue of the issue it came from (REQ-LINEAR-33); Linear takes the parent's UUID.
       if (parent) input.parentId = (await gql(apiKey, ISSUE_ID, { id: parent })).issue.id;
       const data = await gql(apiKey, CREATE_ISSUE, { input });
