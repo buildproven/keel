@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DEFAULTS } from './config.js';
@@ -46,13 +46,64 @@ export function readJsonl(file) {
   return rows;
 }
 
+/** The lock of a JSONL state file, an empty directory taken with an atomic mkdir (REQ-LED-22). */
+export const jsonlLock = (file) => `${file}.lock`;
+
+/** A lock older than this was left by a holder that died inside it and is removed (REQ-LED-22). */
+export const LOCK_STALE_MS = 30000;
+
+/** An append waits no longer than this for the lock; then it appends anyway with a warning (REQ-LED-22). */
+export const LOCK_WAIT_MS = 60000;
+
+const sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/**
+ * Take `<file>.lock` (REQ-LED-22). Returns true when this call holds it, false when it gave up after `waitMs`. A lock
+ * whose mtime is older than `staleMs` is a dead holder's leftover and is removed.
+ */
+function takeLock(lock, { sleep, now, waitMs, staleMs }) {
+  const start = now();
+  for (;;) {
+    try {
+      mkdirSync(lock);
+      return true;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+    }
+    let age;
+    try {
+      age = Date.now() - statSync(lock).mtimeMs;
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+      continue; // released between the mkdir and the stat: take it now
+    }
+    if (age > staleMs) {
+      warn(`${lock} is ${Math.round(age / 1000)} s old (its holder died); removed it`);
+      rmSync(lock, { recursive: true, force: true });
+      continue;
+    }
+    if (now() - start >= waitMs) return false;
+    sleep(5);
+  }
+}
+
 /**
  * Append one row to a JSONL state file (REQ-LED-1): one whole line in one O_APPEND write, never a truncate or rewrite,
- * so a concurrent writer's row is never lost.
+ * so a concurrent writer's row is never lost. The write is made while holding `<file>.lock` (REQ-LED-22), the lock a
+ * tool that renames the file (keel-state-sync) also takes, so the open and the write land in the same inode as that
+ * tool's carry-over read. When the lock stays held past `waitMs`, the row is still appended, with a warning: losing a
+ * row is worse than the race the lock closes.
  */
-export function appendJsonl(file, row) {
+export function appendJsonl(file, row, { sleep = sleepMs, now = Date.now, waitMs = LOCK_WAIT_MS, staleMs = LOCK_STALE_MS } = {}) {
   mkdirSync(dirname(file), { recursive: true });
-  appendFileSync(file, `${JSON.stringify(row)}\n`);
+  const lock = jsonlLock(file);
+  const held = takeLock(lock, { sleep, now, waitMs, staleMs });
+  if (!held) warn(`${lock} is still held after ${Math.round(waitMs / 1000)} s; appended without it`);
+  try {
+    appendFileSync(file, `${JSON.stringify(row)}\n`);
+  } finally {
+    if (held) rmSync(lock, { recursive: true, force: true });
+  }
 }
 
 export function appendAttempt(row) {
