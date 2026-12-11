@@ -299,7 +299,7 @@ function keptNames(dir, added, config) {
   if (renamed.every((p, i) => p === added[i])) return added;
   const move = (from, to) => from.forEach((p, i) => p !== to[i] && renameSync(join(dir, p), join(dir, to[i])));
   move(added, renamed);
-  const r = shell(heldOutTestCommand(config, renamed), dir, config);
+  const r = shell(heldOutTestCommand(config, renamed), dir, config, {}, { test: true });
   move(renamed, added);
   const ok = !inconclusive(r) && r.code !== 0 && renamed.some((p, i) => p !== added[i] && r.out.includes(basename(p)));
   return ok ? renamed : added;
@@ -384,7 +384,7 @@ function authorOnce({ repo, card, hash, config, baseSha, runId, heldDir, log, de
         .filter((p) => p && (matchesAny(p, config.testGlobs) || p.split('/').some((seg) => /^heldout/i.test(seg))));
       const tests = added.filter((p) => matchesAny(p, config.testGlobs));
       if (!tests.length) return 'the author wrote no new test file';
-      const r = shell(heldOutTestCommand(config, added), dir, config);
+      const r = shell(heldOutTestCommand(config, added), dir, config, {}, { test: true });
       const out = r.out.slice(-2000);
       if (inconclusive(r)) return `the authored tests did not run (exit ${r.code}):\n${out}`;
       if (r.code === 0) return `the authored tests pass on base, so they prove nothing:\n${out}`;
@@ -437,7 +437,7 @@ function heldOutStillFails({ repo, baseSha, heldDir, config }) {
       mkdirSync(dirname(join(dir, rel)), { recursive: true });
       copyFileSync(join(heldDir, rel), join(dir, rel));
     }
-    const r = shell(heldOutTestCommand(config, files), dir, config);
+    const r = shell(heldOutTestCommand(config, files), dir, config, {}, { test: true });
     return inconclusive(r) || r.code !== 0;
   });
 }

@@ -414,9 +414,10 @@ export function staticStage({ repo, base, card, config }) {
 
 /**
  * Configured commands run without secret-looking (REQ-RUN-12) or coding-agent (REQ-GATE-51) environment variables. The
- * test command runs to `testTimeoutSec` of awake time, every other command to 900 s (REQ-GATE-75).
+ * test command, and a test-files or held-out command (`test: true`), runs to `testTimeoutSec` of awake time, every
+ * other command to 900 s (REQ-GATE-75).
  */
-export function shell(command, dir, config, extraEnv = {}) {
+export function shell(command, dir, config, extraEnv = {}, { test = false } = {}) {
   // REQ-GATE-74: the command writes its stdout and stderr straight to files, never to a pipe. A pipe holds only what
   // its reader has taken; the rest waits in the writer's memory and is lost when the writer ends first (a runner's
   // `process.exit`, `--test-force-exit`): on Linux CI the saved log kept 172 of 402 lines (BUI-2260). Node writes to a
@@ -428,7 +429,7 @@ export function shell(command, dir, config, extraEnv = {}) {
     const launch = [process.execPath, '-e', LAUNCHER, stdout, stderr, ...limits, command];
     const r = sh(`exec ${launch.map(quote).join(' ')}`, dir, {
       env: { ...checkEnv(process.env, config.workerEnvAllow), ...extraEnv },
-      timeoutSec: commandLimitSec(command, config),
+      timeoutSec: commandLimitSec(command, config, { test }),
     });
     // A run that failed or was stopped may leave a dev server it started holding its port (REQ-GATE-18); one that
     // passed stopped its own (a test runner closes its webServer). Only those are looked for: a lookup costs ~40 ms.
@@ -584,8 +585,8 @@ function readOutput(path) {
   }
 }
 /** The awake-time limit of a configured command (REQ-GATE-67, REQ-GATE-75). */
-export const commandLimitSec = (command, config) =>
-  command === config.testCommand && config.testTimeoutSec ? config.testTimeoutSec : COMMAND_TIMEOUT_SEC;
+export const commandLimitSec = (command, config, { test = false } = {}) =>
+  (test || command === config.testCommand) && config.testTimeoutSec ? config.testTimeoutSec : COMMAND_TIMEOUT_SEC;
 
 /**
  * Whether a runner's output names the repo file `path` (REQ-GATE-33): the path as written, or under the checkout `dir`,
@@ -637,14 +638,14 @@ export function proofFiles(ctx) {
  * Run a head command; on failure run it once more on the same checkout (REQ-GATE-18). A pass on the retry is
  * reported as flaky with the first failure kept, so a load-induced timeout neither escalates the model nor hides.
  */
-function runHead(command, dir, { config, clock }) {
+function runHead(command, dir, { config, clock }, opts = {}) {
   const start = clock();
-  const first = shell(command, dir, config);
+  const first = shell(command, dir, config, {}, opts);
   // The time of the first run: a flaky retry doubles the wall time but says nothing about the command's speed (REQ-GATE-45),
   // on the awake clock, so a sleep in the middle is not counted (REQ-GATE-69).
   const ms = Math.round(clock() - start);
   if (first.code === 0) return { code: 0, out: first.out, ms };
-  const again = shell(command, dir, config);
+  const again = shell(command, dir, config, {}, opts);
   if (again.code === 0) return { code: 0, out: first.out, flaky: true, ms };
   // The first failure is the one reported, its timeout included: a retry can fail only because of what the first run
   // left, as a port a dev server still held did (BUI-2389). The retry's failure follows as a second note.
@@ -809,7 +810,7 @@ function headSteps(ctx, dir, results, failed, resume = null) {
     const pkg = join(dir, 'package.json');
     const globs = commandTestGlobs(existsSync(pkg) ? readFileSync(pkg, 'utf8') : null, [config.testCommand]);
     const unseen = proof.filter((p) => !namesPath(suiteOut, p, dir) && !matchesAny(p, globs));
-    const r = proof.length && !unseen.length ? shell(filesCommand(config, proof), dir, config) : null; // no retry: a flaky files command is not trusted on base
+    const r = proof.length && !unseen.length ? shell(filesCommand(config, proof), dir, config, {}, { test: true }) : null; // no retry: a flaky files command is not trusted on base
     // REQ-GATE-78: a runner that names the files it runs, but not every proof file, filtered some out (vitest's include).
     const named = r?.code === 0 ? proof.filter((p) => namesPath(r.out, p, dir)) : [];
     const skipped = named.length ? proof.filter((p) => !named.includes(p)) : [];
@@ -878,11 +879,11 @@ function testFailureClass(ctx, files) {
   if (!config.testFilesCommand || !files.length || files.some((p) => own.has(p))) return null;
   const command = filesCommand(config, runnableFiles(files));
   // A red base gets the REQ-GATE-18 retry, so a load-induced failure on base is not read as red.
-  const onBase = ctx.onBase((dir, { installed }) => (installed ? null : runHead(command, dir, ctx)));
+  const onBase = ctx.onBase((dir, { installed }) => (installed ? null : runHead(command, dir, ctx, { test: true })));
   if (!onBase || inconclusive(onBase)) return null;
   if (onBase.code !== 0) return 'test-red-on-base';
   // No retry on head: a file that fails alone there may be the change's, so only a first-run pass clears it.
-  const onHead = ctx.onHead((dir, { installed }) => (installed ? null : shell(command, dir, config)));
+  const onHead = ctx.onHead((dir, { installed }) => (installed ? null : shell(command, dir, config, {}, { test: true })));
   return onHead?.code === 0 ? 'test-load-flaky' : null;
 }
 
@@ -990,7 +991,7 @@ function overlayProof(ctx, dir, writes, proof) {
     });
     if (err) return fail('red-proof', 'unsafe-path', { detail: err });
   }
-  const r = shell(ctx.targeted ? filesCommand(config, proof) : config.testCommand, dir, config);
+  const r = shell(ctx.targeted ? filesCommand(config, proof) : config.testCommand, dir, config, {}, { test: true });
   const output = tail(r.out);
   if (inconclusive(r)) return { ...fail('red-proof', 'inconclusive', { code: r.code }), output };
   if (r.code === 0) {
@@ -1024,7 +1025,7 @@ function redProof(ctx) {
     const onBase = ctx.targeted ? proof.filter((p) => fileMode(base, p, repo)) : null;
     if ((!cached || !existsSync(cached)) && onBase?.length !== 0) {
       const command = onBase ? filesCommand(config, onBase) : config.testCommand;
-      const baseline = runHead(command, dir, ctx); // A load-induced base failure gets one retry too (REQ-GATE-18).
+      const baseline = runHead(command, dir, ctx, { test: true }); // A load-induced base failure gets one retry too (REQ-GATE-18).
       flaky = Boolean(baseline.flaky);
       if (baseline.code !== 0) return baseRed(ctx, dir, proof, onBase, baseline);
       if (cached && !onBase) {
@@ -1055,7 +1056,7 @@ function testEditProof(ctx) {
   for (const p of files) {
     const onHead = ctx.onHead((dir, { installed }) => {
       if (installed) return installFailed('test-edit-proof', installed);
-      const r = shell(filesCommand(config, [p]), dir, config);
+      const r = shell(filesCommand(config, [p]), dir, config, {}, { test: true });
       return r.code !== 0 ? locked(p, 'fails alone on head with testFilesCommand', r.out) : null;
     });
     if (onHead) return onHead;
@@ -1072,7 +1073,7 @@ function testEditProof(ctx) {
         chmodSync(t, blob.mode === '100755' ? 0o755 : 0o644);
       });
       if (err) return fail('test-edit-proof', 'unsafe-path', { detail: err });
-      const r = shell(filesCommand(config, [p]), dir, config);
+      const r = shell(filesCommand(config, [p]), dir, config, {}, { test: true });
       if (inconclusive(r)) return { ...fail('test-edit-proof', 'inconclusive', { path: p, code: r.code }), output: tail(r.out) };
       if (r.code === 0) passesOnBase.push({ p, out: r.out });
       return null;
@@ -1109,7 +1110,7 @@ function oldTestFailsOnHead(ctx, p) {
       chmodSync(t, blob.mode === '100755' ? 0o755 : 0o644);
     });
     if (err) return false;
-    const r = shell(filesCommand(config, [p]), dir, config);
+    const r = shell(filesCommand(config, [p]), dir, config, {}, { test: true });
     writeInside(dir, p, (t) => {
       if (saved) {
         writeFileSync(t, saved.data);
@@ -1178,7 +1179,7 @@ function runHeldOut({ repo, head, card, config, onHead }, ref, files) {
       if (existsSync(join(dir, rel))) return { error: 'held-out-overwrite' };
       if (writeInside(dir, rel, (t) => copyFileSync(join(card.heldOut, rel), t))) return { error: 'unsafe-path' };
     }
-    return shell(heldOutTestCommand(config, files), dir, config);
+    return shell(heldOutTestCommand(config, files), dir, config, {}, { test: true });
   });
 }
 
@@ -1205,6 +1206,12 @@ function heldOut(ctx) {
   if (!files.length) return fail('held-out', 'held-out-empty');
   const onHead = runHeldOut(ctx, head, files);
   if (onHead.error) return fail('held-out', onHead.error, onHead.extra);
+  // A run stopped at its limit is not a failing test (REQ-GATE-75): name the limit, never `failing: []`.
+  if (onHead.timedOut)
+    return {
+      ...fail('held-out', 'command-timeout', { detail: timeoutDetail('held-out', commandLimitSec(null, config, { test: true }), true) }),
+      privateOutput: tail(onHead.out),
+    };
   // The names come from the full output: runners print them before long stacks, past the stored tail (REQ-RUN-46c).
   if (onHead.code !== 0)
     return { ...fail('held-out', 'held-out-fails-on-head'), privateOutput: tail(onHead.out), failing: failingTests(onHead.out) };

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
 import { loadConfig, parseCard } from '../src/config.js';
 import { commandLimitSec, gate, timeoutDetail } from '../src/gate.js';
-import { commit, fixtureConfig, fixtureRepo, tmp } from './helpers.js';
+import { commit, fixtureConfig, fixtureRepo, tmp, write } from './helpers.js';
 
 // REQ-GATE-75: the test command's awake-time limit is set per repo (testTimeoutSec), and a stage stopped at its limit
 // names the limit instead of failing with no problem. On 2026-11-28 every buildproven/games gate failed its test stage
@@ -66,4 +66,32 @@ test('REQ-GATE-75 a non-test stage stopped at its limit says it is not a test fa
   assert.match(d, /lint ran past its 900 s limit of awake time and was stopped/);
   assert.match(d, /not a test failure/);
   assert.doesNotMatch(d, /testTimeoutSec/);
+});
+
+// REQ-GATE-75: test-files and held-out runs are test runs too. On 2026-12-10 games BUI-2463 lost three attempts: its
+// held-out run (node scripts/test-files.mjs) was stopped at exactly 900 s although testTimeoutSec was 1800, and the gate
+// read the stop as `held-out-fails-on-head` with `failing: []`.
+test('REQ-GATE-75 a test-files or held-out command gets testTimeoutSec like the test command', () => {
+  const config = fixtureConfig({ testCommand: 'npm test', testTimeoutSec: 1800 });
+  assert.equal(commandLimitSec('node scripts/test-files.mjs a.spec.mjs', config, { test: true }), 1800);
+  assert.equal(commandLimitSec('node scripts/test-files.mjs a.spec.mjs', config), 900);
+  assert.equal(commandLimitSec('node scripts/test-files.mjs a.spec.mjs', fixtureConfig({ testCommand: 'npm test' }), { test: true }), 900);
+});
+
+test('REQ-GATE-75 a held-out run stopped at testTimeoutSec fails with command-timeout, not held-out-fails-on-head', () => {
+  const { dir, base } = fixtureRepo();
+  commit(dir, { 'notes.txt': 'x\n' });
+  const held = tmp('keel-held-');
+  write(held, { 'test/held.test.js': 'process.exit(0);\n' });
+  const card = parseCard(`# T-1: tidy\nkind: chore\nsize: S\nheldOut: ${held}\n`);
+  const config = fixtureConfig({ checks: {}, testCommand: 'true', heldOutCommand: 'exec sleep 5', testTimeoutSec: 1 });
+  const r = gate({ repo: dir, base, card, config });
+  const h = r.results.find((x) => x.name === 'held-out');
+  assert.equal(h.pass, false, JSON.stringify(r.results));
+  assert.deepEqual(
+    h.problems.map((p) => p.rule),
+    ['command-timeout'],
+  );
+  assert.match(h.problems[0].detail, /held-out ran past its 1 s limit of awake time/);
+  assert.match(h.problems[0].detail, /testTimeoutSec in keel\.json/);
 });
