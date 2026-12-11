@@ -612,7 +612,9 @@ export function testEditStage({ repo, from, head, card, config, reviewer, files,
     return result(false, why, spent);
   }
   const approval = { approved: answer.approved, by: answer.by, reason: answer.reason };
+  // The approvers out before the one that answered, so a lost sign-in is named as in review (REQ-GATE-53, REQ-GATE-89).
+  const out = missed.length ? { unavailable: missed.map((m) => ({ ...m, output: m.output.slice(-500) })) } : {};
   return answer.approved
-    ? result(true, null, { approval, ...spent })
-    : result(false, `denied by ${answer.by}: ${answer.reason}`, { approval, ...spent });
+    ? result(true, null, { approval, ...spent, ...out })
+    : result(false, `denied by ${answer.by}: ${answer.reason}`, { approval, ...spent, ...out });
 }

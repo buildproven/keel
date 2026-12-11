@@ -4,6 +4,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { builderText, linkedDirs } from './config.js';
 import { changedFiles, exec, git, isDirty, revParse, withTempWorktree } from './git.js';
 import {
+  cardFolders,
   failureSummary,
   gate,
   heldOutTestCommand,
@@ -241,10 +242,21 @@ function combine(a, b) {
   return { ...b, usage, cost: sum(a.cost, b.cost), durationMs: a.durationMs + b.durationMs };
 }
 
-const authorPrompt = (card, defect, forbidden = []) =>
+/** The author prompt line that bounds where held-out files go (REQ-RUN-92): the card's folders, or none at the root. */
+function folderLine(card) {
+  const folders = cardFolders(card.paths ?? []);
+  if (!folders.length) return [];
+  const named = folders.length > 1 ? `${folders.slice(0, -1).join(', ')} or ${folders.at(-1)}` : folders[0];
+  return [
+    `Put every file you add under ${named}, the folders the card's paths name; never at the repository root (such as a root conftest.py) or in another folder.`,
+  ];
+}
+
+export const authorPrompt = (card, defect, forbidden = []) =>
   [
     `You write held-out acceptance tests for card ${card.id} in this git worktree. Another agent implements the card later without seeing your tests; the gate then runs them.`,
     'Write tests only, in new test files, at least one per requirement, each naming its requirement ID. Do not change any other file and do not commit.',
+    ...folderLine(card),
     'Each test must fail on the current code because the required behavior is missing, and pass once the card is implemented as written.',
     'Test only behavior the card states, through interfaces the card or the existing code names. Do not depend on new internal names the card does not give.',
     // REQ-RUN-66: the builder writes its own fixtures; a shared support path would make the gate refuse to copy.
