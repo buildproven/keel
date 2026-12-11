@@ -166,25 +166,74 @@ const names = (card, path) =>
   matchesAny(path, card.paths) ||
   new RegExp(`(^|[^\\w./-])(${escapeRe(path)}|${escapeRe(basename(path))})(?![\\w/-]|\\.\\w)`).test(card.text ?? '');
 
+const WORD = /[\p{L}\p{N}_]+/gu;
+const words = (s) => new Set((s.match(WORD) ?? []).map((w) => w.toLowerCase()));
+
+/**
+ * Whether the card names the behavior a renamed test title now states (REQ-GATE-91): the new title has at least one
+ * word the old one lacks, and the card text has every such word (letter case folded).
+ */
+export function cardNamesRename(card, before, after) {
+  const old = words(before);
+  const added = [...words(after)].filter((w) => !old.has(w));
+  const text = words(card.text ?? '');
+  return added.length > 0 && added.every((w) => text.has(w));
+}
+
+/**
+ * Pair each base test name the head lacks with its own new head name that `renames(old, new)` allows (REQ-GATE-91), as a
+ * whole: when a later name needs a head name an earlier one took, the earlier one moves to another it fits (augmenting
+ * paths), so a pairing is found whenever one exists. Returns `{ pairs }` in base order, or `{ unpaired }`: the first name
+ * that cannot pair.
+ */
+function pairRenames(missing, left, renames) {
+  const fits = missing.map((m) => left.map((n) => renames(m, n)));
+  const owner = left.map(() => -1); // the missing name each head name is paired with
+  const place = (i, seen) => {
+    for (let k = 0; k < left.length; k++) {
+      if (!fits[i][k] || seen.has(k)) continue;
+      seen.add(k);
+      if (owner[k] < 0 || place(owner[k], seen)) {
+        owner[k] = i;
+        return true;
+      }
+    }
+    return false;
+  };
+  for (let i = 0; i < missing.length; i++) if (!place(i, new Set())) return { unpaired: missing[i] };
+  return { pairs: missing.map((m, i) => [m, left[owner.indexOf(i)]]) };
+}
+
 /**
  * Why the head file may check less than the base file (REQ-GATE-44), or null: a modified file that keeps every test name,
- * adds no skip marker, and has no fewer assertions. `needTests`: the base file must have a test to compare.
+ * adds no skip marker, and has no fewer assertions. `needTests`: the base file must have a test to compare. With
+ * `renames` (an approved allowEdits file, REQ-GATE-91), a base test name the head lacks may pair with one new head name
+ * for which `renames(old, new)` holds; each pair is pushed to `renamed`.
  */
-function shapeBlocker(f, { repo, from, head }, needTests) {
+function shapeBlocker(f, { repo, from, head }, needTests, renames = null, renamed = []) {
   if (f.status !== 'M') return 'only a modified test file can be proved; a deleted, renamed, or type-changed one cannot';
   const before = testShape(showFile(from, f.path, repo) ?? '');
   const after = testShape(showFile(head, f.path, repo) ?? '');
   if (needTests && !before.tests.length) return 'no test found in the base file to compare';
   const left = [...after.tests];
+  const missing = [];
   for (const name of before.tests) {
     const k = left.indexOf(name);
-    if (k < 0) return `test removed or renamed: ${name}`;
-    left.splice(k, 1);
+    if (k < 0) missing.push(name);
+    else left.splice(k, 1);
   }
+  // Kept names pair first, so a rename never takes a name a kept test needs.
+  const paired = pairRenames(missing, left, renames ?? (() => false));
+  if (paired.unpaired !== undefined) return `test removed or renamed: ${paired.unpaired}`;
+  renamed.push(...paired.pairs);
   if (after.assertions < before.assertions) return `assertions drop from ${before.assertions} to ${after.assertions}`;
   if (after.skips > before.skips) return 'a skip marker was added';
   return null;
 }
+
+/** The proof text of an approved allowEdits edit, naming each test rename the card allowed (REQ-GATE-91). */
+const renameProof = (proof, renamed) =>
+  renamed.length ? `${proof}; renamed ${renamed.map(([a, b]) => `"${a}" to "${b}"`).join(', ')}, which the card names` : proof;
 
 /**
  * Why an edit to an existing test file cannot be proved non-weakening (REQ-GATE-44), or null when it may go on to the
@@ -262,9 +311,12 @@ function staticChecks(ctx) {
     if (isTest(f.path) && f.status !== 'A') {
       const problem = { rule: 'existing-test-changed', path: f.path, status: f.status };
       if (approved(f.path)) {
-        const why = shapeBlocker(f, ctx, false);
+        // Another family approved this file (REQ-RUN-30), so a test whose title the card's change makes wrong may be
+        // renamed (REQ-GATE-91); the counts, and with testFilesCommand the proof and verdict, still hold.
+        const renamed = [];
+        const why = shapeBlocker(f, ctx, false, (a, b) => cardNamesRename(card, a, b), renamed);
         const proved = why === null && needsProof(card) && Boolean(config.testFilesCommand);
-        lockUnless(problem, why, proved ? 'pending test-edit-proof and test-edits' : APPROVED_SHAPE);
+        lockUnless(problem, why, renameProof(proved ? 'pending test-edit-proof and test-edits' : APPROVED_SHAPE, renamed));
         if (proved) testEdits.push(f.path);
       } else {
         const why = testEditBlocker(f, ctx);
@@ -1162,14 +1214,28 @@ export function failingTests(out) {
 }
 
 /**
- * Copy held-out files into a checkout of ref and run the held-out command. Never overwrites a file. Head runs in the
- * gate's shared head checkout (REQ-GATE-57), base in a fresh one.
+ * The folders a card's paths are under (REQ-RUN-92), each with a trailing `/`, in order and without repeats: the path
+ * segments before the first one with a glob character, less the file name. A path with no such folder (one that starts
+ * with a glob, or a file at the root) adds none, so a card whose paths are all at the root has no folders.
  */
-function runHeldOut({ repo, head, card, config, onHead }, ref, files) {
-  const checkout =
-    ref === head && onHead
-      ? onHead
-      : (fn) => withTempWorktree(repo, ref, (dir) => fn(dir, { installed: prepareCheckout(repo, dir, config) }));
+export function cardFolders(paths) {
+  const folders = paths.map((p) => {
+    const segs = p.replaceAll('\\', '/').split('/');
+    const glob = segs.findIndex((s) => /[*?[\]{}]/.test(s));
+    const fixed = glob < 0 ? segs.slice(0, -1) : segs.slice(0, glob);
+    return fixed.filter(Boolean).join('/');
+  });
+  return [...new Set(folders.filter(Boolean).map((f) => `${f}/`))];
+}
+
+/**
+ * Copy held-out files into a checkout of ref and run the held-out command. Never overwrites a file. Head runs in the
+ * gate's shared head checkout (REQ-GATE-57), base in the shared base checkout red proof uses (REQ-GATE-90); each is
+ * reset before the stage, so no file another stage overlaid is left.
+ */
+function runHeldOut({ repo, base, head, card, config, onHead, onBase }, ref, files) {
+  const shared = { [head]: onHead, [base]: onBase }[ref];
+  const checkout = shared ?? ((fn) => withTempWorktree(repo, ref, (dir) => fn(dir, { installed: prepareCheckout(repo, dir, config) })));
   return checkout((dir, { installed }) => {
     if (installed) {
       const { rule, ...extra } = installProblem(installed);
@@ -1449,18 +1515,28 @@ function gateHeld({
       // Only the gate's first slot adds load; later stages take a slot back without the 30 s hold (REQ-SLOT-4).
       results.push(...(slots && heavy.has(stage) ? withGateSlot({ ...slots, first: !slotsTaken++ }, slotted) : run()));
     }
-    // Same process, same head: only the review runs again, so no stored receipt is trusted (REQ-GATE-28).
+    // Same process, same head: only the stage whose reviewers were out runs again, then the stages after it, so no
+    // stored receipt is trusted (REQ-GATE-28); the test-edit approver waits the same way (REQ-GATE-89).
     const last = results.at(-1);
-    if (waitReviewHours > 0 && last?.name === 'review' && last.problems.some((p) => p.rule === 'review-unavailable')) {
+    const again = new Map([
+      ['review', [review]],
+      ['test-edits', [testEdits, review]],
+    ]).get(last?.name);
+    if (waitReviewHours > 0 && again && last.problems.some((p) => p.rule === 'review-unavailable')) {
       const ms = resetWaitMs(last.unavailable ?? [], now());
       if (ms !== null && ms <= waitReviewHours * 3600 * 1000) {
         for (const line of signInFixes(last.unavailable)) {
           log(line); // fixing a sign-in beats the wait (REQ-GATE-53)
           lostSignIn.add(line); // the retry replaces this result, but the lost fallback stays on the receipt
         }
-        log(`every reviewer is out; waiting ${Math.ceil(ms / 60000)} min for the reset, then the review runs again`);
+        const who = last.name === 'review' ? 'reviewer' : 'test-edit approver';
+        log(`every ${who} is out; waiting ${Math.ceil(ms / 60000)} min for the reset, then the ${last.name} stage runs again`);
         sleep(ms);
-        results[results.length - 1] = timed(() => [review(ctx)], clock)[0];
+        results.pop(); // every earlier result passed: the loop stops at the first failure
+        for (const stage of again) {
+          if (failed()) break;
+          results.push(...timed(() => [stage(ctx)].flat().filter(Boolean), clock));
+        }
       }
     }
   } finally {
@@ -1501,8 +1577,10 @@ function gateHeld({
       throw error;
     }
   }
-  // A reviewer that cannot sign in is a lost fallback, named even when another reviewer answered (REQ-GATE-53).
-  const signIn = [...new Set([...lostSignIn, ...signInFixes(results.find((r) => r.name === 'review')?.unavailable)])];
+  // A reviewer or test-edit approver that cannot sign in is a lost fallback, named even when another one answered
+  // (REQ-GATE-53, REQ-GATE-89).
+  const outs = results.filter((r) => ['review', 'test-edits'].includes(r.name)).flatMap((r) => r.unavailable ?? []);
+  const signIn = [...new Set([...lostSignIn, ...signInFixes(outs)])];
   if (signIn.length) receipt.improve = [...(receipt.improve ?? []), ...signIn];
   if (improve.size) receipt.improve = [...(receipt.improve ?? []), ...improve];
   return receipt;
