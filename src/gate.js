@@ -181,6 +181,30 @@ export function cardNamesRename(card, before, after) {
 }
 
 /**
+ * Pair each base test name the head lacks with its own new head name that `renames(old, new)` allows (REQ-GATE-91), as a
+ * whole: when a later name needs a head name an earlier one took, the earlier one moves to another it fits (augmenting
+ * paths), so a pairing is found whenever one exists. Returns `{ pairs }` in base order, or `{ unpaired }`: the first name
+ * that cannot pair.
+ */
+function pairRenames(missing, left, renames) {
+  const fits = missing.map((m) => left.map((n) => renames(m, n)));
+  const owner = left.map(() => -1); // the missing name each head name is paired with
+  const place = (i, seen) => {
+    for (let k = 0; k < left.length; k++) {
+      if (!fits[i][k] || seen.has(k)) continue;
+      seen.add(k);
+      if (owner[k] < 0 || place(owner[k], seen)) {
+        owner[k] = i;
+        return true;
+      }
+    }
+    return false;
+  };
+  for (let i = 0; i < missing.length; i++) if (!place(i, new Set())) return { unpaired: missing[i] };
+  return { pairs: missing.map((m, i) => [m, left[owner.indexOf(i)]]) };
+}
+
+/**
  * Why the head file may check less than the base file (REQ-GATE-44), or null: a modified file that keeps every test name,
  * adds no skip marker, and has no fewer assertions. `needTests`: the base file must have a test to compare. With
  * `renames` (an approved allowEdits file, REQ-GATE-91), a base test name the head lacks may pair with one new head name
@@ -199,12 +223,9 @@ function shapeBlocker(f, { repo, from, head }, needTests, renames = null, rename
     else left.splice(k, 1);
   }
   // Kept names pair first, so a rename never takes a name a kept test needs.
-  for (const name of missing) {
-    const k = renames ? left.findIndex((now) => renames(name, now)) : -1;
-    if (k < 0) return `test removed or renamed: ${name}`;
-    renamed.push([name, left[k]]);
-    left.splice(k, 1);
-  }
+  const paired = pairRenames(missing, left, renames ?? (() => false));
+  if (paired.unpaired !== undefined) return `test removed or renamed: ${paired.unpaired}`;
+  renamed.push(...paired.pairs);
   if (after.assertions < before.assertions) return `assertions drop from ${before.assertions} to ${after.assertions}`;
   if (after.skips > before.skips) return 'a skip marker was added';
   return null;
