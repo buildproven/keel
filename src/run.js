@@ -11,6 +11,7 @@ import {
   inconclusive,
   linkShared,
   listFiles,
+  loadFlakyNote,
   prepareCheckout,
   repairLines,
   shell,
@@ -191,7 +192,8 @@ export const resumePrompt = (failure) =>
     `The same rules hold: do not commit; write ${BLOCKED_FILE} if the card cannot be met; file outside work in ${FOLLOWUP_FILE}.`,
   ].join('\n');
 
-const CORRECTED = new Set(['locked', 'scope']);
+// A stripped lockfile has a known same-tier repair too, so a stronger tier is not paid for it (REQ-RUN-32, REQ-GATE-54).
+const CORRECTED = new Set(['locked', 'scope', 'lockfile-integrity']);
 
 /**
  * What a gate spent on models (REQ-LED-13): the review and the verdict on edited tests (REQ-GATE-44), summed; null
@@ -211,8 +213,9 @@ export function reviewSpend(results) {
 }
 
 /**
- * The corrective turn's text (REQ-RUN-32): every locked or out-of-scope path with its rule, the rule to follow, and the
- * repair lines the gate would give (which keep the REQ-RUN-30 allowEdits way open for an edit the card truly needs).
+ * The corrective turn's text (REQ-RUN-32): every locked, out-of-scope, or lockfile-integrity path with its rule, the
+ * rule to follow, and the repair lines the gate would give (which keep the REQ-RUN-30 allowEdits way open for an edit
+ * the card truly needs).
  */
 function correctiveText(failed, base) {
   const problems = failed.flatMap((r) => r.problems);
@@ -384,7 +387,14 @@ function authorOnce({ repo, card, hash, config, baseSha, runId, heldDir, log, de
     const failure = withTempWorktree(repo, baseSha, (dir) => {
       const installed = prepareCheckout(repo, dir, config);
       if (installed) return `install failed:\n${installed.out.slice(-2000)}`;
-      const w = runWorker(t, authorPrompt(card, defect, forbidden), dir, config);
+      // Its tests are checked on base below, so an unchecked turn is judged like an ok one (REQ-RUN-91).
+      const w = checkedTurn(
+        runWorker(t, authorPrompt(card, defect, forbidden), dir, config),
+        row,
+        log,
+        'held-out author',
+        'checking its tests on base',
+      );
       status = w.status;
       Object.assign(row, { workerStatus: w.status, usage: w.usage, cost: w.cost, durationMs: w.durationMs });
       if (w.status !== 'ok') return `author worker ${w.status}:\n${w.output}`;
@@ -731,7 +741,8 @@ const stageDetail = (r) =>
  */
 export function prBody({ card, receipt, tier, attempt, cost }) {
   const rows = receipt.results.map(
-    (r) => `| ${r.name} | pass${r.flaky ? ' (flaky: failed once, passed on retry)' : ''} | ${stageDetail(r)} |`,
+    (r) =>
+      `| ${r.name} | pass${r.flaky ? ' (flaky: failed once, passed on retry)' : ''}${r.flakyRetry ? ` (${loadFlakyNote(r)})` : ''} | ${stageDetail(r)} |`,
   );
   const closes = /^[A-Z]+-\d+$/.test(card.id) ? `\n\nCloses ${card.id}` : '';
   return [
@@ -856,14 +867,15 @@ export const fixFindingsText = (notes) =>
   ].join('\n');
 
 /**
- * A builder turn (an attempt's, or the findings turn's) that ended `unchecked` (REQ-RUN-91): the worker finished, but
- * auto mode could not check some of its actions, so they did not run. Its diff is gated like an `ok` turn's, a gate
- * failure is handled like every other one, and its ledger row gets `unchecked: true`.
+ * A worker turn (an attempt's, the findings turn's, or the held-out author's) that ended `unchecked` (REQ-RUN-91): the
+ * worker finished, but auto mode could not check some of its actions, so they did not run. Its output is checked like
+ * an `ok` turn's (the diff gated, the authored tests run on base), a failure there is handled like every other one,
+ * and its ledger row gets `unchecked: true`.
  */
-function checkedTurn(w, row, log, what) {
+function checkedTurn(w, row, log, what, next = 'gating its diff') {
   if (w.status !== 'unchecked') return w;
   row.unchecked = true;
-  log(`${what}: auto mode could not check some worker actions, so they did not run; gating its diff`);
+  log(`${what}: auto mode could not check some worker actions, so they did not run; ${next}`);
   return { ...w, status: 'ok' };
 }
 
@@ -1429,6 +1441,11 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
         if (flaky.length) {
           row.flaky = flaky;
           log(`flaky (failed once, passed on retry): ${flaky.join(', ')}`);
+        }
+        const retried = (receipt?.results ?? []).filter((r) => r.flakyRetry);
+        if (retried.length) {
+          row.flakyRetry = retried.map((r) => ({ stage: r.name, files: r.flakyRetry.files }));
+          for (const r of retried) log(`${r.name} (${loadFlakyNote(r)})`);
         }
         configFailure = !['blocked', 'auth'].includes(w.status) ? unseenTestFailure(receipt) : null;
         if (configFailure) row.workerStatus = 'config';

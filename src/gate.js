@@ -796,9 +796,13 @@ function testStepResult(name, r, { repo, head, receiptDir, config }, rule) {
   return { ...result, output: parts.join('\n'), ...(saved?.startsWith('keel: full test output: ') ? { log: path } : {}) };
 }
 
+/** The words for a stage that passed on the REQ-GATE-80 extra full run; `keel run` shows the same (REQ-RUN-93). */
+export const loadFlakyNote = (r) =>
+  `load-flaky-retried: ${r.flakyRetry.files.join(', ')} failed in the full run, passed alone and on one more full run`;
+
 /** One `keel gate` output line per stage. */
 export const stageLine = (r) =>
-  `${r.pass ? 'PASS' : 'FAIL'} ${r.name}${r.flaky ? ' (flaky: failed once, passed on retry)' : ''}${r.flakyRetry ? ` (load-flaky-retried: ${r.flakyRetry.files.join(', ')} failed in the full run, passed alone and on one more full run)` : ''}${r.baseRedFixed ? ` (base-red-fixed: ${r.baseRedFixed.join(', ')})` : ''}${r.fallback ? ` (fallback reviewer ${r.reviewer}; ${r.fallback.from} ${r.fallback.status})` : ''}${r.effort ? ` (re-review of a small doc change: effort ${r.effort})` : ''}${r.unavailable?.length ? ` (out: ${r.unavailable.map(outLine).join('; ')})` : ''}${r.unparsed?.length ? ` (unparsed: ${r.unparsed.join('; ')})` : ''}${r.problems.length ? ` ${JSON.stringify(r.problems)}` : ''}`;
+  `${r.pass ? 'PASS' : 'FAIL'} ${r.name}${r.flaky ? ' (flaky: failed once, passed on retry)' : ''}${r.flakyRetry ? ` (${loadFlakyNote(r)})` : ''}${r.baseRedFixed ? ` (base-red-fixed: ${r.baseRedFixed.join(', ')})` : ''}${r.fallback ? ` (fallback reviewer ${r.reviewer}; ${r.fallback.from} ${r.fallback.status})` : ''}${r.effort ? ` (re-review of a small doc change: effort ${r.effort})` : ''}${r.unavailable?.length ? ` (out: ${r.unavailable.map(outLine).join('; ')})` : ''}${r.unparsed?.length ? ` (unparsed: ${r.unparsed.join('; ')})` : ''}${r.problems.length ? ` ${JSON.stringify(r.problems)}` : ''}`;
 
 /** Checks and the regression tests run on a fresh checkout of head, never on worker leftovers (REQ-GATE-1, -3, -13, -14). */
 function candidateStages(ctx) {
