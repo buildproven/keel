@@ -153,3 +153,18 @@ export function checkEnv(env, allow = []) {
   for (const name of AGENT_ENV) if (!allow.includes(name)) delete out[name];
   return out;
 }
+
+/** The worker count a gate's test runs may use (REQ-SLOT-5): its core share in the slot count, `gateCores` else 2. */
+export const testWorkers = (config) => Math.max(1, config.gateCores ?? 2);
+
+/**
+ * The worker cap a gate's test, test-files, and held-out commands get (REQ-SLOT-5), so a runner that starts one worker
+ * per core cannot overload a machine the slot count (REQ-SLOT-1) shares between gates. `KEEL_TEST_WORKERS` is read by
+ * the repo's own test config (vitest or jest `maxWorkers`); pytest-xdist reads `PYTEST_XDIST_AUTO_NUM_WORKERS` for
+ * `-n auto` and `-n logical` only, never an explicit `-n <count>`. `VITEST_MAX_WORKERS` is not set: vitest applies it
+ * after the config, so it would raise a lower `maxWorkers` or undo `fileParallelism: false`.
+ */
+export function testWorkerEnv(config) {
+  const n = String(testWorkers(config));
+  return { KEEL_TEST_WORKERS: n, PYTEST_XDIST_AUTO_NUM_WORKERS: n };
+}

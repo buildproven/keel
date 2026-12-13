@@ -22,7 +22,7 @@ import {
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { awakeNow } from './awake.js';
 import { tmpdir } from 'node:os';
-import { checkEnv } from './env.js';
+import { checkEnv, testWorkerEnv } from './env.js';
 import { linkedDirs } from './config.js';
 import { outLine, reviewStage, signInFixes, testEditStage } from './review.js';
 import { stateDir } from './ledger.js';
@@ -467,7 +467,7 @@ export function staticStage({ repo, base, card, config }) {
 /**
  * Configured commands run without secret-looking (REQ-RUN-12) or coding-agent (REQ-GATE-51) environment variables. The
  * test command, and a test-files or held-out command (`test: true`), runs to `testTimeoutSec` of awake time, every
- * other command to 900 s (REQ-GATE-75).
+ * other command to 900 s (REQ-GATE-75), and gets the gate's core share as its worker cap (REQ-SLOT-5).
  */
 export function shell(command, dir, config, extraEnv = {}, { test = false } = {}) {
   // REQ-GATE-74: the command writes its stdout and stderr straight to files, never to a pipe. A pipe holds only what
@@ -480,7 +480,11 @@ export function shell(command, dir, config, extraEnv = {}, { test = false } = {}
     const limits = [OUTPUT_MAX, OUTPUT_POLL_MS, LEFTOVER_GRACE_MS].map(String);
     const launch = [process.execPath, '-e', LAUNCHER, stdout, stderr, ...limits, command];
     const r = sh(`exec ${launch.map(quote).join(' ')}`, dir, {
-      env: { ...checkEnv(process.env, config.workerEnvAllow), ...extraEnv },
+      env: {
+        ...checkEnv(process.env, config.workerEnvAllow),
+        ...(isTestRun(command, config, test) ? testWorkerEnv(config) : {}),
+        ...extraEnv,
+      },
       timeoutSec: commandLimitSec(command, config, { test }),
     });
     // A run that failed or was stopped may leave a dev server it started holding its port (REQ-GATE-18); one that
@@ -636,9 +640,11 @@ function readOutput(path) {
     closeSync(fd);
   }
 }
+/** Whether a command is a test run: the test command, or a test-files or held-out run (REQ-GATE-75, REQ-SLOT-5). */
+const isTestRun = (command, config, test) => test || command === config.testCommand;
 /** The awake-time limit of a configured command (REQ-GATE-67, REQ-GATE-75). */
 export const commandLimitSec = (command, config, { test = false } = {}) =>
-  (test || command === config.testCommand) && config.testTimeoutSec ? config.testTimeoutSec : COMMAND_TIMEOUT_SEC;
+  isTestRun(command, config, test) && config.testTimeoutSec ? config.testTimeoutSec : COMMAND_TIMEOUT_SEC;
 
 /**
  * Whether a runner's output names the repo file `path` (REQ-GATE-33): the path as written, or under the checkout `dir`,
