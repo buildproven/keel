@@ -46,7 +46,12 @@ export function cardBase(repo) {
   return `origin/${branch}`;
 }
 
+/**
+ * `keel gate` without `--base`: with an `origin` remote, the fetched base of `cardBase`, so a checkout that fetched only
+ * PR refs cannot diff against a stale `origin/main`; a failed fetch throws BaseError, never falls back (REQ-CLI-6).
+ */
 export function defaultBase(repo) {
+  if (exec('git', ['remote', 'get-url', 'origin'], repo).status === 0) return cardBase(repo);
   const ref = findDefaultBase(repo);
   if (!ref) throw new UsageError('gate needs --base <ref> (origin has no default branch)');
   return ref;
