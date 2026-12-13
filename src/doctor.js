@@ -1,14 +1,14 @@
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnAwake } from './awake.js';
 import { LINEAR_ISSUE_LIMIT, LINEAR_WARN_AT } from './config.js';
 import { CORES_PER_GATE } from './slots.js';
-import { linearKey, signInFix, workerEnv } from './env.js';
+import { linearKey, signInFix, testWorkers, workerEnv } from './env.js';
 import { prepareCheckout, shell } from './gate.js';
 import { exec, git, revParse, withTempWorktree } from './git.js';
-import { duplicateWork, fmtMs, serialReason } from './timing.js';
+import { duplicateWork, expandCommand, fmtMs, serialReason } from './timing.js';
 import { runWorker } from './workers.js';
 
 const tail = (s, n = 1500) => (s.length > n ? `…${s.slice(-n)}` : s);
@@ -60,11 +60,97 @@ function advice(rows, config, dir, testInChecks, slowSuiteMs) {
   }
   const commands = { ...config.checks, ...(testInChecks ? {} : { test: config.testCommand }) };
   for (const d of duplicateWork(commands, dir)) out.push(`${d.names.join(' and ')} both run "${d.part}"; run it in one check only`);
-  const rowsOut = out.map((output) => ({ name: 'speed', kind: 'advice', pass: true, output }));
+  const rowsOut = [
+    ...out.map((output) => ({ name: 'speed', kind: 'advice', pass: true, output })),
+    ...testWorkerAdvice(config, dir).map((output) => ({ name: 'workers', kind: 'advice', pass: true, output })),
+  ];
   // The weight the gate slots use for this repo (REQ-SLOT-4).
   if (!config.gateCores) return rowsOut;
   const weight = `gate weight: ${config.gateCores} cores (keel.json gateCores; default ${CORES_PER_GATE})`;
   return [...rowsOut, { name: 'slots', kind: 'advice', pass: true, output: weight }];
+}
+
+/** A literal worker-count flag of each test runner (REQ-SLOT-5): the runner, and the flag with its count. */
+const WORKER_FLAGS = [
+  [/\bvitest\b/, /(?:^|\s)(--maxWorkers|--max-workers)(?:=|\s+)(\d+)(?=\s|$)/],
+  [/\bjest\b/, /(?:^|\s)(--maxWorkers|-w)(?:=|\s+)(\d+)(?=\s|$)/],
+  [/\bpy\.?test\b/, /(?:^|\s)(-n|--numprocesses)(?:=|\s*)(\d+)(?=\s|$)/],
+  [/\bnode\b.*--test\b/, /(?:^|\s)(--test-concurrency)(?:=|\s+)(\d+)(?=\s|$)/],
+  [/\bplaywright\b/, /(?:^|\s)(--workers|-j)(?:=|\s+)(\d+)(?=\s|$)/],
+];
+/** How a flag takes the gate's cap instead of a literal count (REQ-SLOT-5): pytest-xdist's `auto`, else the env. */
+const workerFix = (flag) =>
+  flag === '-n' || flag === '--numprocesses'
+    ? `use \`${flag} auto\`, which PYTEST_XDIST_AUTO_NUM_WORKERS caps`
+    : `use \`${flag}=$KEEL_TEST_WORKERS\``;
+/** The config files each runner reads when the command names none, in its own lookup order (REQ-SLOT-5). */
+const EXTS = ['ts', 'mts', 'cts', 'js', 'mjs', 'cjs'];
+const RUNNER_CONFIGS = {
+  vitest: {
+    files: [...EXTS.map((e) => `vitest.config.${e}`), ...EXTS.map((e) => `vite.config.${e}`)],
+    create: 'vitest.config.ts',
+    where: 'its `test` block',
+  },
+  jest: { files: [...EXTS.map((e) => `jest.config.${e}`), 'jest.config.json'], create: 'jest.config.js', where: 'its top level' },
+};
+/** The one line that makes a vitest or jest config take the gate's cap, and keep its default outside a gate (REQ-SLOT-5). */
+const CAP_LINE = 'maxWorkers: Number(process.env.KEEL_TEST_WORKERS) || undefined';
+/** The config path a runner command names, with simple shell quotes removed (REQ-SLOT-5). */
+const namedConfig = (command) => {
+  const m = command.match(/(?:^|\s)(?:--config|-c)(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/);
+  return m?.slice(1).find(Boolean);
+};
+
+/**
+ * Advice on the gate's test worker cap (REQ-SLOT-5), for the commands that get it (test, test-files, held-out): a
+ * literal worker count above the core share, which the cap cannot lower, and a vitest or jest config that does not read
+ * KEEL_TEST_WORKERS, so the runner still starts about one worker per core. Lines only; they never fail the doctor.
+ */
+export function testWorkerAdvice(config, dir) {
+  const cap = testWorkers(config);
+  const commands = [config.testCommand, config.testFilesCommand, config.heldOutCommand, config.heldOutFilesCommand].filter(Boolean);
+  const parts = [...new Set(commands.flatMap((c) => expandCommand(c, dir)))];
+  const out = new Set();
+  for (const part of parts)
+    for (const [runner, flag] of WORKER_FLAGS) {
+      const m = runner.test(part) && part.match(flag);
+      if (m && Number(m[2]) > cap)
+        out.add(
+          `test command "${part}" sets ${m[1]} ${m[2]}, above the gate's core share of ${cap} (keel.json gateCores; default ${CORES_PER_GATE}), so its tests overload the machine beside other gates: ${workerFix(m[1])}`,
+        );
+    }
+  for (const [name, { files, create, where }] of Object.entries(RUNNER_CONFIGS)) {
+    const runs = parts.filter((p) => new RegExp(`\\b${name}\\b`).test(p));
+    if (!runs.length) continue;
+    const fallback = files.find((f) => existsSync(join(dir, f)));
+    const targets = new Map();
+    for (const run of runs) {
+      const file = namedConfig(run) ?? fallback;
+      const inPackage = !file && name === 'jest' && packageJest(dir);
+      targets.set(`${file ?? create}\0${inPackage}`, { file, inPackage });
+    }
+    for (const { file, inPackage } of targets.values()) {
+      if (file && existsSync(join(dir, file)) && readFileSync(join(dir, file), 'utf8').includes('KEEL_TEST_WORKERS')) continue;
+      out.add(
+        inPackage
+          ? `package.json does not read KEEL_TEST_WORKERS, so jest starts about one worker per core in every gate: move the "jest" key of package.json to ${create} and add \`${CAP_LINE}\` to ${where}`
+          : `${file ?? create} does not read KEEL_TEST_WORKERS, so ${name} starts about one worker per core in every gate: add \`${CAP_LINE}\` to ${where}`,
+      );
+    }
+  }
+  return [...out];
+}
+
+/** Whether package.json holds jest's config (REQ-SLOT-5). */
+function packageJest(dir) {
+  const pkg = join(dir, 'package.json');
+  if (!existsSync(pkg)) return false;
+  try {
+    return JSON.parse(readFileSync(pkg, 'utf8')).jest !== undefined;
+  } catch (e) {
+    if (!(e instanceof SyntaxError)) throw e;
+    return false; // an unreadable package.json is the install's failure to show, not this advice's
+  }
 }
 
 /**
