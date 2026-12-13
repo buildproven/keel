@@ -90,7 +90,10 @@ issues; `keel poll` (nightly, or `keel poll --issue <ID> --merge`) builds them.
 - Name behavior and interfaces; never prescribe the implementation.
 - When `paths` names a file the card creates, mark it new: in the `paths` line (`paths: src/**, manifest.json (new)`)
   or in the card text ("the new file `manifest.json`", or `manifest.json` (new)). Never mark an `allowEdits` item new:
-  `allowEdits` lists existing files only, and the card is rejected. `keel poll` defers a card whose exactly named path is missing on the base and not marked new
+  `allowEdits` lists existing files only, and the card is rejected. The one exception is a new workflow file
+  (`.github/workflows/*.yml`): list it in `allowEdits` without ` (new)` and leave it out of `paths`, because the gate
+  keeps a new workflow locked even when `paths` marks it new (keel REQ-CARD-14, REQ-GATE-71; nightstack deploy.yml,
+  2026-12-13). `keel poll` defers a card whose exactly named path is missing on the base and not marked new
   (REQ-LINEAR-44), so an unmarked new file never builds (BUI-1787 and BUI-1788 waited a night that way).
 - When a card adds a file that an offline-first page loads (a new `src/*.js` module in a game), list that folder's
   `sw.js` in `paths`: its `ASSETS` must name the new file, or the offline tests fail and the build stops as blocked
