@@ -8,7 +8,7 @@ const OK_CONCLUSIONS = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
 const MERGEABLE_STATES = new Set(['CLEAN', 'HAS_HOOKS']);
 const out = (r) => `${r.stdout ?? ''}${r.stderr ?? ''}${r.error?.message ?? ''}`.trim().slice(-500);
 
-/** Record that `keel poll --merge` merges this certified SHA itself once every check on it passes (REQ-MERGE-1). */
+/** Record the certified SHA for a poll backstop; `issue` is null for a hand-written card (REQ-MERGE-1, -9). */
 export function recordSelfMerge(repo, { issue, pr, sha }) {
   recordPollAttempt(repo, { issue, outcome: 'self-merge', detail: { pr, sha, since: new Date().toISOString() } });
 }
@@ -69,16 +69,28 @@ function checkState(repo, rollup, sha) {
   return { failed, waiting };
 }
 
+/** The PR's state and auto-merge request after a merge race, or null when `gh pr view` fails. */
+function prAfterMerge(repo, pr) {
+  const view = exec('gh', ['pr', 'view', pr, '--json', 'state,autoMergeRequest'], repo);
+  return view.status === 0 ? JSON.parse(view.stdout) : null;
+}
+
 /**
  * What to do with one pending self-merge now (REQ-MERGE-2..7): `{ act: 'merge' }`, `{ act: 'wait', why }`,
  * `{ act: 'fail', reason }`, `{ act: 'settle', outcome }`, or `{ act: 'skip', why }`.
  */
 function decide(repo, p, timeoutMinutes, now) {
-  const view = exec('gh', ['pr', 'view', p.pr, '--json', 'state,isDraft,headRefOid,mergeable,mergeStateStatus,statusCheckRollup'], repo);
+  const view = exec(
+    'gh',
+    ['pr', 'view', p.pr, '--json', 'state,isDraft,headRefOid,mergeable,mergeStateStatus,statusCheckRollup,autoMergeRequest'],
+    repo,
+  );
   const late = now - Date.parse(p.since) > timeoutMinutes * 60_000;
-  const wait = (why) => (late ? { act: 'fail', reason: `checks not green after ${timeoutMinutes} minutes: ${why}` } : { act: 'wait', why });
+  const wait = (why, canTimeout = true) =>
+    late && canTimeout ? { act: 'fail', reason: `checks not green after ${timeoutMinutes} minutes: ${why}` } : { act: 'wait', why };
   if (view.status !== 0) return wait(`the PR (gh pr view: ${out(view).slice(0, 200)})`);
   const pr = JSON.parse(view.stdout);
+  const autoMerge = Boolean(pr.autoMergeRequest);
   if (pr.state === 'MERGED') return { act: 'settle', outcome: 'self-merged' };
   if (pr.state !== 'OPEN') return { act: 'settle', outcome: 'self-merge-closed' };
   if (pr.headRefOid !== p.sha) return { act: 'fail', reason: `head ${pr.headRefOid} is not the certified ${p.sha}` };
@@ -86,13 +98,19 @@ function decide(repo, p, timeoutMinutes, now) {
   if (pr.mergeable === 'CONFLICTING') return { act: 'skip', why: 'conflicts with its base; left to the conflict rebuild' };
   if (pr.isDraft) return { act: 'fail', reason: 'the PR is a draft' };
   const { failed, waiting } = checkState(repo, pr.statusCheckRollup, p.sha);
-  if (failed.length) return { act: 'fail', reason: `check ${failed.join(', ')} failed` };
+  if (failed.length)
+    return autoMerge
+      ? { act: 'wait', why: `GitHub auto-merge remains armed despite failed check ${failed.join(', ')}` }
+      : { act: 'fail', reason: `check ${failed.join(', ')} failed` };
   // Keel never moves the certified head, so a branch that must be up to date cannot become mergeable by waiting,
-  // even for a check still pending (REQ-MERGE-6).
+  // even for a check still pending (REQ-MERGE-6). With auto-merge on, the poll updates the branch, gates the new head,
+  // and records it on this self-merge (REQ-LINEAR-58, REQ-MERGE-10).
   if (pr.mergeStateStatus === 'BEHIND')
-    return { act: 'fail', reason: 'the branch is behind its base, and Keel never changes the certified head' };
-  if (waiting.length) return wait(waiting.join(', '));
-  if (!MERGEABLE_STATES.has(pr.mergeStateStatus)) return wait(`merge state ${pr.mergeStateStatus}`);
+    return autoMerge
+      ? { act: 'skip', why: 'is behind its base with auto-merge on; left to the branch update' }
+      : { act: 'fail', reason: 'the branch is behind its base, and Keel never changes the certified head' };
+  if (waiting.length) return wait(waiting.join(', '), !autoMerge);
+  if (!MERGEABLE_STATES.has(pr.mergeStateStatus)) return wait(`merge state ${pr.mergeStateStatus}`, !autoMerge);
   return { act: 'merge' };
 }
 
@@ -131,24 +149,31 @@ async function closeMerged(client, p, log) {
 export async function finishSelfMerges({ repo, config, client, log, now = Date.now() }) {
   const results = [];
   for (const p of pendingSelfMerges(repo)) {
+    const label = p.issue ?? p.pr;
     let d = decide(repo, p, config.selfMergeTimeoutMinutes, now);
     if (d.act === 'merge') {
       const m = exec('gh', ['pr', 'merge', p.pr, '--squash', '--match-head-commit', p.sha], repo);
-      d =
-        m.status === 0 ? { act: 'settle', outcome: 'self-merged', merged: true } : { act: 'fail', reason: `gh pr merge failed: ${out(m)}` };
+      if (m.status === 0) d = { act: 'settle', outcome: 'self-merged', merged: true };
+      // GitHub auto-merge may merge the PR between the read and the call (REQ-MERGE-10): that is a merge, not a failure.
+      else {
+        const after = prAfterMerge(repo, p.pr);
+        if (after?.state === 'MERGED') d = { act: 'settle', outcome: 'self-merged' };
+        else if (after?.autoMergeRequest) d = { act: 'wait', why: `GitHub auto-merge remains armed after gh pr merge failed: ${out(m)}` };
+        else d = { act: 'fail', reason: `gh pr merge failed: ${out(m)}` };
+      }
     }
-    if (d.act === 'wait') log(`${p.issue}: self-merge waits for ${d.why}`);
-    else if (d.act === 'skip') log(`${p.issue}: self-merge of ${p.pr} ${d.why}`);
+    if (d.act === 'wait') log(`${label}: self-merge waits for ${d.why}`);
+    else if (d.act === 'skip') log(`${label}: self-merge of ${p.pr} ${d.why}`);
     else if (d.act === 'settle') {
       recordPollAttempt(repo, { issue: p.issue, outcome: d.outcome, detail: { pr: p.pr, sha: p.sha } });
       if (d.merged) {
-        log(`${p.issue}: merged ${p.pr} at ${p.sha}`);
+        log(`${label}: merged ${p.pr} at ${p.sha}`);
         results.push({ outcome: 'merged', issue: p.issue });
-      } else log(`${p.issue}: ${p.pr} was ${d.outcome === 'self-merged' ? 'merged' : 'closed'} outside Keel; self-merge dropped`);
-      if (d.outcome === 'self-merged') {
+      } else log(`${label}: ${p.pr} was ${d.outcome === 'self-merged' ? 'merged' : 'closed'} outside Keel; self-merge dropped`);
+      if (d.outcome === 'self-merged' && p.issue) {
         const failed = await closeMerged(client, p, log);
         if (failed) {
-          log(`${p.issue}: merged but could not move to Done (${failed})`);
+          log(`${label}: merged but could not move to Done (${failed})`);
           results.push({ outcome: 'closeFailed', issue: p.issue, detail: failed });
         }
       }
@@ -156,10 +181,10 @@ export async function finishSelfMerges({ repo, config, client, log, now = Date.n
       // Recorded first, so a comment error cannot make the next poll report it again (REQ-MERGE-3).
       recordPollAttempt(repo, { issue: p.issue, outcome: 'self-merge-failed', detail: { pr: p.pr, sha: p.sha, reason: d.reason } });
       const body = `keel: not merged: ${d.reason}. The PR stays open for a human.`;
-      log(`${p.issue}: ${body}`);
+      log(`${label}: ${body}`);
       const c = exec('gh', ['pr', 'comment', p.pr, '--body', body], repo);
-      if (c.status !== 0) log(`${p.issue}: PR comment failed: ${out(c)}`);
-      await client.comment(p.issue, body);
+      if (c.status !== 0) log(`${label}: PR comment failed: ${out(c)}`);
+      if (p.issue) await client.comment(p.issue, body);
       results.push({ outcome: 'mergeFailed', issue: p.issue, detail: d.reason });
     }
   }
