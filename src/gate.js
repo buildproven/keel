@@ -19,7 +19,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { awakeNow } from './awake.js';
 import { tmpdir } from 'node:os';
 import { checkEnv, testWorkerEnv } from './env.js';
@@ -249,6 +249,56 @@ function testEditBlocker(f, ctx) {
   return shapeBlocker(f, ctx, true);
 }
 
+// A relative module specifier after `from`, `import`, `import(`, or `require(` (REQ-GATE-92).
+const RELATIVE_IMPORT = /(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)(['"])(\.{1,2}\/[^'"\n]+)\1/g;
+const SOURCE_EXTS = ['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.tsx', '.jsx', '.json'];
+
+/**
+ * The base file a relative specifier from `test` names, or null (REQ-GATE-92): the path itself, with a JS/TS extension,
+ * a `.js`-style name for TypeScript source, or an `index` file.
+ */
+function resolveImport(test, spec, files) {
+  const p = posix.normalize(posix.join(posix.dirname(test), spec));
+  if (p.startsWith('../')) return null;
+  const ts = /\.[mc]?js$/.test(p) ? [p.replace(/js$/, 'ts'), p.replace(/js$/, 'tsx')] : [];
+  const candidates = [p, ...SOURCE_EXTS.map((e) => p + e), ...ts, ...SOURCE_EXTS.map((e) => `${p}/index${e}`)];
+  return candidates.find((c) => files.has(c)) ?? null;
+}
+
+/**
+ * Whether a deleted test file goes with its code (REQ-GATE-92, REQ-GATE-93): `{ imports }`, every repo file it imports or
+ * requires by a relative path on the merge base, when each is deleted in the diff too; else `{ why }`.
+ */
+function deletedWithCode(f, { repo, from, head, changed }) {
+  const files = new Set(git(['ls-tree', '-r', '-z', '--name-only', from], repo).split('\0'));
+  const text = showFile(from, f.path, repo) ?? '';
+  const imports = [...new Set([...text.matchAll(RELATIVE_IMPORT)].map((m) => resolveImport(f.path, m[2], files)).filter(Boolean))].sort();
+  if (!imports.length) return { why: 'a deleted test file that imports no relative repo file cannot be proved' };
+  const deleted = new Set(changed.filter((c) => c.status === 'D').map((c) => c.path));
+  const kept = imports.filter((p) => !deleted.has(p));
+  if (kept.length) return { why: `a deleted test file is proved only with its code; still on head: ${kept.join(', ')}` };
+  // The diff the gate reads has no renames, so a moved file is a delete there; git's rename detection finds the move.
+  const moved = movedFiles(from, head, repo);
+  const gone = imports.filter((p) => moved.has(p)).map((p) => `${p} to ${moved.get(p)}`);
+  if (gone.length) return { why: `a deleted test file is proved only with its code; moved: ${gone.join(', ')}` };
+  return { imports };
+}
+
+/** Each file `git diff -M` reads as renamed from `from` to `head`: old path to new path (REQ-GATE-93). */
+function movedFiles(from, head, repo) {
+  const parts = git(['diff', '--name-status', '-z', '-M', from, head], repo).split('\0');
+  const moved = new Map();
+  // `-M` without `-C` gives `R<score> old new` for a rename and `<status> path` for anything else.
+  for (let i = 0; i + 1 < parts.length;) {
+    const rename = parts[i][0] === 'R';
+    if (rename) moved.set(parts[i + 1], parts[i + 2]);
+    i += rename ? 3 : 2;
+  }
+  return moved;
+}
+
+const deletedProof = (path, imports) => `deleted with its code: ${path} (${imports.join(', ')})`;
+
 const NEW_VERIFICATION = 'card paths mark it (new) and neither the merge base nor the base holds its name in any letter case';
 
 /**
@@ -307,10 +357,18 @@ function staticChecks(ctx) {
   for (const f of changed) {
     if (f.status !== 'D' && ['120000', '160000'].includes(fileMode(head, f.path, repo)))
       locked.push({ rule: 'unsupported-mode', path: f.path });
-    if (allowed(f.path)) continue;
+    // A human allowEdits path stays exempt (REQ-GATE-4); a test deleted with its code still records why (REQ-GATE-92).
+    const gone = isTest(f.path) && f.status === 'D' && matchesAny(f.path, card.allowEdits) ? deletedWithCode(f, ctx) : null;
+    if (allowed(f.path)) {
+      if (gone?.imports) relaxed.push({ path: f.path, rule: 'existing-test-changed', proof: deletedProof(f.path, gone.imports) });
+      continue;
+    }
     if (isTest(f.path) && f.status !== 'A') {
       const problem = { rule: 'existing-test-changed', path: f.path, status: f.status };
-      if (approved(f.path)) {
+      if (gone) {
+        // An approved allowEdits test deleted with every file it imports leaves nothing to test (REQ-GATE-92, REQ-GATE-93).
+        lockUnless(problem, gone.imports ? null : gone.why, gone.imports && deletedProof(f.path, gone.imports));
+      } else if (approved(f.path)) {
         // Another family approved this file (REQ-RUN-30), so a test whose title the card's change makes wrong may be
         // renamed (REQ-GATE-91); the counts, and with testFilesCommand the proof and verdict, still hold.
         const renamed = [];
