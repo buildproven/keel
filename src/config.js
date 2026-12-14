@@ -106,6 +106,8 @@ export const DEFAULTS = {
   workerEnvAllow: [],
   acceptance: {},
   install: null,
+  // Build outputs the merge train rebuilds when they conflict: path to the command that builds them (REQ-SHIP-30).
+  generated: {},
   // Optional mutation-test command, run on the changed source files of bug/feature cards (REQ-GATE-20).
   mutation: null,
   // Cross-model review stage, on by default (REQ-GATE-21): it finds what tests miss.
@@ -233,6 +235,11 @@ function validate(c) {
     bad('"workerArgs" must be a table of provider to an array of strings');
   if (typeof c.claudePermissionMode !== 'string' || !c.claudePermissionMode) bad('"claudePermissionMode" must be a non-empty string');
   if (c.install !== null && !(typeof c.install === 'string' && c.install.trim())) bad('"install" must be a non-empty command string');
+  if (!table(c.generated) || !Object.values(c.generated).every((v) => typeof v === 'string' && v.trim()))
+    bad('"generated" must be a table of path to command');
+  for (const p of Object.keys(c.generated))
+    if (p.split('/').some((seg) => ['', '.', '..'].includes(seg)))
+      bad(`generated path "${p}" must be relative inside the repo, as git prints it`);
   if (c.smoke !== null && !(typeof c.smoke === 'string' && c.smoke.trim())) bad('"smoke" must be a non-empty command string');
   if (typeof c.review !== 'boolean') bad('"review" must be true or false');
   if (typeof c.fixLowFindings !== 'boolean') bad('"fixLowFindings" must be true or false');
