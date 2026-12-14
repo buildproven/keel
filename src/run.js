@@ -21,6 +21,7 @@ import {
 import { leftoversMessage } from './autoclean.js';
 import { onlyKeelWork, removeParkedWorktree } from './clean.js';
 import { mergeReadiness } from './doctor.js';
+import { recordSelfMerge } from './merge.js';
 import { GATE_CONTEXT, postGateStatus } from './status.js';
 import { appendAttempt, readLedger, stateDir } from './ledger.js';
 import { approveEdits, judgeHeldOut, reviewerFor } from './review.js';
@@ -35,6 +36,8 @@ const FOLLOWUP_FILE = 'KEEL_FOLLOWUP';
 const MAX_FOLLOWUPS = 5;
 // `human` is work Keel files but never builds: a no-keel card (REQ-LINEAR-62).
 const FOLLOWUP_KINDS = ['bug', 'feature', 'chore', 'human'];
+// A card built from an issue: its PR body closes the issue, and a self-merge moves it to Done (REQ-MERGE-8, -9).
+const ISSUE_CARD = /^[A-Z]+-\d+$/;
 
 const touchesProtected = (paths, config) => paths.some((p) => matchesAny(p.replace(/\*.*$/, 'x'), config.protected));
 
@@ -745,7 +748,7 @@ export function prBody({ card, receipt, tier, attempt, cost }) {
     (r) =>
       `| ${r.name} | pass${r.flaky ? ' (flaky: failed once, passed on retry)' : ''}${r.flakyRetry ? ` (${loadFlakyNote(r)})` : ''} | ${stageDetail(r)} |`,
   );
-  const closes = /^[A-Z]+-\d+$/.test(card.id) ? `\n\nCloses ${card.id}` : '';
+  const closes = ISSUE_CARD.test(card.id) ? `\n\nCloses ${card.id}` : '';
   return [
     `Built by keel. Gate passed on ${receipt.head} against ${receipt.base}.`,
     '',
@@ -1612,6 +1615,10 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
       const prResult = pushed && (pushed.ok ? openPr(wt, { branch, baseBranch, card, draft, body }) : pushed);
       if (mergeState?.state === 'auto') {
         mergeState = enableAutoMerge(wt, prResult, receipt.head);
+        // GitHub can accept auto-merge and never merge a green PR, so `keel poll --merge` backs up every accepted PR;
+        // it settles a PR GitHub already merged without a merge call (REQ-MERGE-9, -10). Only issue cards close Linear.
+        if (mergeState.state === 'auto')
+          recordSelfMerge(repo, { issue: ISSUE_CARD.test(card.id) ? card.id : null, pr: prUrl(prResult), sha: receipt.head });
         // The body said auto-merge was on before GitHub answered; a refusal corrects it (REQ-MERGE-5).
         if (mergeState.selfMerge) {
           const edit = exec('gh', ['pr', 'edit', prUrl(prResult), '--body', prText + autoMergeLine(mergeState)], wt);
