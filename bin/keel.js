@@ -29,6 +29,7 @@ import { linearHttpClient } from '../src/linear-http.js';
 import { networkFailure } from '../src/network.js';
 import { poll, pollExitCode, resolveProject } from '../src/poll.js';
 import { describeStop, issueStopNote, run } from '../src/run.js';
+import { shipCli } from '../src/ship.js';
 import { sizeWarning, stackWarnings } from '../src/stack.js';
 import { UsageError } from '../src/usage.js';
 import { RECUR_DAYS, formatRecurring, readReceipts, recurring } from '../src/recur.js';
@@ -59,7 +60,15 @@ const USAGE = `keel — quality gate that picks the model
                                                                --ship and at the end, ship the branches built since the last
                                                                ship; waits out plan limits and low memory (KEEL_MEMORY_LINE,
                                                                default 40 %), saves a killed run's worktree to
-                                                               wip/<id>-<time>, and resumes from <state>/chain/<repo>.json
+                                                               wip/<id>-<time>, and resumes from <state>/chain/<repo>.json;
+                                                               each ship is keel ship <repo> keel/<id>...
+  keel ship <repo> [<branch>...]                              merge ready branches as one train: the queued branches and
+                                                               every local branch with an open PR (or only those named),
+                                                               ONE keel gate --status, ONE PR; bisects a failing train
+  keel ship add <repo> <branch> <card.md> <pr-title> <body.md>
+                                                               queue a branch with its card and PR text
+  keel ship status [<repo>]                                   the queues, the running train, the last results
+                                                               (state: SHIP_STATE_DIR, default ~/.local/state/keel/ship)
   keel bench [--k N] [--tier <n>] [--only <id>] [--dry-run] [--repo <dir>]
                                                                rebuild each card of <repo>/bench/cards.json (else Keel's own
                                                                list) N times (default 3) from its base in a temp clone with
@@ -102,9 +111,12 @@ const usageFailure = (reason) => {
   process.exitCode = 2;
 };
 
+// REQ-SHIP-24: `keel ship` hands every argument after `ship` to the merge train as given; keel's options parse none of them.
+const shipArgs = process.argv[2] === 'ship' ? process.argv.slice(3) : null;
 let parsed;
 try {
   parsed = parseArgs({
+    args: shipArgs ? [] : process.argv.slice(2),
     allowPositionals: true,
     tokens: true, // keel chain reads the order of its ids and --ship steps (REQ-CHAIN-1)
     options: {
@@ -174,7 +186,9 @@ const limitOption = (value, fallback) => {
   return limit;
 };
 
-if (values.version && command) {
+if (shipArgs) {
+  process.exitCode = shipCli(shipArgs);
+} else if (values.version && command) {
   // `-v` is not "verbose": with a command it must never stand in for the command (REQ-CLI-5).
   usageFailure(`--version takes no command (got "${command}")`);
 } else if (values.version) {
@@ -468,6 +482,9 @@ if (values.version && command) {
         const rows = recurring(readReceipts(join(stateDir(), 'receipts')), { days: RECUR_DAYS, now }); // REQ-LED-20
         process.stdout.write(`${formatRecurring(rows, RECUR_DAYS)}\n`);
       }
+    } else if (command === 'ship') {
+      // REQ-SHIP-24: ship reads its own arguments, so it must come first; an option before it is keel's, not ship's.
+      throw new UsageError('ship takes no keel options: run keel ship <repo-dir> [<branch>...] with ship first');
     } else {
       throw new UsageError(`unknown command "${command}"`);
     }
