@@ -269,7 +269,7 @@ function resolveImport(test, spec, files) {
  * Whether a deleted test file goes with its code (REQ-GATE-92, REQ-GATE-93): `{ imports }`, every repo file it imports or
  * requires by a relative path on the merge base, when each is deleted in the diff too; else `{ why }`.
  */
-function deletedWithCode(f, { repo, from, changed }) {
+function deletedWithCode(f, { repo, from, head, changed }) {
   const files = new Set(git(['ls-tree', '-r', '-z', '--name-only', from], repo).split('\0'));
   const text = showFile(from, f.path, repo) ?? '';
   const imports = [...new Set([...text.matchAll(RELATIVE_IMPORT)].map((m) => resolveImport(f.path, m[2], files)).filter(Boolean))].sort();
@@ -277,7 +277,24 @@ function deletedWithCode(f, { repo, from, changed }) {
   const deleted = new Set(changed.filter((c) => c.status === 'D').map((c) => c.path));
   const kept = imports.filter((p) => !deleted.has(p));
   if (kept.length) return { why: `a deleted test file is proved only with its code; still on head: ${kept.join(', ')}` };
+  // The diff the gate reads has no renames, so a moved file is a delete there; git's rename detection finds the move.
+  const moved = movedFiles(from, head, repo);
+  const gone = imports.filter((p) => moved.has(p)).map((p) => `${p} to ${moved.get(p)}`);
+  if (gone.length) return { why: `a deleted test file is proved only with its code; moved: ${gone.join(', ')}` };
   return { imports };
+}
+
+/** Each file `git diff -M` reads as renamed from `from` to `head`: old path to new path (REQ-GATE-93). */
+function movedFiles(from, head, repo) {
+  const parts = git(['diff', '--name-status', '-z', '-M', from, head], repo).split('\0');
+  const moved = new Map();
+  // `-M` without `-C` gives `R<score> old new` for a rename and `<status> path` for anything else.
+  for (let i = 0; i + 1 < parts.length;) {
+    const rename = parts[i][0] === 'R';
+    if (rename) moved.set(parts[i + 1], parts[i + 2]);
+    i += rename ? 3 : 2;
+  }
+  return moved;
 }
 
 const deletedProof = (path, imports) => `deleted with its code: ${path} (${imports.join(', ')})`;

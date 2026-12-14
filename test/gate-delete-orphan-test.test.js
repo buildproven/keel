@@ -110,3 +110,10 @@ test('REQ-GATE-93 a human allowEdits test deleted without its code stays exempt 
   assert.equal(r.pass, true, JSON.stringify(r.problems));
   assert.equal(r.relaxed, undefined);
 });
+
+test('REQ-GATE-93 a deleted approved test whose code moved to a new path keeps the lock', () => {
+  // A moved file reads as deleted at its old path in a --no-renames diff; git's rename detection finds the move.
+  const r = locked({ 'src/a.js': null, 'src/z.js': BASE['src/a.js'], 'test/a.test.js': null }, APPROVED);
+  assert.equal(r.pass, false);
+  assert.match(r.problems[0].why, /moved: src\/a\.js to src\/z\.js/);
+});
