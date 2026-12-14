@@ -1,4 +1,4 @@
-// keel ship: merge ready branches through a per-repo merge train around `keel gate --status` (DESIGN REQ-SHIP-1..25).
+// keel ship: merge ready branches through a per-repo merge train around `keel gate --status` (DESIGN REQ-SHIP-1..25, 30, 31).
 //   keel ship <repo-dir> [<branch>...]                               one train: every queued branch and every local branch
 //                                                                     with an open PR (or only the named branches), ONE gate, ONE PR
 //   keel ship add <repo-dir> <branch> <card.md> <pr-title> <body.md>  queue a branch with its keel card and PR text
@@ -25,6 +25,7 @@ import {
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { checkEnv } from './env.js';
 
 const STATE = process.env.SHIP_STATE_DIR ?? join(homedir(), '.local', 'state', 'keel', 'ship');
 const POLL_MS = Number(process.env.SHIP_POLL_MS ?? 15000);
@@ -62,12 +63,12 @@ const NET_WAIT_MS = Number(process.env.SHIP_NET_WAIT_MS ?? 15000);
 const NET_ERROR =
   /Connection reset by peer|HTTP2 framing layer|Could not resolve host|Failed to connect to|Connection timed out|Operation timed out|TLS handshake timeout|i\/o timeout|unexpected disconnect|early EOF|unexpected EOF|The requested URL returned error: 50[234]|HTTP 50[234]|error connecting to api\.github\.com/i;
 
-function run(cmd, args, { cwd, allowFail = false, input } = {}) {
+function run(cmd, args, { cwd, allowFail = false, input, env } = {}) {
   let r;
   // `gh pr create` is not tried again here: GitHub can open the PR and still fail the call (REQ-SHIP-11 handles it).
   const retry = (cmd === 'git' || cmd === 'gh') && !(cmd === 'gh' && args[0] === 'pr' && args[1] === 'create');
   for (let attempt = 1; ; attempt++) {
-    r = spawnSync(cmd, args, { cwd, encoding: 'utf8', input, maxBuffer: 64 * 1024 * 1024 });
+    r = spawnSync(cmd, args, { cwd, encoding: 'utf8', input, env, maxBuffer: 64 * 1024 * 1024 });
     if (r.error || r.status === 0 || !retry || attempt >= NET_TRIES || !NET_ERROR.test(`${r.stderr}${r.stdout}`)) break;
     const wait = NET_WAIT_MS * attempt;
     log(`network error on ${cmd} ${args[0]} (try ${attempt} of ${NET_TRIES}), trying again in ${Math.round(wait / 1000)} s`);
@@ -523,8 +524,64 @@ function dropWorktree(primary, wt) {
   run('git', ['worktree', 'prune'], { cwd: primary, allowFail: true });
 }
 
-/** Merge each member in turn; a member that conflicts is aborted and returned with its conflicting files (REQ-SHIP-3). */
-function mergeAll(wt, members, id) {
+/**
+ * keel.json `generated` (REQ-SHIP-30): build output path to the command that builds it, and the `workerEnvAllow` names
+ * its command keeps (REQ-RUN-12). ship reads keel.json raw, so it checks both as keel's config does before it runs one.
+ */
+function rebuildPolicy(config) {
+  const generated = config.generated ?? {};
+  const isTable = generated !== null && typeof generated === 'object' && !Array.isArray(generated);
+  if (!isTable || !Object.values(generated).every((v) => typeof v === 'string' && v.trim()))
+    throw new ShipError('keel.json: "generated" must be a table of path to command');
+  for (const p of Object.keys(generated))
+    if (p.split('/').some((seg) => ['', '.', '..'].includes(seg)))
+      throw new ShipError(`keel.json: generated path "${p}" must be relative inside the repo, as git prints it`);
+  const envAllow = config.workerEnvAllow ?? [];
+  if (!Array.isArray(envAllow) || !envAllow.every((v) => typeof v === 'string'))
+    throw new ShipError('keel.json: "workerEnvAllow" must be an array of strings');
+  return { generated, envAllow };
+}
+
+/**
+ * REQ-SHIP-30: the merge stopped on conflicts in `files`, every one a key of `generated`: take the train's copy of each,
+ * run its command in the train worktree, stage the result and finish the merge. False (the caller aborts the merge) when
+ * a copy cannot be taken, a command exits non-zero, or a commit hook refuses the merge (REQ-SHIP-31).
+ */
+function rebuildGenerated(wt, branch, files, generated, envAllow) {
+  for (const f of files) {
+    const ours = run('git', ['checkout', '--ours', '--', f], { cwd: wt, allowFail: true });
+    if (ours.status !== 0) {
+      log(`${branch}: the train has no copy of generated ${f}: ${`${ours.stderr}${ours.stdout}`.trim()}`);
+      return false;
+    }
+  }
+  for (const cmd of new Set(files.map((f) => generated[f]))) {
+    log(`${branch}: rebuilding ${files.filter((f) => generated[f] === cmd).join(', ')} with \`${cmd}\``);
+    // Branch code runs here (`npm run bundle` reads the merged package.json): no secrets, as for keel's checks (REQ-RUN-12).
+    const r = run('sh', ['-c', cmd], { cwd: wt, allowFail: true, env: checkEnv(process.env, envAllow) });
+    if (r.status !== 0) {
+      const tail = `${r.stderr}${r.stdout}`.trim().split('\n').slice(-8).join('\n');
+      log(`${branch}: \`${cmd}\` exited ${r.status}${tail ? `:\n${tail}` : ''}`);
+      return false;
+    }
+  }
+  git(wt, 'add', '--', ...files);
+  const commit = run('git', ['commit', '-q', '--no-edit'], { cwd: wt, allowFail: true }); // hooks run: never bypassed
+  if (commit.status !== 0) {
+    log(`${branch}: the merge commit failed: ${`${commit.stderr}${commit.stdout}`.trim()}`);
+    return false;
+  }
+  // The command may leave other files changed or new; the train is the commit, so the next merge starts clean.
+  git(wt, 'checkout', '-q', '--', '.');
+  git(wt, 'clean', '-fdq');
+  return true;
+}
+
+/**
+ * Merge each member in turn; a member that conflicts is aborted and returned with its conflicting files (REQ-SHIP-3),
+ * unless every conflicting file is a `generated` one that its command rebuilt (REQ-SHIP-30, REQ-SHIP-31).
+ */
+function mergeAll(wt, members, id, { generated, envAllow }) {
   const merged = [];
   const conflicts = [];
   for (const m of members) {
@@ -540,7 +597,13 @@ function mergeAll(wt, members, id) {
       .stdout.trim()
       .split('\n')
       .filter(Boolean);
+    const rebuild = files.length > 0 && files.every((f) => Object.hasOwn(generated, f));
+    if (rebuild && rebuildGenerated(wt, m.branch, files, generated, envAllow)) {
+      merged.push(m);
+      continue;
+    }
     run('git', ['merge', '--abort'], { cwd: wt, allowFail: true });
+    if (rebuild) git(wt, 'clean', '-fdq'); // the new files a failed generated command left behind
     if (!files.length) throw new ShipError(`merging ${m.branch} failed without a conflict:\n${`${r.stderr}${r.stdout}`.trim()}`);
     conflicts.push({ branch: m.branch, reason: `conflicts with the train in ${files.join(', ')}`, files });
   }
@@ -567,7 +630,7 @@ function gate(ctx, wt, members, id, status) {
 function gatePrefix(ctx, members, id) {
   const wt = worktree(ctx);
   try {
-    const { merged, conflicts } = mergeAll(wt, members, id);
+    const { merged, conflicts } = mergeAll(wt, members, id, rebuildPolicy(ctx.config));
     if (conflicts.length || merged.length !== members.length) throw new ShipError(`bisect ${id}: the sub-train no longer merges cleanly`);
     return gate(ctx, wt, members, id, false);
   } finally {
@@ -808,7 +871,7 @@ function ship(repoDir, named) {
       writeState(ctx, { train: id, branch, members: members.map((m) => m.branch), step: 'merge' });
       const wt = worktree(ctx);
       try {
-        const { merged, conflicts } = mergeAll(wt, members, id);
+        const { merged, conflicts } = mergeAll(wt, members, id, rebuildPolicy(ctx.config));
         for (const c of conflicts) log(`skip ${c.branch}: ${c.reason}`);
         report.skipped.push(...conflicts);
         if (!merged.length) {

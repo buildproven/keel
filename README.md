@@ -137,9 +137,11 @@ test: `docs/DESIGN.md`.
 
 Keys: `checks`, `testCommand`, `testFilesCommand`, `heldOutCommand`, `testGlobs`, `protected`, `verificationPaths`, `bypassAllow`,
 `heldOutRequired`, `heldOutAuthorTier`, `shareDirs`, `workerEnvAllow`, `linearProject`, `dailyBudgetUsd`, `planLimits`,
-`cardBudgetUsd`, `learnStart`, `acceptance`, `install`, `mutation`, `review`, `reviewBlock`, `reviewFallback`, `approveAllowEdits`, `fixLowFindings`, `reviewWindows`, `lightReview`, `smoke`, `tiers`, `startTier`,
+`cardBudgetUsd`, `learnStart`, `acceptance`, `install`, `generated`, `mutation`, `review`, `reviewBlock`, `reviewFallback`, `approveAllowEdits`, `fixLowFindings`, `reviewWindows`, `lightReview`, `smoke`, `tiers`, `startTier`,
 `maxAttempts`, `workerTimeoutSec`, `failureTailChars`, `claudePermissionMode`, `workerArgs`. Unknown keys are errors.
 Defaults: `src/config.js`.
+
+`generated` maps a committed build output to the command that builds it (`{"dist/mcp.mjs": "npm run bundle"}`): when it is the only file two branches conflict in, `keel ship` rebuilds it on the train instead of skipping the branch.
 
 Optional `priceInPerM` / `priceOutPerM` / `priceCachedPerM` (USD per million tokens; the last for cache reads) on a tier let `keel report --value` show what the same tokens would have cost at the top tier.
 
