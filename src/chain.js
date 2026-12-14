@@ -117,8 +117,8 @@ export const spawnRun =
   (id, target = id) =>
     teeRun(process.execPath, [KEEL_BIN, 'run', target, '--repo', repo], repo);
 
-/** The real ship step: `ship <repo> <branch...>` from PATH (REQ-CHAIN-1). */
-export const spawnShip = (repo, branches) => teeRun('ship', [repo, ...branches], repo);
+/** The real ship step: Keel's own `keel ship <repo> <branch...>` as a child process, never a `ship` on PATH (REQ-SHIP-25). */
+export const spawnShip = (repo, branches) => teeRun(process.execPath, [KEEL_BIN, 'ship', repo, ...branches], repo);
 
 /**
  * The reset time a deferral names (REQ-CHAIN-2), as ms, or null: the last `next reset <Date#toString time>` that
@@ -361,7 +361,7 @@ function saveState(file, state) {
 }
 
 /**
- * `keel chain` (REQ-CHAIN-1..8): build each card in order, run `ship` for the branches built since the last ship at each
+ * `keel chain` (REQ-CHAIN-1..8): build each card in order, run `keel ship` for the branches built since the last ship at each
  * `--ship` step and at the end, and keep the progress in `stateFile` after every step. Resolves `{ exitCode, state }`:
  * 0 when every card was built and every ship passed, 1 when a card failed or a ship failed, 3 when quota, memory, or the
  * network stopped the chain (the next `keel chain` of the same list resumes it).

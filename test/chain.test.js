@@ -215,19 +215,33 @@ test('REQ-CHAIN-1 keel chain builds card files with keel run, goes on after a fa
     );
     return file;
   };
+  // REQ-SHIP-25: the ship step is Keel's own `keel ship`, never a `ship` on PATH. An external `ship` that logs is put on
+  // PATH to prove it is not run. Keel's ship keeps its state in the test's state dir, and with no origin in the fixture
+  // it stops at its first git step, the fetch, before any train or GitHub call.
   const bin = join(work, 'bin');
   mkdirSync(bin);
   const shipLog = join(work, 'ship.log');
   writeFileSync(join(bin, 'ship'), `#!/bin/sh\necho "$@" >> ${JSON.stringify(shipLog)}\n`);
   chmodSync(join(bin, 'ship'), 0o755);
   const state = tmp('keel-chain-e2e-state-');
+  const shipState = join(state, 'ship');
   const r = spawnSync(process.execPath, [resolve('bin/keel.js'), 'chain', repo, card('T-1'), card('T-2')], {
     cwd: repo,
     encoding: 'utf8',
-    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, KEEL_STATE_DIR: state, KEEL_MEMORY_LINE: '1', TMPDIR: tmp('keel-tmpdir-') },
+    env: {
+      ...process.env,
+      PATH: `${bin}:${process.env.PATH}`,
+      KEEL_STATE_DIR: state,
+      SHIP_STATE_DIR: shipState,
+      KEEL_MEMORY_LINE: '1',
+      TMPDIR: tmp('keel-tmpdir-'),
+    },
   });
   assert.equal(r.status, 1, r.stderr);
-  assert.equal(readFileSync(shipLog, 'utf8'), `${repo} keel/T-1\n`);
+  assert.equal(existsSync(shipLog), false, 'keel chain ran the ship on PATH');
+  assert.match(r.stderr, /^keel: chain: ship keel\/T-1$/m);
+  assert.match(r.stderr, /^ship: git fetch -q --prune origin failed/m);
+  assert.ok(existsSync(join(shipState, basename(repo))), `keel ship made no repo state under ${shipState}`);
   const saved = readState(chainStateFile(repo, state));
   assert.deepEqual([saved.built, saved.failed, saved.remaining], [['T-1'], ['T-2'], []]);
   assert.match(saved.reasons['T-2'], /STOPPED \(auth\)/);
