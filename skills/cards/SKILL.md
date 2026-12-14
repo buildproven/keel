@@ -60,6 +60,10 @@ issues; `keel poll` (nightly, or `keel poll --issue <ID> --merge`) builds them.
 
    Keep `Root cause` and `Prevention` as headings: a `Word:` line above the first heading is read as a card header.
 
+   Before you name a requirement ID, check that it is free: search the repo's `docs/DESIGN.md` for `**REQ-<AREA>-<n>**`
+   (`grep -n 'REQ-GATE-76\*\*' docs/DESIGN.md`). When it is already defined, take the next free number in that area. A
+   taken ID makes the builder renumber (BUI-1475 named REQ-LINEAR-36, BUI-2266 named REQ-GATE-76 and -77).
+
    Before filing each card, run `keel check-card <card.md>` in the repo on the draft (and `keel check-card <ID>` once
    it is filed) and fix the card until it passes (exit 0). It parses the card as `keel poll` does and lists each exact
    `paths` file that is not on the base and not marked new; mark a file the card creates `<path> (new)`. A card that
