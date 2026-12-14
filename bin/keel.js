@@ -69,7 +69,8 @@ const USAGE = `keel — quality gate that picks the model
                                                                plan limits as chain does; --dry-run only checks the cards
                                                                and their commits
   keel poll [--project <name>] [--base <ref>] [--repo <dir>] [--pr | --merge] [--limit N | --issue <ID> | --file-only]
-                                                               pick, build, and report on the next N Linear issues (needs LINEAR_API_KEY),
+                                                               pick, build, and report on the next N Linear issues (needs LINEAR_API_KEY,
+                                                               else LINEAR_BUILDPROVEN_KEY),
                                                                on the base of run;
                                                                --file-only files queued follow-ups and builds nothing
   keel check-card <card.md | ISSUE-ID> [--repo <dir>] [--base <ref>] [--project <name>]
