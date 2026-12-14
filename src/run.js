@@ -9,6 +9,7 @@ import {
   gate,
   heldOutTestCommand,
   inconclusive,
+  installProblem,
   linkShared,
   listFiles,
   loadFlakyNote,
@@ -1122,6 +1123,23 @@ export function run({ repo, card, config, base = 'HEAD', pr = false, merge = fal
   }
 }
 
+/**
+ * Run `install` in a new builder worktree before the first worker turn (REQ-RUN-94), so the checks run there from the
+ * start on dependencies the worktree's own lockfile produced; with `install` set nothing is linked (REQ-GATE-16). A
+ * failed install does not stop the run: the card may fix the manifest, and the gate installs head itself. Its output
+ * goes to the log.
+ */
+function installWorktree(wt, config, log) {
+  if (config.install) log(worktreeInstallLine(shell(config.install, wt, config)));
+}
+
+/** The log line of a builder worktree's install result (REQ-RUN-94); a timeout names its limit (REQ-GATE-68). */
+export function worktreeInstallLine(r) {
+  if (r.code === 0) return 'install: ran in the worktree before the first worker turn';
+  const why = r.timedOut ? installProblem(r).detail : `exit ${r.code}`;
+  return `install failed in the worktree (${why}); the worker starts without it:\n${r.out.slice(-2000)}`;
+}
+
 /** Identity of a card as written, so a kept head is reused only for the card it was built for (REQ-RUN-25). */
 const hashOf = (v) => createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const cardHash = hashOf;
@@ -1299,6 +1317,7 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
     }
     tier = usable;
     floor = Math.min(floor, usable);
+    installWorktree(wt, config, log);
   }
   let failure = null;
   let networkRetries = 0;
