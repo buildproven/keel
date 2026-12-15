@@ -4,14 +4,14 @@ import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parseCard as parseKeelCard } from '../src/config.js';
-import { fixtureConfig, fixtureRepo, tmp } from './helpers.js';
+import { commit, fixtureConfig, fixtureRepo, g, tmp } from './helpers.js';
 
 // ship.js reads SHIP_STATE_DIR once when it loads, so the queue goes to a temp dir only if it is set before the import.
 const SHIP_STATE = tmp('keel-ship-state-');
 process.env.SHIP_STATE_DIR = SHIP_STATE;
 process.env.KEEL_STATE_DIR = tmp('keel-state-');
-const { chain, queueCardText, shipQueue } = await import('../src/chain.js');
-const { parseCard, shipCli } = await import('../src/ship.js');
+const { chain, queueCardText, shipQueue, spawnRun } = await import('../src/chain.js');
+const { parseCard, shipCli, unqueue: shipUnqueue } = await import('../src/ship.js');
 const { builtCardFile, readBuiltCard, run } = await import('../src/run.js');
 
 const FAKE = fileURLToPath(new URL('./fake-worker.js', import.meta.url));
@@ -33,20 +33,24 @@ const record = (over = {}) => ({
 });
 
 /** A chain of one card whose fake run reports `card`, with a fake queue and ship that record their calls in order. */
-async function chainOne({ card = record(), queue } = {}) {
+async function chainOne({ card = record(), extra = {}, queue, unqueue, shipAnswer, repo = tmp('keel-chain-repo-') } = {}) {
   const calls = [];
   const lines = [];
   const result = await chain({
-    repo: tmp('keel-chain-repo-'),
+    repo,
     steps: [{ id: 'BUI-1' }],
-    runCard: async (id) => ({ code: 0, signal: null, output: `keel: ${id}: inReview\n`, card }),
+    runCard: async (id) => ({ code: 0, signal: null, output: `keel: ${id}: inReview\n`, card, ...extra }),
     queue: (...args) => {
       calls.push(['queue', ...args]);
       if (queue) queue(...args);
     },
+    unqueue: (...args) => {
+      calls.push(['unqueue', ...args]);
+      if (unqueue) unqueue(...args);
+    },
     ship: async (repo, branches) => {
       calls.push(['ship', repo, branches]);
-      return { code: 0, signal: null, output: '' };
+      return shipAnswer ?? { code: 0, signal: null, output: '' };
     },
     memory: () => 90,
     sleep: async () => {},
@@ -170,4 +174,83 @@ test('REQ-CHAIN-22 keel run records the card it built, and a run that does not p
   const failed = run({ repo: other, card, config: fixtureConfig({ tiers: [tier('crash')], maxAttempts: 1 }) });
   assert.equal(failed.pass, false);
   assert.equal(readBuiltCard(other, 'T-7'), null, 'a stale record of an earlier run is removed');
+});
+
+test('REQ-CHAIN-22 only header lines leave the queued text: a body line that reads like a field stays', () => {
+  const text =
+    '# BUI-1: Crop stacks to the common rectangle\nkind: bug\nsize: S\n\n## Requirements\n\nsize: the crop keeps the frame size.\n\n```js\npaths: [];\n```\n';
+  const cardText = queueCardText(record({ text }));
+  assert.match(cardText, /^size: the crop keeps the frame size\.$/m);
+  assert.match(cardText, /^paths: \[\];$/m);
+  assert.doesNotMatch(cardText, /^size: S$/m);
+  assert.equal(parseCard(cardText, 'queued.md').size, 'M');
+});
+
+test('REQ-CHAIN-23 a card record keel run left that cannot be read is a queue failure, not a chain crash', async () => {
+  const { dir } = fixtureRepo();
+  mkdirSync(dirname(builtCardFile(dir, 'T-9')), { recursive: true });
+  writeFileSync(builtCardFile(dir, 'T-9'), '{ not json');
+  // A card file that does not exist: `keel run` stops at once with a usage error, leaving the record as it is.
+  const r = await spawnRun(dir)('T-9', join(tmp('keel-no-card-'), 'missing.md'));
+  assert.equal(r.card, null);
+  assert.match(r.cardError, /^cannot read the card record .*T-9\.json: /);
+
+  const { calls, lines } = await chainOne({ card: null, extra: { cardError: 'cannot read the card record x.json: bad JSON' } });
+  assert.ok(
+    lines.includes('chain: could not queue keel/BUI-1 with its card: cannot read the card record x.json: bad JSON'),
+    lines.join('\n'),
+  );
+  assert.deepEqual(calls.at(-1)[2], ['keel/BUI-1']);
+});
+
+const gone = { code: 1, signal: null, output: 'ship: SKIPPED keel/BUI-1: branch not found here or on origin\n' };
+
+test("REQ-CHAIN-24 a branch dropped as gone leaves ship's queue too", async () => {
+  const { calls, lines } = await chainOne({ shipAnswer: gone });
+  assert.ok(lines.includes('chain: keel/BUI-1 no longer exists; dropped from the ship queue'), lines.join('\n'));
+  assert.deepEqual(
+    calls.map((c) => c[0]),
+    ['queue', 'ship', 'unqueue'],
+  );
+  assert.equal(calls[2][2], 'keel/BUI-1');
+});
+
+test("REQ-CHAIN-24 a branch dropped as already merged leaves ship's queue too", async () => {
+  const { dir: repo } = fixtureRepo();
+  const origin = tmp('keel-origin-');
+  g(origin, 'init', '-q', '--bare');
+  g(repo, 'remote', 'add', 'origin', origin);
+  g(repo, 'checkout', '-q', '-b', 'keel/BUI-1', 'main');
+  commit(repo, { 'BUI-1.txt': 'BUI-1\n' }, 'fix: BUI-1');
+  g(repo, 'checkout', '-q', 'main');
+  g(repo, 'merge', '-q', '--no-ff', '-m', 'merge BUI-1', 'keel/BUI-1');
+  g(repo, 'push', '-q', 'origin', 'main');
+  const { calls, lines } = await chainOne({ repo });
+  assert.ok(lines.includes('chain: keel/BUI-1 already merged; dropped'), lines.join('\n'));
+  assert.deepEqual(
+    calls.map((c) => c[0]),
+    ['queue', 'unqueue'],
+  );
+  assert.equal(calls[1][2], 'keel/BUI-1');
+});
+
+test('REQ-CHAIN-24 a queue entry that cannot be removed is logged and the chain goes on', async () => {
+  const { result, lines } = await chainOne({
+    shipAnswer: gone,
+    unqueue: () => {
+      throw new Error('read-only queue');
+    },
+  });
+  assert.ok(lines.includes("chain: could not remove keel/BUI-1 from ship's queue: read-only queue"), lines.join('\n'));
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(result.state.pending, []);
+});
+
+test("REQ-CHAIN-24 ship's unqueue removes the entry the default queue wrote", () => {
+  const { dir } = fixtureRepo();
+  shipQueue(dir, 'keel/BUI-3', queueCardText(record({ id: 'BUI-3' })), 'fix(BUI-3): Crop', 'Closes BUI-3\n');
+  const queue = join(SHIP_STATE, basename(dir), 'queue');
+  assert.ok(existsSync(join(queue, 'keel%2FBUI-3.json')));
+  shipUnqueue(dir, 'keel/BUI-3');
+  for (const ext of ['.json', '.card.md', '.body.md']) assert.equal(existsSync(join(queue, `keel%2FBUI-3${ext}`)), false, ext);
 });

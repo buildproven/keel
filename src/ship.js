@@ -285,6 +285,9 @@ function dequeue(name, branch) {
   }
 }
 
+/** Remove a branch's queue entry, if any: `keel chain` does when it drops a branch it queued (REQ-CHAIN-24). */
+export const unqueue = (repoDir, branch) => dequeue(repoInfo(repoDir).name, branch);
+
 // ---- lock (REQ-SHIP-2) -------------------------------------------------------------------------------------------------
 
 const alive = (pid) => {
