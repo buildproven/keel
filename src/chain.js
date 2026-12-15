@@ -339,9 +339,10 @@ function shipMerged(output) {
 const GONE = 'branch not found here or on origin';
 
 /**
- * A `ship` run's report (REQ-CHAIN-8, REQ-CHAIN-20, REQ-CHAIN-21): the branches it merged, the branches it skipped
- * because they exist neither here nor on origin, and whether it printed any other failure (a SKIPPED line with another
- * reason, a FAILED line, or a BLOCKED line).
+ * A `ship` run's report (REQ-CHAIN-8, REQ-CHAIN-20, REQ-CHAIN-21, REQ-CHAIN-25): the branches it merged, the branches
+ * it skipped because they exist neither here nor on origin, the branches it dropped because they have no change against
+ * the base (branch → base), and whether it printed any other failure (a SKIPPED line with another reason, a FAILED
+ * line, or a BLOCKED line).
  */
 function shipReport(output) {
   const text = output ?? '';
@@ -351,7 +352,11 @@ function shipReport(output) {
     if (m[2].trim() === GONE) gone.add(m[1]);
     else otherFailure = true;
   }
-  return { merged: shipMerged(text), gone, otherFailure };
+  const unchanged = new Map();
+  for (const m of text.matchAll(/^ship: (\S+) has no change against origin\/(\S+); dropped from the queue$/gm)) {
+    unchanged.set(m[1], m[2]);
+  }
+  return { merged: shipMerged(text), gone, unchanged, otherFailure };
 }
 
 const FIELDS = ['kind', 'size', 'paths', 'heldOut', 'allowEdits', 'acceptance'];
@@ -443,7 +448,7 @@ function saveState(file, state) {
 }
 
 /**
- * `keel chain` (REQ-CHAIN-1..8, REQ-CHAIN-20..24): build each card in order, queue each built branch with its card, run `keel ship` for the branches built since the last ship at each
+ * `keel chain` (REQ-CHAIN-1..8, REQ-CHAIN-20..26): build each card in order, queue each built branch with its card, run `keel ship` for the branches built since the last ship at each
  * `--ship` step and at the end, and keep the progress in `stateFile` after every step. Resolves `{ exitCode, state }`:
  * 0 when every card was built and every ship passed, 1 when a card failed or a ship failed, 3 when quota, memory, or the
  * network stopped the chain (the next `keel chain` of the same list resumes it).
@@ -495,17 +500,24 @@ export async function chain({
     const r = await ship(repo, branches);
     if (r.code === 0) state.pending = [];
     else {
-      const { merged: done, gone, otherFailure } = shipReport(r.output);
+      const { merged: done, gone, unchanged, otherFailure } = shipReport(r.output);
       const dropped = state.pending.filter((id) => gone.has(`keel/${id}`));
       for (const id of dropped) {
         log(`chain: keel/${id} no longer exists; dropped from the ship queue`);
         drop(id);
       }
-      state.pending = state.pending.filter((id) => !done.has(`keel/${id}`) && !gone.has(`keel/${id}`));
+      // REQ-CHAIN-25: ship dropped a branch whose change already reached the base; the chain drops it too.
+      const inBase = state.pending.filter((id) => !gone.has(`keel/${id}`) && unchanged.has(`keel/${id}`));
+      for (const id of inBase) {
+        log(`chain: keel/${id} is already in ${unchanged.get(`keel/${id}`)}; dropped from the ship queue`);
+        drop(id);
+      }
+      const left = (id) => done.has(`keel/${id}`) || gone.has(`keel/${id}`) || unchanged.has(`keel/${id}`);
+      state.pending = state.pending.filter((id) => !left(id));
       const kept = state.pending.map((id) => `keel/${id}`);
-      // Only gone branches made ship exit 1: the round did not fail (REQ-CHAIN-21).
-      const onlyGone = dropped.length > 0 && !kept.length && !otherFailure && r.code === 1 && !r.signal;
-      if (!onlyGone) {
+      // Only gone or unchanged branches made ship exit 1: the round did not fail (REQ-CHAIN-21, REQ-CHAIN-26).
+      const onlyDropped = dropped.length + inBase.length > 0 && !kept.length && !otherFailure && r.code === 1 && !r.signal;
+      if (!onlyDropped) {
         shipFailed = true;
         log(
           `chain: ship failed (${r.signal ?? `exit ${r.code}`}); ${kept.length ? `${kept.join(' ')} stay queued for the next ship` : 'it merged every branch'}`,
