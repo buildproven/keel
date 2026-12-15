@@ -1099,20 +1099,44 @@ export const issueStopNote = (result) => {
   return first ? ` (${result.stopped}: ${first.length > 200 ? `${first.slice(0, 199)}…` : first})` : ` (${result.stopped})`;
 };
 
+/** A card's run key, as its worktree, lock, and held-out dir are named: `<repo>-<8-hex repo key>-<card id>`. */
+const runKey = (repo, id) => `${basename(repo)}-${createHash('sha256').update(resolve(repo)).digest('hex').slice(0, 8)}-${id}`;
+
+/** The record of the card the last passing `keel run` of `<id>` in `repo` was gated with (REQ-CHAIN-22). */
+export const builtCardFile = (repo, id) => join(stateDir(), 'built', `${runKey(repo, id)}.json`);
+
+/** That record, or null when no run of the card passed since its last start (REQ-CHAIN-22). */
+export function readBuiltCard(repo, id) {
+  const file = builtCardFile(repo, id);
+  return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null;
+}
+
+/** Keep the card a passing run was gated with, its approved allowEdits and held-out dir included (REQ-CHAIN-22). */
+function writeBuiltCard(repo, card) {
+  const file = builtCardFile(repo, card.id);
+  const { id, title, kind, size, paths, newPaths = [], allowEdits, acceptance = [], heldOut, text } = card;
+  mkdirSync(dirname(file), { recursive: true });
+  const part = `${file}.${process.pid}.tmp`;
+  writeFileSync(part, `${JSON.stringify({ id, title, kind, size, paths, newPaths, allowEdits, acceptance, heldOut, text }, null, 1)}\n`);
+  renameSync(part, file); // a crash mid-write leaves no half record
+}
+
 /** Attempt loop: cheapest tier first, escalate on failure, stop on auth, exhausted quota, or a blocked card. */
 export function run({ repo, card, config, base = 'HEAD', pr = false, merge = false, reserved = new Map(), log = () => {} }) {
   const baseSha = revParse(base, repo);
   const baseBranch = base === 'HEAD' ? git(['symbolic-ref', '--short', 'HEAD'], repo).trim() : base.replace(/^origin\//, '');
   const branch = `keel/${card.id}`;
-  const repoKey = createHash('sha256').update(resolve(repo)).digest('hex').slice(0, 8);
-  const key = `${basename(repo)}-${repoKey}-${card.id}`;
+  const key = runKey(repo, card.id);
   const wt = join(stateDir(), 'worktrees', key);
   const lock = join(stateDir(), 'locks', key);
   // A run in progress in that worktree: refuse with the worktree it holds; never remove it (REQ-RUN-10, REQ-RUN-48).
   if (existsSync(wt) && runLockHeld(lock)) throw new Error(`worktree exists: ${wt} — a keel run in progress holds it (${lock})`);
   const releaseLock = acquireRunLock(lock);
   try {
+    // An earlier pass's record must not stand for this run (REQ-CHAIN-22).
+    rmSync(builtCardFile(repo, card.id), { force: true });
     const result = runLocked({ repo, card, config, base, baseSha, baseBranch, branch, wt, pr: pr || merge, merge, reserved, log });
+    if (result.pass) writeBuiltCard(repo, result.card);
     // A sign-in or quota stop leaves no worker output to inspect, only a worktree that would block the next run (REQ-RUN-51).
     // Every other stop keeps its worktree for inspection (REQ-RUN-5, -13, -24, -45); the next run frees a clean one.
     if (FREED_STOPS.has(result.stopped) && !result.pendingReview && result.worktree && holdsNoWork({ repo, wt, branch, baseSha })) {
@@ -1639,6 +1663,7 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
         status,
         followUps,
         approvedEdits,
+        card, // as gated: approved allowEdits and the held-out dir included (REQ-CHAIN-22)
       };
     }
     const workerNote = w.status !== 'ok' ? `worker ${w.status}:\n${w.output}\n\n` : '';

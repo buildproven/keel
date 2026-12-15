@@ -120,7 +120,7 @@ function pathList(file, field, v) {
  * The fields keel reads: `key: value` header lines before the first `## `, and the lines of the first ```keel block
  * anywhere (a field in both, or twice, is an error). Paths keep keel's ` (new)` marker: keel reads the train card again.
  */
-function parseCard(text, file) {
+export function parseCard(text, file) {
   const fields = {};
   const add = (key, value, from) => {
     if (!FIELDS.includes(key)) throw new ShipError(`card ${file}: unknown header "${key}"${from}`);
@@ -956,7 +956,8 @@ function summary(report) {
 
 // ---- add / status ----------------------------------------------------------------------------------------------------
 
-function add(repoDir, branch, cardFile, title, bodyFile) {
+/** `keel ship add` (REQ-SHIP-1); `keel chain` queues each branch it built with its card the same way (REQ-CHAIN-22). */
+export function add(repoDir, branch, cardFile, title, bodyFile) {
   const { name } = repoInfo(repoDir);
   for (const f of [cardFile, bodyFile]) if (!existsSync(f)) throw new ShipError(`no such file: ${f}`, 2);
   parseCard(readFileSync(cardFile, 'utf8'), cardFile);
