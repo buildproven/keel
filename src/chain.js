@@ -10,6 +10,8 @@ import { findDefaultBase } from './defaults.js';
 import { exec } from './git.js';
 import { stateDir } from './ledger.js';
 import { runLockHeld } from './run-lock.js';
+import { builtCardFile, readBuiltCard } from './run.js';
+import { add as shipAdd, unqueue as shipUnqueue } from './ship.js';
 import { UsageError } from './usage.js';
 
 const MIN = 60_000;
@@ -111,11 +113,21 @@ function teeRun(cmd, args, cwd) {
 
 const KEEL_BIN = new URL('../bin/keel.js', import.meta.url).pathname;
 
-/** The real card build of the chain: `keel run <issue id | card file> --repo <repo>` as a child process (REQ-CHAIN-1). */
+/**
+ * The real card build of the chain: `keel run <issue id | card file> --repo <repo>` as a child process (REQ-CHAIN-1),
+ * with the card the run was gated with when it passed, else null (REQ-CHAIN-22), and why a record could not be read.
+ */
 export const spawnRun =
   (repo) =>
-  (id, target = id) =>
-    teeRun(process.execPath, [KEEL_BIN, 'run', target, '--repo', repo], repo);
+  async (id, target = id) => {
+    const r = await teeRun(process.execPath, [KEEL_BIN, 'run', target, '--repo', repo], repo);
+    try {
+      return { ...r, card: readBuiltCard(repo, id) };
+    } catch (e) {
+      // REQ-CHAIN-23: a record that cannot be read fails the queue step, which the chain logs; the branch still ships.
+      return { ...r, card: null, cardError: `cannot read the card record ${builtCardFile(repo, id)}: ${e.message}` };
+    }
+  };
 
 /** The real ship step: Keel's own `keel ship <repo> <branch...>` as a child process, never a `ship` on PATH (REQ-SHIP-25). */
 export const spawnShip = (repo, branches) => teeRun(process.execPath, [KEEL_BIN, 'ship', repo, ...branches], repo);
@@ -270,7 +282,7 @@ async function buildCard({ repo, id, target, runCard, memory, killLine, sleep, n
     log(`chain: ${id}: keel run`);
     const r = await runCard(id, target);
     const v = classify(id, r);
-    if (v.built) return v;
+    if (v.built) return { ...v, card: r.card ?? null, cardError: r.cardError ?? null };
     if (v.quota) {
       if (++waits > QUOTA_WAITS) return { stop: 'quota', reason: `still out of quota after ${QUOTA_WAITS} waits` };
       const at = now();
@@ -342,6 +354,58 @@ function shipReport(output) {
   return { merged: shipMerged(text), gone, otherFailure };
 }
 
+const FIELDS = ['kind', 'size', 'paths', 'heldOut', 'allowEdits', 'acceptance'];
+// Every keel block goes, not only the first the parse read: a second one would become the first when ship reads the text.
+const KEEL_BLOCK = /```keel[ \t]*\n[\s\S]*?```[ \t]*\n?/g;
+const FIELD_LINE = new RegExp(`^[^\\S\\n]*(?:${FIELDS.join('|')}):.*(?:\\n|$)`, 'gm');
+const COMMIT_TYPE = { feature: 'feat', ui: 'feat', bug: 'fix', refactor: 'refactor', infra: 'ci', chore: 'chore' };
+/** A `paths`/`allowEdits` value ship reads back: a comma list, or a JSON array when an item holds a comma. */
+const fieldList = (items) => (items.some((p) => p.includes(',')) ? JSON.stringify(items) : items.join(', '));
+
+/**
+ * The card text `keel chain` queues for a built branch (REQ-CHAIN-22): the card's title, then its `kind`, `size`,
+ * `paths` (new files keep ` (new)`), `allowEdits`, `acceptance` and `heldOut` as `keel run` gated them, then its text
+ * without its own header lines or keel block, so no field is given twice and the text cannot undo the parse.
+ */
+export function queueCardText(card) {
+  const paths = card.paths.map((p) => ((card.newPaths ?? []).includes(p) ? `${p} (new)` : p));
+  const header = [
+    `kind: ${card.kind}`,
+    `size: ${card.size}`,
+    ...(paths.length ? [`paths: ${fieldList(paths)}`] : []),
+    ...(card.allowEdits.length ? [`allowEdits: ${fieldList(card.allowEdits)}`] : []),
+    ...(card.acceptance?.length ? [`acceptance: ${card.acceptance.join(', ')}`] : []),
+    ...(card.heldOut ? [`heldOut: ${card.heldOut}`] : []),
+  ];
+  // Header lines are read only before the first `## ` (config.js parseCard); a body line that looks like one stays.
+  const text = (card.text ?? '').replace(KEEL_BLOCK, '');
+  const cut = text.search(/^## /m);
+  const [head, body] = cut === -1 ? [text, ''] : [text.slice(0, cut), text.slice(cut)];
+  const rest = `${head.replace(/^#\s+.*(?:\n|$)/m, '').replace(FIELD_LINE, '')}${body}`.trim();
+  return `# ${card.title}\n${header.join('\n')}\n${rest ? `\n${rest}\n` : ''}`;
+}
+
+/** The queued PR title (REQ-CHAIN-22): `<type>(<ID>): <issue title>`, the type from the card's kind. */
+function queueTitle(card) {
+  const title = card.title.replace(new RegExp(`^${escapeRe(card.id)}\\b\\s*:?\\s*`), '').trim() || card.id;
+  return `${COMMIT_TYPE[card.kind] ?? 'chore'}(${card.id}): ${title}`;
+}
+
+/** The queued PR body (REQ-CHAIN-22): it closes the issue the branch built. */
+const queueBody = (card) => `Built by \`keel chain\` from card ${card.id}.\n\nCloses ${card.id}\n`;
+
+/** The real queue step: `keel ship add` in this process, from temp files it copies into the queue (REQ-CHAIN-22). */
+export function shipQueue(repo, branch, cardText, title, body) {
+  const dir = mkdtempSync(join(tmpdir(), 'keel-chain-queue-'));
+  try {
+    writeFileSync(join(dir, 'card.md'), cardText);
+    writeFileSync(join(dir, 'body.md'), body);
+    shipAdd(repo, branch, join(dir, 'card.md'), title, join(dir, 'body.md'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true }); // only the temp dir made above
+  }
+}
+
 /**
  * The chain's state for this repo (REQ-CHAIN-6). Built cards are kept from any earlier chain, so a built card is never
  * built again, and so are branches not shipped yet. Failed cards are skipped only when the earlier chain did not finish
@@ -379,7 +443,7 @@ function saveState(file, state) {
 }
 
 /**
- * `keel chain` (REQ-CHAIN-1..8, REQ-CHAIN-20, REQ-CHAIN-21): build each card in order, run `keel ship` for the branches built since the last ship at each
+ * `keel chain` (REQ-CHAIN-1..8, REQ-CHAIN-20..24): build each card in order, queue each built branch with its card, run `keel ship` for the branches built since the last ship at each
  * `--ship` step and at the end, and keep the progress in `stateFile` after every step. Resolves `{ exitCode, state }`:
  * 0 when every card was built and every ship passed, 1 when a card failed or a ship failed, 3 when quota, memory, or the
  * network stopped the chain (the next `keel chain` of the same list resumes it).
@@ -395,6 +459,8 @@ export async function chain({
   now = Date.now,
   log = () => {},
   stateFile = chainStateFile(repo),
+  queue = shipQueue,
+  unqueue = shipUnqueue,
 }) {
   const state = startState(stateFile, repo, steps, log);
   // Cards from step `from` on that this chain has still to build (REQ-CHAIN-6).
@@ -406,10 +472,22 @@ export async function chain({
     saveState(stateFile, state);
   };
   let shipFailed = false;
+  // A branch the chain drops leaves ship's queue too, so a later `keel ship <repo>` does not take it (REQ-CHAIN-24).
+  const drop = (id) => {
+    try {
+      unqueue(repo, `keel/${id}`);
+    } catch (e) {
+      // REQ-CHAIN-24: an entry that cannot be removed is logged; the chain's own queue has already dropped the branch.
+      log(`chain: could not remove keel/${id} from ship's queue: ${e.message}`);
+    }
+  };
   const shipPending = async (from) => {
     if (!state.pending.length) return;
     const merged = alreadyMerged(repo, state.pending);
-    for (const id of merged) log(`chain: keel/${id} already merged; dropped`);
+    for (const id of merged) {
+      log(`chain: keel/${id} already merged; dropped`);
+      drop(id);
+    }
     state.pending = state.pending.filter((id) => !merged.includes(id));
     if (!state.pending.length) return save(from);
     const branches = state.pending.map((id) => `keel/${id}`);
@@ -419,7 +497,10 @@ export async function chain({
     else {
       const { merged: done, gone, otherFailure } = shipReport(r.output);
       const dropped = state.pending.filter((id) => gone.has(`keel/${id}`));
-      for (const id of dropped) log(`chain: keel/${id} no longer exists; dropped from the ship queue`);
+      for (const id of dropped) {
+        log(`chain: keel/${id} no longer exists; dropped from the ship queue`);
+        drop(id);
+      }
       state.pending = state.pending.filter((id) => !done.has(`keel/${id}`) && !gone.has(`keel/${id}`));
       const kept = state.pending.map((id) => `keel/${id}`);
       // Only gone branches made ship exit 1: the round did not fail (REQ-CHAIN-21).
@@ -453,7 +534,18 @@ export async function chain({
     }
     if (v.built) {
       state.built.push(step.id);
-      if (v.ship) state.pending.push(step.id);
+      if (v.ship) {
+        state.pending.push(step.id);
+        // Ship gates the branch with the card it was built with, not one derived from its commits (REQ-CHAIN-22).
+        const id = step.id;
+        try {
+          if (!v.card) throw new Error(v.cardError ?? 'keel run reported no card');
+          await queue(repo, `keel/${id}`, queueCardText(v.card), queueTitle(v.card), queueBody(v.card));
+        } catch (e) {
+          // REQ-CHAIN-23: a branch that could not be queued still ships, as before, with the card ship derives.
+          log(`chain: could not queue keel/${id} with its card: ${e.message}`);
+        }
+      }
       log(`chain: ${step.id}: built${v.note ? ` (${v.note}; not shipped)` : ''}`);
     } else {
       state.failed.push(step.id);
