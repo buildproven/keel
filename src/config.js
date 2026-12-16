@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
-import { showFile } from './git.js';
+import { git, headHasCommit, showFile } from './git.js';
 import { UsageError } from './usage.js';
 
 export const KINDS = ['bug', 'feature', 'refactor', 'ui', 'infra', 'chore'];
@@ -296,6 +296,16 @@ function validate(c) {
   return c;
 }
 
+/**
+ * keel.json from the work tree top, for a HEAD with no commit yet (REQ-SLOT-6): before the first commit there is no ref
+ * to read, and nothing is gated, so the file on disk is the only policy. Without one, a usage error, never a git stack trace.
+ */
+function workTreeConfigText(repo) {
+  const file = join(git(['rev-parse', '--show-toplevel'], repo).trim(), 'keel.json');
+  if (!existsSync(file)) throw new UsageError('no commits yet and no keel.json in the working tree: run `keel init`, or commit keel.json');
+  return readFileSync(file, 'utf8');
+}
+
 /** The length of the default ladder before REQ-RUN-35 cut it (REQ-RUN-39). */
 const LEGACY_DEFAULT_TIERS = 4;
 
@@ -304,7 +314,7 @@ const LEGACY_DEFAULT_TIERS = 4;
  * cannot rewrite its own rules (REQ-CFG-1).
  */
 export function loadConfig(repo, ref) {
-  const text = showFile(ref, 'keel.json', repo);
+  const text = ref === 'HEAD' && !headHasCommit(repo) ? workTreeConfigText(repo) : showFile(ref, 'keel.json', repo);
   const user = text === null ? {} : JSON.parse(text);
   const unknown = Object.keys(user).filter((k) => !own(DEFAULTS, k));
   if (unknown.length) throw new Error(`keel.json: unknown keys: ${unknown.join(', ')}`);

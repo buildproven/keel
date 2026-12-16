@@ -32,6 +32,12 @@ export function git(args, cwd) {
 
 /** Resolve a ref to exactly one commit SHA; option-like refs are rejected by --end-of-options. */
 export const revParse = (ref, cwd) => git(['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`], cwd).trim();
+/** True when HEAD names a commit; false on an unborn branch, as in a fresh `git init` (REQ-SLOT-6). Git that cannot start throws. */
+export function headHasCommit(cwd) {
+  const r = exec('git', ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], cwd);
+  if (r.error) throw r.error;
+  return r.status === 0;
+}
 export const isDirty = (cwd) => git(['status', '--porcelain'], cwd).trim() !== '';
 
 /**
