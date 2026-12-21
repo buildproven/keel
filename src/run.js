@@ -861,14 +861,43 @@ const runSpent = (runId) =>
 const FIX_KINDS = ['bug', 'feature'];
 const DISMISS = /^KEEL_DISMISS\s+(\S+):(\d+)\s+(.+)$/gm;
 
-/** The text of the corrective turn on review notes (REQ-RUN-36). */
-export const fixFindingsText = (notes) =>
+/** The file a findings-turn worker may write its KEEL_DISMISS lines to instead of its reply (REQ-RUN-36). */
+const DISMISS_FILE = 'KEEL_DISMISS';
+
+/**
+ * The text of the corrective turn on review notes (REQ-RUN-36). `scope` is the card's paths and allowEdits, and `added`
+ * the test files this card added since the base: a new test goes there, since a new test file outside the paths fails
+ * the scope stage (nightstack BUI-2496, BUI-2537, BUI-2560, 2026-12-12..14: 14 of 18 scope failures in 14 days).
+ */
+export const fixFindingsText = (notes, { scope = [], added = [] } = {}) =>
   [
     'Keel committed your changes and the gate passed. The cross-family review left these findings below the blocking level:',
     ...notes.map((n) => `- ${n.severity} ${n.path}:${n.line} ${n.text}`),
     'Fix each one that is real, with a test where it is a behaviour; for one that is not real, reply why in KEEL_DISMISS lines (`KEEL_DISMISS <path>:<line> <reason>`) and change nothing for it.',
-    `The same rules hold: do not commit; put new tests in new test files; write ${BLOCKED_FILE} if a fix cannot be made; file outside work in ${FOLLOWUP_FILE}.`,
+    `Write the ${DISMISS_FILE} lines in your reply, not in a file.`,
+    ...(scope.length ? [`Change only files matching: ${scope.join(', ')}.`] : []),
+    added.length
+      ? `Put a new test in a test file this card added (${added.join(', ')}): it is new since the base, so it is not locked.${scope.length ? ' Any other new test file must match the paths above.' : ''}`
+      : scope.length
+        ? 'Put a new test in a new test file that matches the paths above.'
+        : 'Put new tests in new test files.',
+    `The same rules hold: do not commit; write ${BLOCKED_FILE} if a fix cannot be made; file outside work in ${FOLLOWUP_FILE}.`,
   ].join('\n');
+
+/** The text of a KEEL_DISMISS file the worker wrote, removed so it is never committed (REQ-RUN-36); '' when none. */
+function takeDismissFile(wt) {
+  const file = join(wt, DISMISS_FILE);
+  if (!existsSync(file)) return '';
+  const text = readFileSync(file, 'utf8');
+  rmSync(file);
+  return text;
+}
+
+/** The test files `head` added since `baseSha` that the card's scope allows (REQ-RUN-36). */
+const addedTests = (wt, baseSha, head, config, scope) =>
+  git(['diff', '--name-only', '-z', '--no-renames', '--diff-filter=A', baseSha, head], wt)
+    .split('\0')
+    .filter((p) => p && matchesAny(p, config.testGlobs) && (!scope.length || matchesAny(p, scope)));
 
 /**
  * A worker turn (an attempt's, the findings turn's, or the held-out author's) that ended `unchecked` (REQ-RUN-91): the
@@ -916,10 +945,16 @@ function fixFindings({ wt, card, config, t, attempt, branch, baseSha, receipt, n
   let accepted = receipt;
   let gateStart = null;
   try {
-    const w = checkedTurn(runWorker(t, fixFindingsText(notes), wt, config, session.id), out, log, 'findings turn');
+    const scope = card.paths.length ? [...card.paths, ...card.allowEdits] : [];
+    const text = fixFindingsText(notes, { scope, added: addedTests(wt, baseSha, passed, config, scope) });
+    const w = checkedTurn(runWorker(t, text, wt, config, session.id), out, log, 'findings turn');
     Object.assign(out, { workerStatus: w.status, usage: w.usage, cost: w.cost, durationMs: w.durationMs });
     if (w.session) out.session = w.session;
-    out.dismissed = [...(w.text ?? '').matchAll(DISMISS)].map((m) => ({ path: m[1], line: Number(m[2]), reason: m[3].trim() }));
+    out.dismissed = [...`${w.text ?? ''}\n${takeDismissFile(wt)}`.matchAll(DISMISS)].map((m) => ({
+      path: m[1],
+      line: Number(m[2]),
+      reason: m[3].trim(),
+    }));
     const blocked = takeBlockedReason(wt);
     addFollowUps(followUps, takeFollowUps(wt));
     why = w.status !== 'ok' ? `worker ${w.status}` : blocked !== null ? 'the worker blocked' : commitLeftovers(wt, card, attempt, branch);
