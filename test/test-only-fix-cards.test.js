@@ -88,16 +88,18 @@ const checkCard = (dir, kind, paths) =>
     { encoding: 'utf8', env: { ...process.env } },
   );
 
-test('REQ-CARD-12 check-card fails a bug or feature card whose every path is a test or prose file', () => {
+test('REQ-CARD-12 check-card fails a bug or feature card whose every path is a test file', () => {
   const { dir } = fixtureRepo(FILES);
-  for (const paths of ['test/size.test.js', 'test/size.test.js, test/helpers.js, docs/PATTERNS.md (new)', 'tests/**, **/*.md']) {
+  for (const paths of ['test/size.test.js', 'test/size.test.js, test/helpers.js', 'tests/**']) {
     const r = checkCard(dir, 'bug', paths);
     assert.equal(r.status, 1, `${paths}: ${r.stderr}`);
-    assert.ok(r.stderr.includes('every path is a test or prose file'), r.stderr);
+    assert.ok(r.stderr.includes('every path is a test file'), r.stderr);
     assert.ok(r.stderr.includes('kind: chore'), r.stderr);
   }
   assert.equal(checkCard(dir, 'feature', 'test/new.test.js (new)').status, 1);
   assert.equal(checkCard(dir, 'bug', 'src/add.js, test/new.test.js (new)').status, 0, 'a code path can take the fix');
+  // A doc the new test reads may hold the fix, and the red proof leaves prose on base, so it can fail there.
+  assert.equal(checkCard(dir, 'bug', 'docs/DESIGN.md (new), test/new.test.js (new)').status, 0, 'a prose path can take the fix');
   assert.equal(checkCard(dir, 'chore', 'test/size.test.js').status, 0, 'a chore has no red proof');
   // keel poll's card for tests red on base (REQ-POLL-1) allows each one; the gate proves it as base-red-fixed (REQ-GATE-52).
   assert.equal(checkCard(dir, 'bug', 'test/size.test.js\nallowEdits: test/size.test.js').status, 0, 'a base-red fix card');
@@ -113,16 +115,16 @@ function gateOutsideNodeTest(args) {
   }
 }
 
-test('REQ-GATE-3 a bug diff that changes only test and prose files fails red proof with a repair that names the card kind to use', () => {
+test('REQ-GATE-3 a bug diff that changes only test files fails red proof with a repair that names the card kind to use', () => {
   const { dir, base } = fixtureRepo(FILES);
-  commit(dir, { 'test/size-sum.test.js': "import assert from 'node:assert';\nassert.strictEqual(1 + 1, 2);\n", 'docs/n.md': 'n\n' });
+  commit(dir, { 'test/size-sum.test.js': "import assert from 'node:assert';\nassert.strictEqual(1 + 1, 2);\n" });
   const r = gateOutsideNodeTest({ repo: dir, base, card: parseCard('# T-1: t\nkind: bug\nsize: S\n'), config: fixtureConfig() });
   const red = r.results.find((x) => x.name === 'red-proof');
   assert.equal(red.pass, false);
   assert.equal(red.problems[0].rule, 'test-passes-on-base');
   assert.equal(red.problems[0].testOnly, true);
   const [line] = repairLines(red, base);
-  assert.match(line, /only test and prose files/);
+  assert.match(line, /test files only/);
   assert.match(line, /kind: chore/);
   assert.match(line, /KEEL_BLOCKED/);
 });

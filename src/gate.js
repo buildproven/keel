@@ -1120,9 +1120,10 @@ function overlayProof(ctx, dir, writes, proof) {
     // targeted run was given the files by name, so they ran.
     const unseen = !ctx.targeted && proof.every((p) => !r.out.includes(basename(p)));
     const hint = unseen ? { hint: 'no new test file appears in the test output: the test command may not run them' } : {};
-    // A diff of only test and prose files carries its fix onto base with the tests, so no test of it can fail there
-    // (REQ-GATE-3): the card's kind is wrong, which no stronger model can fix (machine-setup PR #261, 2026-12-21).
-    const testOnly = (ctx.changed ?? []).every((f) => PROSE.has(extname(f.path)) || matchesAny(f.path, config.testGlobs));
+    // A diff of only test files carries its fix onto base with the tests, so no test of it can fail there (REQ-GATE-3):
+    // the card's kind is wrong, which no stronger model can fix (machine-setup PR #261, 2026-12-21). Prose is not
+    // overlaid, so a prose change counts as code here.
+    const testOnly = (ctx.changed ?? []).every((f) => matchesAny(f.path, config.testGlobs));
     return { ...fail('red-proof', 'test-passes-on-base', { files: proof, ...hint, ...(testOnly ? { testOnly: true } : {}) }), output };
   }
   if (!proof.some((p) => r.out.includes(basename(p))))
@@ -1683,7 +1684,7 @@ const REPAIR = {
   'no-test-changed': () => 'Fix: add a new test file with a test that fails on the current code and passes with your change.',
   'test-passes-on-base': (p) =>
     p.testOnly
-      ? 'Fix: the change is in only test and prose files, so overlaying them on base carries it and no new test can fail there. If the card asks for a fix in the tests only, its kind is wrong: write KEEL_BLOCKED saying it needs `kind: chore` (or infra) with each edited existing test in allowEdits. Else change the code the card names and assert that behavior.'
+      ? 'Fix: the change is in test files only, so overlaying them on base carries it and no new test can fail there. If the card asks for a fix in the tests only, its kind is wrong: write KEEL_BLOCKED saying it needs `kind: chore` (or infra) with each edited existing test in allowEdits. Else change the code the card names and assert that behavior.'
       : 'Fix: the new test passes on the old code too, so it proves nothing; assert the behavior the card changes.',
   'failure-not-in-new-tests': () =>
     'Fix: on the old code the failure must come from your new tests; make them run and fail on the missing behavior.',

@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { basename, extname, join, resolve, posix } from 'node:path';
+import { basename, join, resolve, posix } from 'node:path';
 import { CardError, DEFAULTS, readCard } from './config.js';
 import { exec, git, mainWorktree, revParse, showFile } from './git.js';
 import { stateDir } from './ledger.js';
 import { gateCommands, runnerFiles } from './gate.js';
-import { PROSE, fold, locksAny, matchesAny } from './scan.js';
+import { fold, locksAny, matchesAny } from './scan.js';
 import { GLOB_CHAR, cardFromIssue, exactPaths, markedNew } from './linear.js';
 import { LinearKeyError } from './linear-http.js';
 import { UsageError } from './usage.js';
@@ -63,17 +63,18 @@ export function lockedTestsOnly(repo, sha, card) {
 }
 
 /**
- * Whether a bug or feature card's every `paths` item, glob or exact, is a test (`testGlobs` at base) or prose file
- * (REQ-CARD-12): its fix is then in the tests, overlaying them on base carries the fix, and no red proof can fail (keel
+ * Whether a bug or feature card's every `paths` item, glob or exact, is a test file (`testGlobs` at base) (REQ-CARD-12):
+ * its fix is then in the tests, overlaying them on base carries the fix, and no red proof can fail (keel
  * BUI-2637, machine-setup BUI-2662, 2026-12-15..16: two tiers each, then failed).
  */
 export function testOnlyPaths(repo, sha, card) {
   if (!['bug', 'feature'].includes(card.kind) || !card.paths.length) return false;
   const testGlobs = basePolicy(repo, sha)('testGlobs');
-  if (!card.paths.every((p) => PROSE.has(extname(p)) || matchesAny(p, testGlobs))) return false;
+  // A prose path may hold the fix (a doc a new test reads), and the overlay leaves prose on base, so it counts as code.
+  if (!card.paths.every((p) => matchesAny(p, testGlobs))) return false;
   // A card that fixes tests red on base allows each one (keel poll's base-red card, REQ-POLL-1): the gate proves it as
   // `base-red-fixed` (REQ-GATE-52), so it can pass.
-  const named = card.paths.filter((p) => !GLOB_CHAR.test(p) && !p.endsWith('/') && !PROSE.has(extname(p)));
+  const named = card.paths.filter((p) => !GLOB_CHAR.test(p) && !p.endsWith('/'));
   return !(named.length && named.every((p) => matchesAny(p, card.allowEdits ?? [])));
 }
 
@@ -152,7 +153,7 @@ export function judgeCard(repo, base, card) {
       : []),
     ...(testOnly
       ? [
-          `every path is a test or prose file, so the fix is in the tests and no red proof can fail on base unless they are red there (then list each in allowEdits); use \`kind: chore\` (or infra) and list each existing test it edits in allowEdits, or add the code path the fix changes`,
+          `every path is a test file, so the fix is in the tests and no red proof can fail on base unless they are red there (then list each in allowEdits); use \`kind: chore\` (or infra) and list each existing test it edits in allowEdits, or add the code path the fix changes`,
         ]
       : []),
     ...unallowed.map((p) => `${p} is locked (verification file); add it to allowEdits if the card must change it`),

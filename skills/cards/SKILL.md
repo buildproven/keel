@@ -78,7 +78,7 @@ issues; `keel poll` (nightly, or `keel poll --issue <ID> --merge`) builds them.
    A card that only adds tests for existing behavior sets `kind: chore` in its `keel` block (such tests pass on the
    base, so a bug or feature card can never pass red proof) and says "put the new tests in a new test file": existing
    test files are locked, and a builder that edits them fails the gate (BUI-1137 lost two tiers that way).
-   A card whose fix is in the tests themselves (a flaky, leaky, or weak test; every `paths` item a test or prose file)
+   A card whose fix is in the tests themselves (a flaky, leaky, or weak test; every `paths` item a test file)
    is `kind: chore` (or `infra`) with each existing test it edits in `allowEdits`, never bug: overlaying the fixed test
    on base carries the fix, so no red proof can fail (BUI-2637, BUI-2662 failed two tiers each; `keel check-card` now
    fails such a bug card).
