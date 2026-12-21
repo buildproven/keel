@@ -745,6 +745,50 @@ without new process-supervision code.
 - Temp checkouts share `node_modules`/`.venv` by writable symlink.
 - Test identity is by glob, not by the runner's collected test list.
 
+### 6.7 Test scope: affected tests per gate, full suite on a cadence (owner decision, 2026-12-21)
+
+The owner decided that a gate must not run the whole suite on every change: it runs the tests the change affects plus a
+small regression set, and the full suite runs nightly and on defined triggers. This overrides the feature freeze for
+this work. Cause: the games suite took 20–27 min of its 30 min test limit and 9 gates ended `command-timeout`
+(2026-12-11..15). Baseline (median gate `test` stage, `gate-times.jsonl`, 2026-12-07..21): games 26.1 min (n=91), keel
+4.1 (n=83), jobrecon 4.0, wander-page 3.0, machine-setup 1.7; every other repo under 1 min.
+
+Design (each line becomes a §5 requirement in the card that builds it; IDs are planned, not yet defined):
+
+1. Scope from git only (planned REQ-GATE-103, -104, REQ-CFG-3; 101–102 are BUI-2691). The gate picks the scope from the paths changed from the
+   merge base to head (REQ-GATE-40) and the base `keel.json` (`testScope`, `regressionTests`, `fullSuitePaths`,
+   `fullSuiteOverFiles`). Card text can only widen it (`testScope: full`); it can never narrow it. `affected` = the
+   changed test files on head, the base test files whose reference closure on base reaches a changed path (imports, or
+   the file's name in the text, so `readFileSync('docs/DESIGN.md')` and a spawned `scripts/x.sh` count), and the
+   `regressionTests` globs. The closure is read on base: every new edge on head starts in a changed file, which is in
+   scope itself, so base plus the changed set is complete, and the candidate cannot remove an edge to escape a test.
+   The reference scan is a language preset (`src/test-scope.js`), not gate logic: it reads JS/TS/JSON/shell text only.
+2. Full-suite triggers (`scope: full (<trigger>: <path>)`): `testScope` is `full`, or no `testFilesCommand`, or
+   `testCommand` (or the `package.json` script it runs) chains commands (`&&`, `||`, `;`), so a scoped run would drop
+   its build steps; a changed path matches `fullSuitePaths` (default: lockfiles, `package.json`, `pyproject.toml`,
+   `tsconfig*.json`, test runner configs, `conftest.py`, `.nvmrc`, `keel.json`, `.github/**`), `verificationPaths`, or a
+   locked runner file (REQ-GATE-4); a changed file under a test folder that is not a test (helpers, fixtures); more
+   changed paths than `fullSuiteOverFiles` (default 50, [no standard]: no source gives a number); the card asks; a ship
+   train of 2 or more branches; no dependency information (a changed code file the preset cannot read, such as `.py`,
+   or one that no test reaches or names). Docs (`*.md`, `*.txt`) that no test names need no test.
+3. Runner scope (planned REQ-GATE-98..100 and -108, BUI-2692). With `testScope: "runner"`, the gate runs `testCommand` and sets
+   `KEEL_CHANGED_PATHS`; the repo's runner (a locked file) picks its own scope, as games does by folder (BUI-2693). The
+   variable is set only when no full trigger holds, so every trigger above also reaches the runner.
+4. Cadence (planned REQ-SUITE-1..4). `keel nightly --repo <dir>` runs the whole `testCommand` on a fresh checkout of
+   origin's default branch, records the result in `nightly.jsonl`, and on red files one Bug card per repo and failing
+   file set (deduped by title), with the commit range since the last green night. machine-setup schedules it for every
+   active repo (one launchd job, after the polls).
+5. Visible scope (planned REQ-GATE-105..107, REQ-CLI-24). The `test` result, the stage line, `gate-times.jsonl`, and
+   the `keel/gate` status description name the scope: `scope: affected (N files)`, `scope: runner (N paths)`, or
+   `scope: full (<trigger>)`. CI (`ci-gated.mjs`, machine-setup REQ-CISCOPE) skips its test step only on
+   `scope: full`; a scoped gate leaves CI to run the whole suite.
+6. Unchanged: red proof (REQ-GATE-3, -17, -33), held-out tests, test locks, and review. In affected mode a proof file
+   counts as run by `testCommand` only through the glob rule of REQ-GATE-33 or, for a runner other than `node --test`,
+   its name in the scoped run's output, so a scoped run never hides a test the suite does not run.
+
+Order of build, so no step weakens CI: the `ci-gated` copies first (skip only on `scope: full`), then the gate's scope,
+then the runner variable and games, then the nightly job.
+
 ## 7. Verification (right side of the V)
 
 | Level        | Proof                                                                                                                    |
