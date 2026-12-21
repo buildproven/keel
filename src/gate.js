@@ -48,6 +48,7 @@ import {
 } from './git.js';
 import {
   commandTestGlobs,
+  coversAny,
   findBypassMarkers,
   findSkipMarkers,
   fold,
@@ -161,9 +162,9 @@ const needsProof = (card) => ['bug', 'feature'].includes(card.kind);
 const WORKFLOW = /^\.github\/workflows\/[^/]+\.ya?ml$/;
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-/** The card names `path` as a place to change (REQ-GATE-43): its paths match it, or its text names the path or file name. */
+/** The card names `path` as a place to change (REQ-GATE-43): its paths cover it (REQ-GATE-94), or its text names the path or file name. */
 const names = (card, path) =>
-  matchesAny(path, card.paths) ||
+  coversAny(path, card.paths) ||
   new RegExp(`(^|[^\\w./-])(${escapeRe(path)}|${escapeRe(basename(path))})(?![\\w/-]|\\.\\w)`).test(card.text ?? '');
 
 const WORD = /[\p{L}\p{N}_]+/gu;

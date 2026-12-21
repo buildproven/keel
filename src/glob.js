@@ -15,6 +15,8 @@
 // does not. Class bodies are blanked first, so `[?()]` is a class of `?`, `(`, and `)`, not an extglob.
 const UNSUPPORTED = /[?*+@!]\(|\{[^{},]*\.\.[^{},]*\}/;
 const SEGMENT = '(?!\\.)[^/]*';
+/** A `paths` item with a glob character names no one file or directory (REQ-LINEAR-44, REQ-GATE-94). */
+export const GLOB_CHAR = /[*?[\]{}]/;
 const cache = new Map();
 
 export function globMatches(path, glob) {

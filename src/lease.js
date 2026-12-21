@@ -3,7 +3,7 @@ import { basename, extname, join } from 'node:path';
 import { exec, git } from './git.js';
 import { stateDir } from './ledger.js';
 import { runLockHeld } from './run-lock.js';
-import { PROSE, matchesAny } from './scan.js';
+import { PROSE, coversAny } from './scan.js';
 
 /**
  * The files each other open branch of the repo changes (REQ-LEASE-1), as a Map of name → sorted paths: each local
@@ -81,7 +81,7 @@ export const describeConflicts = (conflicts) =>
 /** Open branches that change a file the card's `paths` cover (REQ-LEASE-2, -3); a card without `paths` leases nothing. */
 export function cardLease(repo, base, card, log) {
   if (!card.paths?.length) return [];
-  return leaseConflicts(openBranchFiles(repo, base, { own: `keel/${card.id}`, log }), (f) => matchesAny(f, card.paths));
+  return leaseConflicts(openBranchFiles(repo, base, { own: `keel/${card.id}`, log }), (f) => coversAny(f, card.paths));
 }
 
 /** One warning per open branch that changes a file HEAD changes (REQ-LEASE-1); `keel gate` prints them, never blocks. */
