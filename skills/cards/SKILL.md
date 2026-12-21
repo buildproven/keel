@@ -63,6 +63,9 @@ issues; `keel poll` (nightly, or `keel poll --issue <ID> --merge`) builds them.
    Before you name a requirement ID, check that it is free: search the repo's `docs/DESIGN.md` for `**REQ-<AREA>-<n>**`
    (`grep -n 'REQ-GATE-76\*\*' docs/DESIGN.md`). When it is already defined, take the next free number in that area. A
    taken ID makes the builder renumber (BUI-1475 named REQ-LINEAR-36, BUI-2266 named REQ-GATE-76 and -77).
+   Use the shape the repo's IDs have (`REQ-<AREA>-<n>` in most repos; a trace test that reads them does not see
+   `REQ-SETUP-DRIFT-1` or `REQ-CI-gated`), and put the file that lists them in `paths` when the card adds IDs;
+   `keel check-card` fails both (machine-setup BUI-2677 and BUI-2671 stopped blocked on test/trace.test.js).
 
    Before filing each card, run `keel check-card <card.md>` in the repo on the draft (and `keel check-card <ID>` once
    it is filed) and fix the card until it passes (exit 0). It parses the card as `keel poll` does and lists each exact

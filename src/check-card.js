@@ -62,6 +62,83 @@ export function lockedTestsOnly(repo, sha, card) {
   return home ? [] : named.filter((p) => exec('git', ['cat-file', '-e', `${sha}:${p}`], repo).status === 0);
 }
 
+const REQ_ID = /REQ-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/g;
+/** A requirement a card defines (REQ-CARD-24): an ID that starts a list item of its `## Requirements`. */
+const DEFINED = /^[ \t]*[-*][ \t]+(?:\*\*)?(REQ-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)(?![\w-])/gm;
+/** A test title a card's `## Acceptance` names (REQ-CARD-24): a code span that starts with an ID, a space, and words. */
+const TITLE = /`(REQ-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*) [^`]+`/g;
+/** The text of the card's `## <name>` sections (REQ-CARD-24): context, root cause, and quotes are left out. */
+const sectionText = (text, name) =>
+  [...text.matchAll(new RegExp(`^## ${name}\\b[^\\n]*\\n([\\s\\S]*?)(?=^## |(?![\\s\\S]))`, 'gm'))].map((m) => m[1]).join('\n');
+/** The IDs a card gives its requirements and tests (REQ-CARD-24); a reference elsewhere in the card is not one. */
+const cardIds = (text) => [
+  ...new Set([
+    ...[...sectionText(text, 'Requirements').matchAll(DEFINED)].map((m) => m[1]),
+    ...[...sectionText(text, 'Acceptance').matchAll(TITLE)].map((m) => m[1]),
+  ]),
+];
+/** `REQ-SETUP-12` → `<WORD>-<n>`: each part after `REQ` a capital word, a number, or something else. */
+const idShape = (id) =>
+  id
+    .split('-')
+    .slice(1)
+    .map((s) => (/^\d+$/.test(s) ? '<n>' : /^[A-Z][A-Z0-9]*$/.test(s) ? '<WORD>' : '<other>'))
+    .join('-');
+
+/**
+ * The requirement-ID problems of a card (REQ-CARD-24). Requirements are the IDs that tracked `.md` files define as list
+ * items; the card's file is the one that defines the most IDs of the card's areas (`REQ-<AREA>-…`), else the only file
+ * that defines any. `shape` lists the card's IDs whose shape no ID that file defines has, when they all have one shape;
+ * `unlisted` the card's IDs the file does not define, when the card's paths and allowEdits do not cover it; `enforced`
+ * names a test file at `sha` that reads the file by its path, so the build cannot pass without listing them. Null when
+ * no file applies.
+ */
+export function requirementIds(repo, sha, card) {
+  const grep = exec(
+    'git',
+    ['grep', '-o', '-E', '^[[:space:]]*[-*][[:space:]]+([*][*])?REQ-[A-Za-z0-9]+(-[A-Za-z0-9]+)*', sha, '--', '*.md'],
+    repo,
+  );
+  if (grep.status === 1) return null; // no tracked .md defines a requirement ID
+  if (grep.status !== 0) throw new Error(`check-card: git grep failed: ${grep.stderr.trim()}`);
+  const byFile = new Map();
+  for (const line of grep.stdout.trim().split('\n')) {
+    const rest = line.slice(sha.length + 1);
+    const at = rest.indexOf(':');
+    const id = rest.slice(at + 1).match(REQ_ID)[0];
+    byFile.set(rest.slice(0, at), [...(byFile.get(rest.slice(0, at)) ?? []), id]);
+  }
+  const ids = cardIds(card.text ?? '');
+  if (!ids.length) return null;
+  const area = (id) => id.split('-')[1];
+  const areas = new Set(ids.map(area));
+  const [best] = [...byFile]
+    .map(([f, defined]) => [f, defined.filter((id) => areas.has(area(id))).length])
+    .filter(([, n]) => n > 0)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const file = best?.[0] ?? (byFile.size === 1 ? [...byFile.keys()][0] : null);
+  if (!file) return null;
+  const listed = new Set(byFile.get(file));
+  const shapes = new Set([...listed].map(idShape));
+  const shape = shapes.size === 1 ? ids.filter((id) => !shapes.has(idShape(id))) : [];
+  // A card with no paths has no scope stage, so it may already edit the file (REQ-GATE-50).
+  const covered = !card.paths.length || matchesAny(file, [...card.paths, ...(card.allowEdits ?? [])]);
+  const unlisted = covered ? [] : ids.filter((id) => !listed.has(id) && !shape.includes(id));
+  const specs = basePolicy(repo, sha)('testGlobs').map((g) => `:(glob)${g}`);
+  const readers = unlisted.length ? exec('git', ['grep', '-l', '-F', file, sha, '--', ...specs], repo) : null;
+  if (readers && readers.status > 1) throw new Error(`check-card: git grep failed: ${readers.stderr.trim()}`);
+  // A file named for tracing is the likeliest reader to name; any reader enforces the list.
+  const found =
+    readers?.status === 0
+      ? readers.stdout
+          .trim()
+          .split('\n')
+          .map((l) => l.slice(sha.length + 1))
+      : [];
+  const enforced = found.find((p) => /trace/i.test(basename(p))) ?? found[0] ?? null;
+  return { file, example: [...listed][0], shape, unlisted, enforced };
+}
+
 /**
  * Whether a bug or feature card's every `paths` item, glob or exact, is a test file (`testGlobs` at base) (REQ-CARD-12):
  * its fix is then in the tests, overlaying them on base carries the fix, and no red proof can fail (keel
@@ -142,6 +219,7 @@ export function judgeCard(repo, base, card) {
   const traceability = uncoveredTraceability(repo, sha, card);
   const lockedTests = lockedTestsOnly(repo, sha, card);
   const testOnly = testOnlyPaths(repo, sha, card);
+  const ids = requirementIds(repo, sha, card);
   const unallowed = lockedWithoutAllow(repo, sha, card);
   const scripts = scriptsLockedWithoutAllow(repo, sha, card, unallowed);
   const messages = [
@@ -156,6 +234,15 @@ export function judgeCard(repo, base, card) {
           `every path is a test file, so the fix is in the tests and no red proof can fail on base unless they are red there (then list each in allowEdits); use \`kind: chore\` (or infra) and list each existing test it edits in allowEdits, or add the code path the fix changes`,
         ]
       : []),
+    ...(ids?.shape ?? []).map(
+      (id) =>
+        `${id} does not have the shape of the requirement IDs in ${ids.file} (REQ-${idShape(ids.example)}, as ${ids.example}); a check that reads them will not see it, so rename it`,
+    ),
+    ...(ids?.enforced && ids.unlisted.length
+      ? [
+          `${ids.unlisted.join(', ')} ${ids.unlisted.length > 1 ? 'are' : 'is'} not in ${ids.file}, and ${ids.enforced} reads it; add ${ids.file} to paths so the new requirements are listed there`,
+        ]
+      : []),
     ...unallowed.map((p) => `${p} is locked (verification file); add it to allowEdits if the card must change it`),
     ...scripts.map((p) => `${p} is locked (scripts or runner); add it to allowEdits if the card must change it`),
     ...missing.map(
@@ -163,7 +250,7 @@ export function judgeCard(repo, base, card) {
         `${p} is not on base ${at}; if the card creates it, mark it \`${p} (new)\` in paths; else merge its dependency first or fix the path`,
     ),
   ];
-  return { sha, missing, traceability, lockedTests, testOnly, lockedWithoutAllow: [...unallowed, ...scripts], messages };
+  return { sha, missing, traceability, lockedTests, testOnly, ids, lockedWithoutAllow: [...unallowed, ...scripts], messages };
 }
 
 /** A path without its last extension (`src/add.js` → `src/add`); a dot that starts the name is not one. */
@@ -299,14 +386,20 @@ export function approvalTests(repo, sha, card, exclude = []) {
 }
 
 /**
- * The warnings `keel check-card` prints after its judgment (REQ-CARD-20, REQ-CARD-21, REQ-CARD-23): locked files the
+ * The warnings `keel check-card` prints after its judgment (REQ-CARD-20, REQ-CARD-21, REQ-CARD-23, REQ-CARD-24): locked files the
  * card likely needs in `allowEdits`. They predict, so they do not change the exit code, and `keel poll` does not defer
  * on them.
  */
 export function cardWarnings(repo, sha, card, judged) {
   const importing = importingTests(repo, sha, card);
   const reported = [...judged.lockedWithoutAllow, ...importing.map(({ test }) => test)];
+  const ids = judged.ids;
   return [
+    ...(ids && !ids.enforced && ids.unlisted.length
+      ? [
+          `warning: ${ids.unlisted.join(', ')} ${ids.unlisted.length > 1 ? 'are' : 'is'} not in ${ids.file}; add ${ids.file} to paths if the repo lists every requirement there`,
+        ]
+      : []),
     ...importing.map(
       ({ test, source }) =>
         `warning: ${test} imports ${source}; it likely needs allowEdits (add it, or say in the card why the fix leaves it unchanged)`,
