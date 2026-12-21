@@ -43,11 +43,13 @@ function classes(r) {
 
 /**
  * The cards one receipt counts for (REQ-LED-20): a train's member branches (REQ-GATE-97), so one branch that fails in
- * many trains and bisect steps is one card; else its card id. A `members` that names no branch counts the card id.
+ * many trains and bisect steps is one card; else its card id. A `members` that names no branch counts the card id. A
+ * `keel/<id>` member is the branch `keel run` builds card `<id>` on, so it counts as `<id>`, the card id of that card's
+ * own run and gate receipts.
  */
 function cardsOf(r) {
   const members = Array.isArray(r.members) ? r.members.filter((m) => typeof m === 'string' && m) : [];
-  return members.length ? members : [r.card];
+  return members.length ? members.map((m) => /^keel\/(.+)$/.exec(m)?.[1] ?? m) : [r.card];
 }
 
 /**

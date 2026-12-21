@@ -61,10 +61,23 @@ test('REQ-LED-20 a train receipt counts each of its member branches, once per br
   const rows = [
     locked('train-2026-12-20-1', daysAgo(1), ['keel/BUI-1', 'feat/b']),
     locked('train-2026-12-20-1-bisect-1', daysAgo(1), ['keel/BUI-1']),
-    locked('keel/BUI-1', daysAgo(1)),
+    locked('feat/b', daysAgo(1)),
   ];
   const [row] = recurring(rows, { now: NOW });
   assert.equal(row.gates, 3);
+  assert.equal(row.cards, 2);
+});
+
+test("REQ-LED-20 a keel/<ID> member counts as card <ID>, the card id of that card's own run and gate receipts", () => {
+  // BUI-1 failed its own gate at tier 0, then the same class in a train and its bisect: one card, so it does not recur.
+  const rows = [
+    locked('BUI-1', daysAgo(3)),
+    locked('train-2026-12-20-1', daysAgo(1), ['keel/BUI-1']),
+    locked('train-2026-12-20-1-bisect-1', daysAgo(1), ['keel/BUI-1']),
+  ];
+  assert.deepEqual(recurring(rows, { now: NOW }), []);
+  const [row] = recurring([...rows, locked('BUI-2', daysAgo(1))], { now: NOW });
+  assert.equal(row.gates, 4);
   assert.equal(row.cards, 2);
 });
 
