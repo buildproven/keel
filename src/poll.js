@@ -213,6 +213,10 @@ const problemItem = (f) =>
 function followUpText(source, f, config, repo, base, origin = null) {
   const path = findingPath(f, repo, base);
   const locked = path && locksAny(path, config.verificationPaths) ? path : null;
+  // A bug or feature finding cited in a test file is fixed in that test, so no red proof can fail on base (REQ-LINEAR-29):
+  // it is filed as a chore that may edit the test (nightstack BUI-2588, BUI-2595, 2026-12-14..16).
+  const inTest = Boolean(path) && ['bug', 'feature'].includes(f.kind) && matchesAny(path, config.testGlobs);
+  const kind = inTest ? 'chore' : f.kind;
   const commit = f.found?.commit ?? f.cite?.ref ?? null;
   const pr = f.found?.pr ?? null;
   const seen = [commit && `commit ${commit.slice(0, 12)}${origin ? ` of ${origin}` : ''}`, pr && `PR ${pr}`].filter(Boolean).join(', ');
@@ -221,8 +225,9 @@ function followUpText(source, f, config, repo, base, origin = null) {
     `Keel ${source ? 'found this outside that card' : 'found this in a review of merged work'}, so it was filed, not fixed${seen ? `; seen at ${seen}` : ''}.`,
     ...(path ? [appendMarker(path)] : []),
   ];
-  const acceptance =
-    f.kind === 'chore'
+  const acceptance = inTest
+    ? `\`${path}\` checks what the finding names and passes; no assertion is removed or weakened.`
+    : f.kind === 'chore'
       ? 'New tests in a new test file prove the requirement; no existing test file changes.'
       : 'A new test that fails before the change and passes after it proves the requirement.';
   const dir = path?.includes('/') ? `${path.slice(0, path.lastIndexOf('/'))}/**` : path;
@@ -237,10 +242,14 @@ function followUpText(source, f, config, repo, base, origin = null) {
   const trace = paths.length ? uncoveredTraceability(repo, revParse(base, repo), { kind: f.kind, paths, allowEdits: [] }) : [];
   paths.push(...trace);
   const allowEdits = [
-    ...new Set([locked, ...[...named, ...companions, ...trace].filter((p) => locksAny(p, config.verificationPaths))].filter(Boolean)),
+    ...new Set(
+      [locked, inTest ? path : null, ...[...named, ...companions, ...trace].filter((p) => locksAny(p, config.verificationPaths))].filter(
+        Boolean,
+      ),
+    ),
   ];
   const block = [
-    `kind: ${f.kind}`,
+    `kind: ${kind}`,
     'size: S',
     ...(paths.length ? [`paths: ${paths.join(', ')}`] : []),
     ...(allowEdits.length ? [`allowEdits: ${allowEdits.join(', ')}`] : []),
@@ -250,11 +259,14 @@ function followUpText(source, f, config, repo, base, origin = null) {
   const lockNote = unlocked.length
     ? `\n\nThe fix edits ${unlocked.map((p) => `\`${p}\``).join(', ')}, ${unlocked.length > 1 ? 'files' : 'a file'} the gate locks because ${unlocked.length > 1 ? 'they define' : 'it defines'} what passing means; \`allowEdits\` allows ${unlocked.length > 1 ? 'those edits' : 'that edit'}. The edit must not remove or weaken any check, job, or test step.`
     : '';
+  const testNote = inTest
+    ? `\n\nThe fix is in \`${path}\` itself, so no red proof can fail on base: the card is a chore, and \`allowEdits\` allows the edit of that test.`
+    : '';
   return (
     [
       context.join('\n'),
       `## Problem\n\n${problemItem(f)}`,
-      `## Requirements\n\n- ${earsLine(f, path)}${lockNote}`,
+      `## Requirements\n\n- ${earsLine(f, path)}${lockNote}${testNote}`,
       `## Acceptance\n\n- [ ] ${acceptance}`,
       `\`\`\`keel\n${block.join('\n')}\n\`\`\``,
     ].join('\n\n') + '\n'

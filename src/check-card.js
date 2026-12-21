@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { basename, join, resolve, posix } from 'node:path';
+import { basename, extname, join, resolve, posix } from 'node:path';
 import { CardError, DEFAULTS, readCard } from './config.js';
 import { exec, git, mainWorktree, revParse, showFile } from './git.js';
 import { stateDir } from './ledger.js';
 import { gateCommands, runnerFiles } from './gate.js';
-import { fold, locksAny, matchesAny } from './scan.js';
+import { PROSE, fold, locksAny, matchesAny } from './scan.js';
 import { GLOB_CHAR, cardFromIssue, exactPaths, markedNew } from './linear.js';
 import { LinearKeyError } from './linear-http.js';
 import { UsageError } from './usage.js';
@@ -60,6 +60,21 @@ export function lockedTestsOnly(repo, sha, card) {
     named.some((p) => markedNew(card, p)) ||
     (card.allowEdits ?? []).some((p) => matchesAny(p, testGlobs));
   return home ? [] : named.filter((p) => exec('git', ['cat-file', '-e', `${sha}:${p}`], repo).status === 0);
+}
+
+/**
+ * Whether a bug or feature card's every `paths` item, glob or exact, is a test (`testGlobs` at base) or prose file
+ * (REQ-CARD-12): its fix is then in the tests, overlaying them on base carries the fix, and no red proof can fail (keel
+ * BUI-2637, machine-setup BUI-2662, 2026-12-15..16: two tiers each, then failed).
+ */
+export function testOnlyPaths(repo, sha, card) {
+  if (!['bug', 'feature'].includes(card.kind) || !card.paths.length) return false;
+  const testGlobs = basePolicy(repo, sha)('testGlobs');
+  if (!card.paths.every((p) => PROSE.has(extname(p)) || matchesAny(p, testGlobs))) return false;
+  // A card that fixes tests red on base allows each one (keel poll's base-red card, REQ-POLL-1): the gate proves it as
+  // `base-red-fixed` (REQ-GATE-52), so it can pass.
+  const named = card.paths.filter((p) => !GLOB_CHAR.test(p) && !p.endsWith('/') && !PROSE.has(extname(p)));
+  return !(named.length && named.every((p) => matchesAny(p, card.allowEdits ?? [])));
 }
 
 /**
@@ -125,6 +140,7 @@ export function judgeCard(repo, base, card) {
   const at = sha.slice(0, 12);
   const traceability = uncoveredTraceability(repo, sha, card);
   const lockedTests = lockedTestsOnly(repo, sha, card);
+  const testOnly = testOnlyPaths(repo, sha, card);
   const unallowed = lockedWithoutAllow(repo, sha, card);
   const scripts = scriptsLockedWithoutAllow(repo, sha, card, unallowed);
   const messages = [
@@ -134,6 +150,11 @@ export function judgeCard(repo, base, card) {
           `every test file in paths is on base ${at} and locked (${lockedTests.join(', ')}); add a new test file marked \`(new)\` to paths for the regression test`,
         ]
       : []),
+    ...(testOnly
+      ? [
+          `every path is a test or prose file, so the fix is in the tests and no red proof can fail on base unless they are red there (then list each in allowEdits); use \`kind: chore\` (or infra) and list each existing test it edits in allowEdits, or add the code path the fix changes`,
+        ]
+      : []),
     ...unallowed.map((p) => `${p} is locked (verification file); add it to allowEdits if the card must change it`),
     ...scripts.map((p) => `${p} is locked (scripts or runner); add it to allowEdits if the card must change it`),
     ...missing.map(
@@ -141,7 +162,7 @@ export function judgeCard(repo, base, card) {
         `${p} is not on base ${at}; if the card creates it, mark it \`${p} (new)\` in paths; else merge its dependency first or fix the path`,
     ),
   ];
-  return { sha, missing, traceability, lockedTests, lockedWithoutAllow: [...unallowed, ...scripts], messages };
+  return { sha, missing, traceability, lockedTests, testOnly, lockedWithoutAllow: [...unallowed, ...scripts], messages };
 }
 
 /** A path without its last extension (`src/add.js` → `src/add`); a dot that starts the name is not one. */
