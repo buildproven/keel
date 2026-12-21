@@ -63,8 +63,20 @@ export function lockedTestsOnly(repo, sha, card) {
 }
 
 const REQ_ID = /REQ-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/g;
-/** The IDs a card gives its requirements and tests (REQ-CARD-24): at the start of a list item (after `**`) or a code span. */
-const CARD_ID = /(?:^[ \t]*[-*][ \t]+(?:\*\*)?|`)(REQ-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)/gm;
+/** A requirement a card defines (REQ-CARD-24): an ID that starts a list item of its `## Requirements`. */
+const DEFINED = /^[ \t]*[-*][ \t]+(?:\*\*)?(REQ-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)(?![\w-])/gm;
+/** A test title a card's `## Acceptance` names (REQ-CARD-24): a code span that starts with an ID, a space, and words. */
+const TITLE = /`(REQ-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*) [^`]+`/g;
+/** The text of the card's `## <name>` sections (REQ-CARD-24): context, root cause, and quotes are left out. */
+const sectionText = (text, name) =>
+  [...text.matchAll(new RegExp(`^## ${name}\\b[^\\n]*\\n([\\s\\S]*?)(?=^## |(?![\\s\\S]))`, 'gm'))].map((m) => m[1]).join('\n');
+/** The IDs a card gives its requirements and tests (REQ-CARD-24); a reference elsewhere in the card is not one. */
+const cardIds = (text) => [
+  ...new Set([
+    ...[...sectionText(text, 'Requirements').matchAll(DEFINED)].map((m) => m[1]),
+    ...[...sectionText(text, 'Acceptance').matchAll(TITLE)].map((m) => m[1]),
+  ]),
+];
 /** `REQ-SETUP-12` → `<WORD>-<n>`: each part after `REQ` a capital word, a number, or something else. */
 const idShape = (id) =>
   id
@@ -96,7 +108,7 @@ export function requirementIds(repo, sha, card) {
     const id = rest.slice(at + 1).match(REQ_ID)[0];
     byFile.set(rest.slice(0, at), [...(byFile.get(rest.slice(0, at)) ?? []), id]);
   }
-  const ids = [...new Set([...(card.text ?? '').matchAll(CARD_ID)].map((m) => m[1]))];
+  const ids = cardIds(card.text ?? '');
   if (!ids.length) return null;
   const area = (id) => id.split('-')[1];
   const areas = new Set(ids.map(area));

@@ -64,3 +64,19 @@ test('REQ-CARD-24 with no test that reads the requirements file a new ID is a wa
     'a repo with no requirement IDs has no rule',
   );
 });
+
+test('REQ-CARD-24 a requirement ID the card only mentions (context, a quote, a bare reference) is not checked', () => {
+  // keel gate review, 2026-12-21: a card whose context names machine-setup `REQ-SETUP-25`, or quotes `REQ-X: any other`.
+  const dir = repo();
+  const body = [
+    'machine-setup `REQ-SETUP-25` sets the token; the scan flags prose like:',
+    '',
+    '- REQ-X: any other',
+    '',
+    card(['REQ-SETUP-1']),
+    '* The REQ-AREA-n placeholder and `REQ-GATE-56` stay as they are.',
+  ].join('\n');
+  const r = check(dir, body);
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.stderr, /REQ-X|REQ-SETUP-25|REQ-GATE-56|REQ-AREA/);
+});
