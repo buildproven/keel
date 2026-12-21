@@ -80,3 +80,16 @@ test('REQ-CARD-24 a requirement ID the card only mentions (context, a quote, a b
   assert.equal(r.status, 0, r.stderr);
   assert.doesNotMatch(r.stderr, /REQ-X|REQ-SETUP-25|REQ-GATE-56|REQ-AREA/);
 });
+
+test('REQ-CARD-24 a card with no paths may already edit the requirements file, so a new ID passes', () => {
+  // keel gate review, 2026-12-21: an empty paths turns the scope stage off, as uncoveredTraceability treats it.
+  const dir = repo();
+  const file = join(tmp('keel-card-'), 'BUI-9.md');
+  writeFileSync(file, `# BUI-9: drift\nkind: feature\nsize: S\n\n${card(['REQ-DRIFT-1'])}\n`);
+  const r = spawnSync(process.execPath, [BIN, 'check-card', file, '--repo', dir, '--base', 'HEAD'], {
+    encoding: 'utf8',
+    env: { ...process.env },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.stderr, /REQ-DRIFT-1/);
+});

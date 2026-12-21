@@ -121,7 +121,8 @@ export function requirementIds(repo, sha, card) {
   const listed = new Set(byFile.get(file));
   const shapes = new Set([...listed].map(idShape));
   const shape = shapes.size === 1 ? ids.filter((id) => !shapes.has(idShape(id))) : [];
-  const covered = matchesAny(file, [...card.paths, ...(card.allowEdits ?? [])]);
+  // A card with no paths has no scope stage, so it may already edit the file (REQ-GATE-50).
+  const covered = !card.paths.length || matchesAny(file, [...card.paths, ...(card.allowEdits ?? [])]);
   const unlisted = covered ? [] : ids.filter((id) => !listed.has(id) && !shape.includes(id));
   const specs = basePolicy(repo, sha)('testGlobs').map((g) => `:(glob)${g}`);
   const readers = unlisted.length ? exec('git', ['grep', '-l', '-F', file, sha, '--', ...specs], repo) : null;
