@@ -115,8 +115,11 @@ const covers = (path, item) => {
   return dir !== '' && path.startsWith(`${dir}/`);
 };
 
+/** Whether any of a card's `paths` (or `allowEdits`) items covers `path` (REQ-GATE-94): scope, naming, and lease alike. */
+export const coversAny = (path, items) => items.some((item) => covers(path, item));
+
 /** Changed paths that no allowed item covers (REQ-GATE-9, REQ-GATE-94). */
-export const outOfScope = (paths, allowed) => (allowed.length ? paths.filter((p) => !allowed.some((a) => covers(p, a))) : []);
+export const outOfScope = (paths, allowed) => (allowed.length ? paths.filter((p) => !coversAny(p, allowed)) : []);
 
 // A file an interpreter runs (`node x.mjs`, `sh ./x.sh`, `python -u x.py`) or a script executed directly (`./x.sh`).
 const FILE_TOKEN =
@@ -490,21 +493,37 @@ const ASSERTIONS = [
 
 /** Whether a `/` at `i` starts a regex literal: the code before it (already masked) ends a line, or ends in one of
  * `(,=:[!&|?{};` or the word `return`. After an identifier, a number, `)` or `]` it is division. A `/>` after `}` or
- * at a line start closes a JSX tag (REQ-GATE-44) unless it closes on the line and its flags are followed by the end of
- * the line or one of `.)],;:}?|&`, as `/>/.test(s)` is (REQ-GATE-96); after `<A b={c} /></i>` comes `>`. */
+ * at a line start closes a JSX tag (REQ-GATE-44) unless it closes on the line, its body opens no `(` or `{` it does not
+ * close (outside a `[...]` class), and its flags are followed by the end of the line or one of `.)],;`, as `/>/.test(s)`
+ * is (REQ-GATE-96). So `<A b={c} /></i>` (then `>`), `<A /> ; expect(a/d)` and `<A /> {x / i}` stay JSX. */
 function regexStarts(out, i, text) {
   let k = i - 1;
   while (k >= 0 && (out[k] === ' ' || out[k] === '\t')) k--;
   const lineStart = k < 0 || out[k] === '\n' || out[k] === '\r';
   if ((lineStart || out[k] === '}') && out[i + 1] === '>') {
     const end = regexEnd(text, i);
-    return end >= 0 && /^[dgimsuyv]*(?:[.)\],;:}?|&\r\n]|$)/.test(text.slice(end + 1));
+    return end >= 0 && balanced(text, i + 1, end) && /^[dgimsuyv]*(?:[.)\],;\r\n]|$)/.test(text.slice(end + 1));
   }
   if (lineStart) return true;
   if ('(,=:[!&|?{};'.includes(out[k])) return true;
   let w = k;
   while (w >= 0 && /[\w$]/.test(out[w])) w--;
   return out.slice(w + 1, k + 1).join('') === 'return';
+}
+
+/** Whether `text[from, to)`, read as a regex body, closes every `(` and `{` it opens outside a `[...]` class (REQ-GATE-96). */
+function balanced(text, from, to) {
+  const open = [];
+  let inClass = false;
+  for (let k = from; k < to; k++) {
+    const c = text[k];
+    if (c === '\\') k++;
+    else if (inClass) inClass = c !== ']';
+    else if (c === '[') inClass = true;
+    else if (c === '(' || c === '{') open.push(c === '(' ? ')' : '}');
+    else if ((c === ')' || c === '}') && open.pop() !== c) return false;
+  }
+  return open.length === 0;
 }
 
 /** The index of the `/` that closes a regex literal opened at `i`, or -1 if the line has none (REQ-GATE-44). */
