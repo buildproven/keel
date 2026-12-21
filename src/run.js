@@ -1146,13 +1146,17 @@ export function readBuiltCard(repo, id) {
   return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null;
 }
 
-/** Keep the card a passing run was gated with, its approved allowEdits and held-out dir included (REQ-CHAIN-22). */
+/**
+ * Keep the card a passing run was gated with, its approved allowEdits and held-out dir included (REQ-CHAIN-22), and which
+ * allowEdits another family only approved, so the train still proves them (REQ-SHIP-32).
+ */
 function writeBuiltCard(repo, card) {
   const file = builtCardFile(repo, card.id);
-  const { id, title, kind, size, paths, newPaths = [], allowEdits, acceptance = [], heldOut, text } = card;
+  const { id, title, kind, size, paths, newPaths = [], allowEdits, approvedEdits = [], acceptance = [], heldOut, text } = card;
   mkdirSync(dirname(file), { recursive: true });
   const part = `${file}.${process.pid}.tmp`;
-  writeFileSync(part, `${JSON.stringify({ id, title, kind, size, paths, newPaths, allowEdits, acceptance, heldOut, text }, null, 1)}\n`);
+  const record = { id, title, kind, size, paths, newPaths, allowEdits, approvedEdits, acceptance, heldOut, text };
+  writeFileSync(part, `${JSON.stringify(record, null, 1)}\n`);
   renameSync(part, file); // a crash mid-write leaves no half record
 }
 

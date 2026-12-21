@@ -44,7 +44,7 @@ const WAITING_STATES = new Set(['BLOCKED', 'UNKNOWN']);
 const STALE_MS = 60_000;
 const KINDS = ['feature', 'bug', 'infra', 'ui', 'refactor', 'chore']; // most demanding first: the train takes the first any member has
 const SIZES = ['S', 'M', 'L'];
-const FIELDS = ['kind', 'size', 'paths', 'heldOut', 'allowEdits', 'acceptance'];
+const FIELDS = ['kind', 'size', 'paths', 'heldOut', 'allowEdits', 'approvedEdits', 'acceptance'];
 
 class ShipError extends Error {
   constructor(message, code = 1) {
@@ -154,7 +154,12 @@ export function parseCard(text, file) {
     throw new ShipError(
       `card ${file}: allowEdits lists existing files only; ${JSON.stringify(marked)} is marked new: put a new file in paths as "<path> (new)"`,
     );
-  return { kind: fields.kind, size: fields.size, paths, allowEdits, acceptance, heldOut: fields.heldOut || null, text };
+  // REQ-SHIP-32: an approved path (REQ-RUN-30) stays proved in the train (REQ-GATE-44), so it must be one allowEdits opens.
+  const approvedEdits = pathList(file, 'approvedEdits', fields.approvedEdits);
+  const stray = approvedEdits.find((p) => !allowEdits.includes(p));
+  if (stray)
+    throw new ShipError(`card ${file}: approvedEdits item ${JSON.stringify(stray)} is not in allowEdits; list it in allowEdits too`);
+  return { kind: fields.kind, size: fields.size, paths, allowEdits, approvedEdits, acceptance, heldOut: fields.heldOut || null, text };
 }
 
 /** A card for a branch that has none: kind from its conventional commit types (as keel REQ-CLI-7), size S, unscoped. */
@@ -170,7 +175,16 @@ function derivedCard(cwd, base, ref, branch) {
         : types.some((t) => t === 'refactor' || t === 'perf')
           ? 'refactor'
           : 'chore';
-  return { kind, size: 'S', paths: [], allowEdits: [], acceptance: [], heldOut: null, text: `# ${branch}\n\nNo card; derived.\n` };
+  return {
+    kind,
+    size: 'S',
+    paths: [],
+    allowEdits: [],
+    approvedEdits: [],
+    acceptance: [],
+    heldOut: null,
+    text: `# ${branch}\n\nNo card; derived.\n`,
+  };
 }
 
 // Every keel block goes, not only the first the parse read: a second one would become the first when ship reads the text.
@@ -182,7 +196,8 @@ const fieldList = (items) => (items.some((p) => p.includes(',')) ? JSON.stringif
 /**
  * The card text of a card `keel run` gated (REQ-CHAIN-22): what `keel chain` queues, and what ship gates a `keel/<ID>`
  * branch with when nothing is queued (REQ-SHIP-26): the card's title, then its `kind`, `size`,
- * `paths` (new files keep ` (new)`), `allowEdits`, `acceptance` and `heldOut` as `keel run` gated them, then its text
+ * `paths` (new files keep ` (new)`), `allowEdits`, `approvedEdits` (REQ-SHIP-32), `acceptance` and `heldOut` as `keel run`
+ * gated them (a record from before `approvedEdits` was kept has none), then its text
  * without its own header lines or keel block, so no field is given twice and the text cannot undo the parse.
  */
 export function builtCardText(card) {
@@ -192,6 +207,7 @@ export function builtCardText(card) {
     `size: ${card.size}`,
     ...(paths.length ? [`paths: ${fieldList(paths)}`] : []),
     ...(card.allowEdits.length ? [`allowEdits: ${fieldList(card.allowEdits)}`] : []),
+    ...(card.approvedEdits?.length ? [`approvedEdits: ${fieldList(card.approvedEdits)}`] : []),
     ...(card.acceptance?.length ? [`acceptance: ${card.acceptance.join(', ')}`] : []),
     ...(card.heldOut ? [`heldOut: ${card.heldOut}`] : []),
   ];
@@ -258,7 +274,7 @@ export function mergeHeldOut(sources, dest) {
 
 /**
  * One card for the train (REQ-SHIP-4): the most demanding kind, the largest size, the union of paths (unscoped when any
- * member is unscoped), allowEdits and acceptance, and every member's held-out tests merged into one directory.
+ * member is unscoped), allowEdits, approvedEdits (REQ-SHIP-32) and acceptance, and every member's held-out tests merged into one directory.
  */
 function combinedCard(id, members, heldOutDir, heldOutRequired) {
   const cards = members.map((m) => m.card);
@@ -273,6 +289,8 @@ function combinedCard(id, members, heldOutDir, heldOutRequired) {
   if (needsHeld({ kind }) && heldOutRequired.includes(size) && !held.length) size = largest(cards.filter(needsHeld));
   const paths = cards.some((c) => !c.paths.length) ? [] : union(cards.map((c) => c.paths));
   const allowEdits = union(cards.map((c) => c.allowEdits));
+  // An approved path stays proved in the train even when another member's human allowEdits names it too (REQ-SHIP-32).
+  const approvedEdits = union(cards.map((c) => c.approvedEdits));
   const acceptance = union(cards.map((c) => c.acceptance));
   if (held.length)
     mergeHeldOut(
@@ -284,6 +302,7 @@ function combinedCard(id, members, heldOutDir, heldOutRequired) {
     `size: ${size}`,
     ...(paths.length ? [`paths: ${paths.join(', ')}`] : []),
     ...(allowEdits.length ? [`allowEdits: ${allowEdits.join(', ')}`] : []),
+    ...(approvedEdits.length ? [`approvedEdits: ${approvedEdits.join(', ')}`] : []),
     ...(acceptance.length ? [`acceptance: ${acceptance.join(', ')}`] : []),
     ...(held.length ? [`heldOut: ${heldOutDir}`] : []),
   ];
