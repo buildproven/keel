@@ -790,7 +790,7 @@ Design (each line becomes a §5 requirement in the card that builds it; IDs are 
    minute) and, in games, PR CI scopes by the same locked rule (`test-all.mjs --scope`); the push to main runs all.
    The affected receipt keeps the list of files run, so a red night records each scoped gate in its range that
    skipped a red file (a selection miss), and `keel report --scope` shows misses per repo, so the rule is tightened
-   on evidence (planned REQ-SUITE-7, REQ-REPORT-6).
+   on evidence (planned REQ-SUITE-7, REQ-REPORT-11).
 6. Unchanged: red proof (REQ-GATE-3, -17, -33), held-out tests, test locks, and review. In affected mode a proof file
    counts as run by `testCommand` only through the glob rule of REQ-GATE-33 or, for a runner other than `node --test`,
    its name in the scoped run's output, so a scoped run never hides a test the suite does not run.
