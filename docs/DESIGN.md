@@ -777,11 +777,20 @@ Design (each line becomes a §5 requirement in the card that builds it; IDs are 
 4. Cadence (planned REQ-SUITE-1..4). `keel nightly --repo <dir>` runs the whole `testCommand` on a fresh checkout of
    origin's default branch, records the result in `nightly.jsonl`, and on red files one Bug card per repo and failing
    file set (deduped by title), with the commit range since the last green night. machine-setup schedules it for every
-   active repo (one launchd job, after the polls).
+   active repo (one launchd job, after the polls). Before it files, a red night reruns the red files alone: a pass
+   there is `flaky` and is recorded only (quarantine is a separate card), so a flaky test never opens a break card
+   (planned REQ-SUITE-5). A confirmed red bisects the first-parent range with the red files only and names the first
+   bad commit and its PR in the card (REQ-SUITE-6); the card's builder picks a fix or a revert, since a squash merge can
+   carry other work. While the newest night is red, `keel poll` builds only its fix card and `keel ship` stops unless
+   told `--red-main` (REQ-POLL-4, REQ-SHIP-34), so new merges do not bury the cause.
 5. Visible scope (planned REQ-GATE-105..107, REQ-CLI-24). The `test` result, the stage line, `gate-times.jsonl`, and
    the `keel/gate` status description name the scope: `scope: affected (N files)`, `scope: runner (N paths)`, or
    `scope: full (<trigger>)`. CI (`ci-gated.mjs`, machine-setup REQ-CISCOPE) skips its test step only on
-   `scope: full`; a scoped gate leaves CI to run the whole suite.
+   `scope: full`. After a scoped gate, CI runs the whole suite where it is cheap (every repo but games is under a
+   minute) and, in games, PR CI scopes by the same locked rule (`test-all.mjs --scope`); the push to main runs all.
+   The affected receipt keeps the list of files run, so a red night records each scoped gate in its range that
+   skipped a red file (a selection miss), and `keel report --scope` shows misses per repo, so the rule is tightened
+   on evidence (planned REQ-SUITE-7, REQ-REPORT-6).
 6. Unchanged: red proof (REQ-GATE-3, -17, -33), held-out tests, test locks, and review. In affected mode a proof file
    counts as run by `testCommand` only through the glob rule of REQ-GATE-33 or, for a runner other than `node --test`,
    its name in the scoped run's output, so a scoped run never hides a test the suite does not run.
