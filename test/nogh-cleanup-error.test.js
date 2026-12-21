@@ -14,12 +14,16 @@ function removeNoghDirs(tmpDir) {
 }
 
 const MAKE_UNREMOVABLE = `import { mock } from 'node:test';
-import { mkdtempSync, readdirSync, rmSync as realRmSync, writeFileSync } from 'node:fs';
+import * as fs from 'node:fs';
 import { join } from 'node:path';
+// Every export of node:fs stays real but rmSync, so a module env.js imports, with its own node:fs imports, still loads
+// (BUI-2523: env.js importing slots.js crashed this child, and the tests failed on empty output).
+// \`default\` and \`constants\` are left out: the mock cannot redefine them on the builtin.
+const { default: _default, constants: _constants, ...real } = fs;
+const { rmSync: realRmSync, writeFileSync } = fs;
 let removeCalls = 0;
 mock.module('node:fs', { exports: {
-  mkdtempSync,
-  readdirSync,
+  ...real,
   rmSync(dir, options) {
     if (removeCalls++ === 0) {
       const error = new Error('injected permission failure');
@@ -42,9 +46,9 @@ test('REQ-RUN-40 an unremovable keel-nogh dir does not fail exit or stop cleanup
     env: { ...process.env, TMPDIR: tmpDir },
     encoding: 'utf8',
   });
+  assert.equal(result.status, 0, result.stderr);
   const { first, second } = JSON.parse(result.stdout);
 
-  assert.equal(result.status, 0, result.stderr);
   assert.equal(existsSync(first), true);
   assert.equal(existsSync(second), false);
   assert.match(result.stderr, /keel: WARN could not remove temporary GH_CONFIG_DIR .*: [A-Z]+/u);
@@ -79,6 +83,7 @@ test('REQ-RUN-47 an unremovable keel-nogh dir does not replace the signal that e
     proc.on('close', (code, signal) => resolve({ code, signal }));
   });
   const { code, signal } = await ended;
+  assert.ok(stdout.includes('\n'), `the child printed no dirs: ${stderr}`);
   const { first, second } = JSON.parse(stdout);
 
   assert.equal(code, null);

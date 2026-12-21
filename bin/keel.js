@@ -451,7 +451,7 @@ if (shipArgs) {
           continue;
         }
         if (!w.own) {
-          log(`skipped (on ${w.branch ?? 'a detached HEAD'}, not ${expectedBranch(w.path)}): ${w.path}`);
+          log(`skipped (on ${w.branch ?? 'a detached HEAD'}, not ${expectedBranch(w)}): ${w.path}`);
           continue;
         }
         if (!w.clean) {

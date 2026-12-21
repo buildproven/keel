@@ -68,7 +68,8 @@ function parseNote(raw) {
  * left running (REQ-GATE-82, REQ-GATE-83): on a timeout or a forwarded signal, the group gets that signal, then SIGKILL
  * `KILL_AFTER_MS` later if any member remains, and the watchdog exits once the group is empty or killed. When the
  * command exits by itself, what is still in its group gets SIGKILL at once. A process that left the group (`setsid`)
- * is out of reach; it holds only the command's pipes, which the timeout drops as before.
+ * is out of reach; it holds only the command's pipes, which the timeout drops as before. On macOS a process forked while
+ * the group is signalled can miss the signal (killpg does not wait for a fork in progress); the SIGKILL ends it.
  */
 function watch(timeoutMs, cmd, args) {
   const tickMs = tickFor(timeoutMs);

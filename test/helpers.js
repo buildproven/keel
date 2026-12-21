@@ -72,6 +72,9 @@ export function fixtureRepo(files = BUGGY) {
     g(dir, 'config', 'user.email', 'test@example.com');
     g(dir, 'config', 'user.name', 'test');
     g(dir, 'config', 'commit.gpgsign', 'false');
+    // REQ-TRACE-7: `git commit` starts a background `git maintenance run --auto`, whose objects/maintenance.lock came
+    // and went while cpSync copied the template, so the copy failed with ENOENT under load. Copies inherit this.
+    g(dir, 'config', 'maintenance.auto', 'false');
     templates.set(key, { dir, base: commit(dir, { 'package.json': '{"type":"module"}\n', ...files }, 'base') });
   }
   const { dir: template, base } = templates.get(key);

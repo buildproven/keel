@@ -86,7 +86,7 @@ export function autoClean({ log = () => {}, now = Date.now(), tmpRoot = tmpdir()
  * REQ-CLEAN-8).
  */
 function judge(w, { rows, now, keepDays }) {
-  if (!w.own) return { keep: `on ${w.branch ?? 'a detached HEAD'}, not ${expectedBranch(w.path)}` };
+  if (!w.own) return { keep: `on ${w.branch ?? 'a detached HEAD'}, not ${expectedBranch(w)}` };
   const lock = join(stateDir(), 'locks', basename(w.path));
   if (runHoldsLock(lock)) return {}; // its run is in progress
   if (runLockHeld(lock)) return { keep: 'in use' }; // a keel gate runs in it (REQ-CLEAN-8)

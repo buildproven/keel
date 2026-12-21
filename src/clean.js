@@ -81,8 +81,19 @@ export function isLeftoversCommit(id, { subject, body }) {
   return new RegExp(`^(?:fix|feat|chore)\\(${who}\\): .`).test(subject) && /^keel attempt \d+ leftovers$/m.test(body);
 }
 
-/** The keel/ branch a worktree should be on, for messages: the card id is the part of its name after the repo key. */
-export const expectedBranch = (path) => `keel/${basename(path).replace(/^.*?-[0-9a-f]{6,}-/, '')}`;
+/**
+ * The keel/ branch a listed worktree should be on, for messages (REQ-CLEAN-2): its name is `<repo>-<8-hex key>-<card
+ * id>`, so the card id is what follows the owning repo's name and the key. The repo's name is read first, since it can
+ * hold a hex part of its own (a mkdtemp suffix such as `-375e39`, a repo `app-c0ffee`); a name made under another repo
+ * name (a renamed checkout) falls back to the first 8-hex part.
+ */
+export function expectedBranch({ path, repo }) {
+  const name = basename(path);
+  const prefix = `${basename(repo)}-`;
+  const key = /^[0-9a-f]{8}-/;
+  if (name.startsWith(prefix) && key.test(name.slice(prefix.length))) return `keel/${name.slice(prefix.length + 9)}`;
+  return `keel/${name.replace(/^.*?-[0-9a-f]{8}-/, '')}`;
+}
 
 /**
  * Remove one parked worktree and its branch (REQ-CLEAN-2). Only a keel/ branch is ever deleted: a branch Keel did not
