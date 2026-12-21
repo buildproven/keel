@@ -26,6 +26,7 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { checkEnv } from './env.js';
+import { builtCardFile } from './run.js';
 
 const STATE = process.env.SHIP_STATE_DIR ?? join(homedir(), '.local', 'state', 'keel', 'ship');
 const POLL_MS = Number(process.env.SHIP_POLL_MS ?? 15000);
@@ -170,6 +171,61 @@ function derivedCard(cwd, base, ref, branch) {
           ? 'refactor'
           : 'chore';
   return { kind, size: 'S', paths: [], allowEdits: [], acceptance: [], heldOut: null, text: `# ${branch}\n\nNo card; derived.\n` };
+}
+
+// Every keel block goes, not only the first the parse read: a second one would become the first when ship reads the text.
+const KEEL_BLOCKS = /```keel[ \t]*\n[\s\S]*?```[ \t]*\n?/g;
+const FIELD_LINE = new RegExp(`^[^\\S\\n]*(?:${FIELDS.join('|')}):.*(?:\\n|$)`, 'gm');
+/** A `paths`/`allowEdits` value ship reads back: a comma list, or a JSON array when an item holds a comma. */
+const fieldList = (items) => (items.some((p) => p.includes(',')) ? JSON.stringify(items) : items.join(', '));
+
+/**
+ * The card text of a card `keel run` gated (REQ-CHAIN-22): what `keel chain` queues, and what ship gates a `keel/<ID>`
+ * branch with when nothing is queued (REQ-SHIP-26): the card's title, then its `kind`, `size`,
+ * `paths` (new files keep ` (new)`), `allowEdits`, `acceptance` and `heldOut` as `keel run` gated them, then its text
+ * without its own header lines or keel block, so no field is given twice and the text cannot undo the parse.
+ */
+export function builtCardText(card) {
+  const paths = card.paths.map((p) => ((card.newPaths ?? []).includes(p) ? `${p} (new)` : p));
+  const header = [
+    `kind: ${card.kind}`,
+    `size: ${card.size}`,
+    ...(paths.length ? [`paths: ${fieldList(paths)}`] : []),
+    ...(card.allowEdits.length ? [`allowEdits: ${fieldList(card.allowEdits)}`] : []),
+    ...(card.acceptance?.length ? [`acceptance: ${card.acceptance.join(', ')}`] : []),
+    ...(card.heldOut ? [`heldOut: ${card.heldOut}`] : []),
+  ];
+  // Header lines are read only before the first `## ` (config.js parseCard); a body line that looks like one stays.
+  const text = (card.text ?? '').replace(KEEL_BLOCKS, '');
+  const cut = text.search(/^## /m);
+  const [head, body] = cut === -1 ? [text, ''] : [text.slice(0, cut), text.slice(cut)];
+  const rest = `${head.replace(/^#\s+.*(?:\n|$)/m, '').replace(FIELD_LINE, '')}${body}`.trim();
+  return `# ${card.title}\n${header.join('\n')}\n${rest ? `\n${rest}\n` : ''}`;
+}
+
+/**
+ * REQ-SHIP-26: the card of a branch nothing queued. A `keel/<ID>` branch whose last `keel run` passed gets the card that
+ * run was gated with (its record, REQ-CHAIN-22), so the train keeps the card's `allowEdits`; any other branch, or one
+ * with no record or a record that cannot be read, gets a card derived from its commits, and the log says so.
+ */
+function unqueuedCard(primary, base, ref, branch) {
+  const id = /^keel\/(.+)$/.exec(branch)?.[1];
+  if (!id) return derivedCard(primary, base, ref, branch);
+  const file = builtCardFile(primary, id);
+  if (existsSync(file)) {
+    let record;
+    try {
+      record = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (e) {
+      // REQ-SHIP-26: a record that cannot be read is named, and the branch ships with a derived card.
+      log(`${branch}: cannot read the card record ${file}: ${e.message}; the card is derived from its commits, with no allowEdits`);
+      return derivedCard(primary, base, ref, branch);
+    }
+    log(`${branch}: no queued card; using the card keel run ${id} was gated with`);
+    return parseCard(builtCardText(record), file);
+  }
+  log(`${branch}: no queued card and no keel run record; the card is derived from its commits, with no allowEdits`);
+  return derivedCard(primary, base, ref, branch);
 }
 
 const union = (lists) => [...new Set(lists.flat())];
@@ -481,7 +537,7 @@ function collect(ctx, named, report) {
     }
     const entry = entries.get(branch);
     const pr = prOf(branch);
-    const card = entry ? parseCard(readFileSync(entry.card, 'utf8'), entry.card) : derivedCard(primary, `origin/${base}`, ref, branch);
+    const card = entry ? parseCard(readFileSync(entry.card, 'utf8'), entry.card) : unqueuedCard(primary, `origin/${base}`, ref, branch);
     members.push({
       branch,
       ref,

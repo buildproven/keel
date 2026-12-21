@@ -2,10 +2,11 @@
 // machine-setup's test/ship*.test.js, run against `keel ship` instead of the old script, and its test/held-out.test.js.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { builtCardFile } from '../src/run.js';
 import { mergeHeldOut } from '../src/ship.js';
 import { tmp } from './helpers.js';
 
@@ -799,6 +800,63 @@ test('REQ-SHIP-23 a keel/<ID> member with no Closes line gets one in the train P
   assert.match(train.body, /Closes BUI-7/);
   assert.equal(train.body.match(/Closes BUI-8/g).length, 1);
   assert.doesNotMatch(train.body.split('## feat: c')[1], /Closes/);
+});
+
+/** Write the card record a passing `keel run <id>` leaves for `repo` under `keelState` (REQ-CHAIN-22). */
+function writeBuilt(keelState, repo, record) {
+  const saved = process.env.KEEL_STATE_DIR;
+  process.env.KEEL_STATE_DIR = keelState;
+  try {
+    const file = builtCardFile(repo, record.id);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify(record));
+    return file;
+  } finally {
+    if (saved === undefined) delete process.env.KEEL_STATE_DIR;
+    else process.env.KEEL_STATE_DIR = saved;
+  }
+}
+
+test('REQ-SHIP-26 a keel/<ID> branch with no queued card is gated with the card its passing keel run recorded', () => {
+  const w = world();
+  const keelState = join(w.dir, 'keel-state');
+  w.env.KEEL_STATE_DIR = keelState;
+  w.branch('keel/BUI-7', { 'src/crop.js': 'crop\n', 'test/old.test.js': 'renamed\n' }, { msg: 'fix(BUI-7): crop' });
+  w.branch('keel/BUI-8', { 'b.txt': 'b\n' }, { msg: 'fix(BUI-8): b' });
+  // ship finds its primary checkout through git, which gives the real path; keel run keys the record the same way.
+  writeBuilt(keelState, realpathSync(w.primary), {
+    id: 'BUI-7',
+    title: 'BUI-7: Crop to the common area',
+    kind: 'bug',
+    size: 'M',
+    paths: ['src/crop.js', 'test/crop.test.js'],
+    newPaths: ['test/crop.test.js'],
+    allowEdits: ['test/old.test.js'],
+    acceptance: [],
+    heldOut: null,
+    text: '# BUI-7: Crop to the common area\n\n## Requirements\n\n- REQ-CROP-1: crop shall keep the common area.\n',
+  });
+  const r = w.ship(w.primary, 'keel/BUI-7', 'keel/BUI-8');
+  assert.equal(r.status, 0, out(r));
+  assert.match(out(r), /keel\/BUI-7: no queued card; using the card keel run BUI-7 was gated with/);
+  assert.match(out(r), /keel\/BUI-8: no queued card and no keel run record; the card is derived from its commits, with no allowEdits/);
+  const [gate] = w.gates();
+  assert.match(gate.card, /^allowEdits: test\/old\.test\.js$/m, 'the train keeps the allowEdits the card was gated with');
+  assert.match(gate.card, /^size: M$/m);
+  assert.doesNotMatch(gate.card, /^paths:/m, 'keel/BUI-8 is derived and unscoped, so the train is unscoped');
+  assert.match(gate.card, /REQ-CROP-1: crop shall keep the common area/);
+
+  // A record that is not JSON is named, and the branch ships with a derived card, as with no record.
+  const bad = world();
+  const badState = join(bad.dir, 'keel-state');
+  bad.env.KEEL_STATE_DIR = badState;
+  bad.branch('keel/BUI-9', { 'c.txt': 'c\n' }, { msg: 'fix(BUI-9): c' });
+  const file = writeBuilt(badState, realpathSync(bad.primary), { id: 'BUI-9' });
+  writeFileSync(file, '{ not json');
+  const b = bad.ship(bad.primary, 'keel/BUI-9');
+  assert.equal(b.status, 0, out(b));
+  assert.match(out(b), new RegExp(`keel/BUI-9: cannot read the card record ${file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}: `));
+  assert.match(bad.gates()[0].card, /^kind: bug$/m);
 });
 
 // ---- from machine-setup test/ship-net-retry.test.js ----
