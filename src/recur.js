@@ -42,6 +42,15 @@ function classes(r) {
 }
 
 /**
+ * The cards one receipt counts for (REQ-LED-20): a train's member branches (REQ-GATE-97), so one branch that fails in
+ * many trains and bisect steps is one card; else its card id. A `members` that names no branch counts the card id.
+ */
+function cardsOf(r) {
+  const members = Array.isArray(r.members) ? r.members.filter((m) => typeof m === 'string' && m) : [];
+  return members.length ? members : [r.card];
+}
+
+/**
  * Failure classes that recur across gates (REQ-LED-20): in the last `days`, at least 3 failed gates of at least 2
  * cards, most cards first. `before` counts the same class in the `days` before, so a prevention shows as a fall.
  */
@@ -57,7 +66,7 @@ export function recurring(receipts, { days = RECUR_DAYS, now = new Date() } = {}
       const t = tally.get(cls) ?? { cls, gates: 0, cards: new Set(), before: 0 };
       if (recent) {
         t.gates++;
-        t.cards.add(r.card);
+        for (const c of cardsOf(r)) t.cards.add(c);
       } else t.before++;
       tally.set(cls, t);
     }

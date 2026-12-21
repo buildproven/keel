@@ -1474,6 +1474,22 @@ export function gate(opts) {
   }
 }
 
+/**
+ * The `- <branch>` lines of a card's `## Members` section, up to the next `## ` heading: the branches of a combined
+ * train card (REQ-SHIP-4), recorded in the receipt (REQ-GATE-97). A card with no such section has none.
+ */
+function trainMembers(text) {
+  const section = /^## Members[ \t]*\n([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(text ?? '')?.[1] ?? '';
+  return [
+    ...new Set(
+      section
+        .split('\n')
+        .map((l) => /^-\s+(\S+)\s*$/.exec(l.trim())?.[1])
+        .filter(Boolean),
+    ),
+  ];
+}
+
 /** The gate itself, run by `gate` with the parked worktree's lock held (REQ-CLEAN-7). */
 function gateHeld({
   repo,
@@ -1629,6 +1645,8 @@ function gateHeld({
     results,
     at: new Date().toISOString(),
   };
+  const members = trainMembers(card.text);
+  if (members.length) receipt.members = members; // REQ-GATE-97: `keel report --recur` counts these, not the train id
   receipt.waitMs = waitMs;
   receipt.timing = timingLine(results, waitMs); // REQ-GATE-45, REQ-GATE-47
   if (receiptDir) {
