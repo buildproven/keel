@@ -11,7 +11,7 @@ import { exec } from './git.js';
 import { stateDir } from './ledger.js';
 import { runLockHeld } from './run-lock.js';
 import { builtCardFile, readBuiltCard } from './run.js';
-import { add as shipAdd, unqueue as shipUnqueue } from './ship.js';
+import { builtCardText, add as shipAdd, unqueue as shipUnqueue } from './ship.js';
 import { UsageError } from './usage.js';
 
 const MIN = 60_000;
@@ -359,36 +359,10 @@ function shipReport(output) {
   return { merged: shipMerged(text), gone, unchanged, otherFailure };
 }
 
-const FIELDS = ['kind', 'size', 'paths', 'heldOut', 'allowEdits', 'acceptance'];
-// Every keel block goes, not only the first the parse read: a second one would become the first when ship reads the text.
-const KEEL_BLOCK = /```keel[ \t]*\n[\s\S]*?```[ \t]*\n?/g;
-const FIELD_LINE = new RegExp(`^[^\\S\\n]*(?:${FIELDS.join('|')}):.*(?:\\n|$)`, 'gm');
-const COMMIT_TYPE = { feature: 'feat', ui: 'feat', bug: 'fix', refactor: 'refactor', infra: 'ci', chore: 'chore' };
-/** A `paths`/`allowEdits` value ship reads back: a comma list, or a JSON array when an item holds a comma. */
-const fieldList = (items) => (items.some((p) => p.includes(',')) ? JSON.stringify(items) : items.join(', '));
+/** The card text `keel chain` queues for a built branch (REQ-CHAIN-22); ship reads the same record (REQ-SHIP-26). */
+export const queueCardText = builtCardText;
 
-/**
- * The card text `keel chain` queues for a built branch (REQ-CHAIN-22): the card's title, then its `kind`, `size`,
- * `paths` (new files keep ` (new)`), `allowEdits`, `acceptance` and `heldOut` as `keel run` gated them, then its text
- * without its own header lines or keel block, so no field is given twice and the text cannot undo the parse.
- */
-export function queueCardText(card) {
-  const paths = card.paths.map((p) => ((card.newPaths ?? []).includes(p) ? `${p} (new)` : p));
-  const header = [
-    `kind: ${card.kind}`,
-    `size: ${card.size}`,
-    ...(paths.length ? [`paths: ${fieldList(paths)}`] : []),
-    ...(card.allowEdits.length ? [`allowEdits: ${fieldList(card.allowEdits)}`] : []),
-    ...(card.acceptance?.length ? [`acceptance: ${card.acceptance.join(', ')}`] : []),
-    ...(card.heldOut ? [`heldOut: ${card.heldOut}`] : []),
-  ];
-  // Header lines are read only before the first `## ` (config.js parseCard); a body line that looks like one stays.
-  const text = (card.text ?? '').replace(KEEL_BLOCK, '');
-  const cut = text.search(/^## /m);
-  const [head, body] = cut === -1 ? [text, ''] : [text.slice(0, cut), text.slice(cut)];
-  const rest = `${head.replace(/^#\s+.*(?:\n|$)/m, '').replace(FIELD_LINE, '')}${body}`.trim();
-  return `# ${card.title}\n${header.join('\n')}\n${rest ? `\n${rest}\n` : ''}`;
-}
+const COMMIT_TYPE = { feature: 'feat', ui: 'feat', bug: 'fix', refactor: 'refactor', infra: 'ci', chore: 'chore' };
 
 /** The queued PR title (REQ-CHAIN-22): `<type>(<ID>): <issue title>`, the type from the card's kind. */
 function queueTitle(card) {
