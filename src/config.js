@@ -5,7 +5,7 @@ import { UsageError } from './usage.js';
 
 export const KINDS = ['bug', 'feature', 'refactor', 'ui', 'infra', 'chore'];
 const SIZES = ['S', 'M', 'L'];
-const FIELDS = ['kind', 'size', 'paths', 'heldOut', 'allowEdits', 'acceptance'];
+const FIELDS = ['kind', 'size', 'paths', 'heldOut', 'allowEdits', 'approvedEdits', 'acceptance'];
 const NAME = /^[A-Za-z0-9_-]+$/;
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 const table = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -421,6 +421,17 @@ function allowEditsList(where, v) {
   return items;
 }
 
+/**
+ * `approvedEdits`: the allowEdits paths another family approved (REQ-RUN-30), which the gate still proves (REQ-GATE-44).
+ * Each must be an allowEdits item, or the card would name a proof for a file it does not open (REQ-SHIP-32).
+ */
+function approvedEditsList(where, v, allowEdits) {
+  const items = pathList(where, 'approvedEdits', v);
+  const stray = items.find((p) => !allowEdits.includes(p));
+  if (stray) throw new CardError(`${where}: approvedEdits item ${JSON.stringify(stray)} is not in allowEdits; list it in allowEdits too`);
+  return items;
+}
+
 // The same fenced block `src/linear.js` reads from an issue description (REQ-LINEAR-12).
 const KEEL_BLOCK = /```keel[ \t]*\n([\s\S]*?)```[ \t]*\n?/;
 
@@ -474,6 +485,7 @@ export function parseCard(text, file) {
   const acceptance = list(fields.acceptance);
   for (const a of acceptance) if (!NAME.test(a)) throw new CardError(`${where}: acceptance name "${a}" must match [A-Za-z0-9_-]+`);
   const { paths, newPaths } = markedPaths(where, fields.paths);
+  const allowEdits = allowEditsList(where, fields.allowEdits);
   return {
     id,
     title,
@@ -481,7 +493,9 @@ export function parseCard(text, file) {
     size,
     paths,
     newPaths,
-    allowEdits: allowEditsList(where, fields.allowEdits),
+    allowEdits,
+    // Only a card that gives the field gets the key: the card hash keys saved held-out dirs and resumes (REQ-RUN-17).
+    ...(own(fields, 'approvedEdits') ? { approvedEdits: approvedEditsList(where, fields.approvedEdits, allowEdits) } : {}),
     acceptance,
     heldOut: fields.heldOut || null,
     text,
