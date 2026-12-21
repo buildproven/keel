@@ -22,12 +22,14 @@ export function readReceipts(dir) {
 /**
  * The failure classes of one receipt: `<stage> <rule>` per rule of each failed stage, `<stage>` for a command stage
  * that only exited non-zero, and a review with no reviewer split by why each was out. A test stage that passed only on
- * the REQ-GATE-80 re-run is `<stage> load-flaky-retried`, passed gate or not (REQ-REPORT-9).
+ * the REQ-GATE-80 re-run is `<stage> load-flaky-retried`, passed gate or not (REQ-REPORT-9); a stage that passed only on
+ * the REQ-GATE-18 retry is `<stage> flaky`, passed gate or not (REQ-REPORT-10).
  */
 function classes(r) {
   const out = new Set();
   for (const s of r.results) {
     if (s?.flakyRetry) out.add(`${s.name} load-flaky-retried`);
+    if (s?.pass && s.flaky) out.add(`${s.name} flaky`);
     if (!s || s.pass || r.pass) continue;
     const rules = (s.problems ?? []).map((p) => p?.rule).filter(Boolean);
     if (!rules.length) out.add(s.name);

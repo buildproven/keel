@@ -96,3 +96,31 @@ test('REQ-LED-20 keel report --recur reads the receipts in the state dir and ski
   assert.match(out, /Recurring failures \(last 14 days\)/);
   assert.match(out, /locked verification-file-changed: 3 gates, 3 cards/);
 });
+
+test('REQ-REPORT-10 a stage that passed only on the REQ-GATE-18 retry counts as <stage> flaky, in a passed gate or a failed one', () => {
+  const flaky = (card, at, gatePass = true) => ({
+    version: 3,
+    card,
+    head: head(),
+    pass: gatePass,
+    at,
+    results: [
+      { name: 'test', pass: true, problems: [], flaky: true, output: '✖ REQ-X a test that raced the clock' },
+      ...(gatePass ? [] : [{ name: 'review', pass: false, problems: [{ rule: 'review-finding' }] }]),
+    ],
+  });
+  const rows = [
+    flaky('A', daysAgo(1)),
+    flaky('B', daysAgo(2)),
+    flaky('C', daysAgo(3), false),
+    flaky('A', daysAgo(20)),
+    passed('D', daysAgo(1)),
+  ];
+  const out = recurring(rows, { days: 14, now: NOW });
+  assert.deepEqual(
+    out.filter((c) => c.cls === 'test flaky').map((c) => [c.cls, c.gates, c.cards, c.before]),
+    [['test flaky', 3, 3, 1]],
+  );
+  assert.ok(!out.some((c) => c.cls === 'test'), 'a stage that passed is never counted as failed');
+  assert.match(formatRecurring(out, 14), /^ {2}test flaky: 3 gates, 3 cards \(previous 14 days: 1\)$/m);
+});
