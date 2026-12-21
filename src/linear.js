@@ -1,5 +1,6 @@
 import { join } from 'node:path';
 import { parseCard } from './config.js';
+import { GLOB_CHAR } from './glob.js';
 import { appendJsonl, readJsonl, stateDir } from './ledger.js';
 
 export const pollLedgerFile = () => join(stateDir(), 'poll-ledger.jsonl');
@@ -33,8 +34,7 @@ const latestOutcomes = (repo) => new Map([...latestRows(repo)].map(([id, r]) => 
 /** The latest attempt row of issue `id` for this repo, or null (REQ-LINEAR-44 reads its missing paths). */
 export const latestPollRow = (repo, id) => latestRows(repo).get(id) ?? null;
 
-/** A `paths` item with a glob character names no one file (REQ-LINEAR-44). */
-export const GLOB_CHAR = /[*?[\]{}]/;
+export { GLOB_CHAR };
 
 /** The card's `paths` items that name one file exactly, without a leading `./` or trailing `/` (REQ-LINEAR-44). */
 const exactPath = (p) => p.replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
