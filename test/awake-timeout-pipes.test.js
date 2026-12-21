@@ -33,7 +33,10 @@ test('REQ-GATE-67 a hung worker whose child holds its output is a timeout, not a
 
 test('REQ-GATE-67 output over maxBuffer returns although a child of the command holds its output', () => {
   const start = Date.now();
-  const r = spawnAwake('/bin/sh', ['-c', 'head -c 100000 /dev/zero; sleep 8 & sleep 8'], { maxBuffer: 1024 }, 60_000);
+  // The leftover starts before the output, so no fork is in flight when the group is signalled: on macOS a process forked
+  // while its group gets SIGTERM can miss it and live to the SIGKILL 5 s later (REQ-GATE-82), which made this test
+  // take 5.0-5.2 s in 58 of 150 runs under load, and fail in 7 gates (2026-12-11 to 12-15).
+  const r = spawnAwake('/bin/sh', ['-c', 'sleep 8 & exec head -c 100000 /dev/zero'], { maxBuffer: 1024 }, 60_000);
   assert.equal(r.error?.code, 'ENOBUFS');
   assert.ok(elapsed(start) < 5000, `took ${elapsed(start)} ms`);
 });
