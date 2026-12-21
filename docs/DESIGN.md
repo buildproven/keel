@@ -755,7 +755,7 @@ this work. Cause: the games suite took 20–27 min of its 30 min test limit and 
 
 Design (each line becomes a §5 requirement in the card that builds it; IDs are planned, not yet defined):
 
-1. Scope from git only (planned REQ-GATE-103, -104, REQ-CFG-3). The gate picks the scope from the paths changed from the
+1. Scope from git only (planned REQ-GATE-103, -104, REQ-CFG-3; 101–102 are BUI-2691). The gate picks the scope from the paths changed from the
    merge base to head (REQ-GATE-40) and the base `keel.json` (`testScope`, `regressionTests`, `fullSuitePaths`,
    `fullSuiteOverFiles`). Card text can only widen it (`testScope: full`); it can never narrow it. `affected` = the
    changed test files on head, the base test files whose reference closure on base reaches a changed path (imports, or
@@ -771,7 +771,7 @@ Design (each line becomes a §5 requirement in the card that builds it; IDs are 
    changed paths than `fullSuiteOverFiles` (default 50, [no standard]: no source gives a number); the card asks; a ship
    train of 2 or more branches; no dependency information (a changed code file the preset cannot read, such as `.py`,
    or one that no test reaches or names). Docs (`*.md`, `*.txt`) that no test names need no test.
-3. Runner scope (planned REQ-GATE-97..100, BUI-2692). With `testScope: "runner"`, the gate runs `testCommand` and sets
+3. Runner scope (planned REQ-GATE-98..100 and -108, BUI-2692). With `testScope: "runner"`, the gate runs `testCommand` and sets
    `KEEL_CHANGED_PATHS`; the repo's runner (a locked file) picks its own scope, as games does by folder (BUI-2693). The
    variable is set only when no full trigger holds, so every trigger above also reaches the runner.
 4. Cadence (planned REQ-SUITE-1..4). `keel nightly --repo <dir>` runs the whole `testCommand` on a fresh checkout of
