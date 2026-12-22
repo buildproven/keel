@@ -12,6 +12,7 @@ import {
   notKeelReason,
   pendingFollowUps,
   pickIssue,
+  pollLedgerFile,
   recordPollAttempt,
   skippedIssueIds,
   textPrerequisites,
@@ -22,7 +23,7 @@ import { basename, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from './config.js';
 import { cardLease, describeConflicts } from './lease.js';
-import { readLedger, spentToday, stateDir } from './ledger.js';
+import { appendJsonl, readLedger, spentToday, stateDir } from './ledger.js';
 import { finishSelfMerges, recordSelfMerge } from './merge.js';
 import { REFINED_HEADING, refineIssue, refineReason } from './refine.js';
 import { networkFailure } from './network.js';
@@ -60,8 +61,11 @@ function passedComment({ tier, attempt, branch, pr, merge }) {
   return `keel: passed on tier ${tier}, attempt ${attempt}. Branch: \`${branch}\`.${prLine}\nMoved to review: check the diff, open or merge the PR (\`Closes <ID>\`), then this closes.`;
 }
 
+/** Where the run left its work: a run that freed its worktree and branch (REQ-RUN-41, -51) kept none. */
+const keptAt = (worktree) => (worktree ? `Worktree kept at ${worktree}.` : 'No worktree or branch kept.');
+
 function failedComment({ stopped, failure, worktree }) {
-  return `keel: stopped (${stopped}) after all attempts.\n\n${trim(failure) ?? '(no failure detail)'}\n\nWorktree kept at ${worktree}.`;
+  return `keel: stopped (${stopped}) after all attempts.\n\n${trim(failure) ?? '(no failure detail)'}\n\n${keptAt(worktree)}`;
 }
 
 /** REQ-LINEAR-51: the first failure line names the stage and the reserved tiers, so a long summary is cut after it. */
@@ -72,7 +76,7 @@ function reservedComment({ failure, worktree }) {
 }
 
 function blockedComment({ failure, worktree }) {
-  return `keel: the worker reported the card blocked, so no stronger model was tried (REQ-RUN-13).\n\n${trim(failure)}\n\nFix the card or the repo, then retry with \`keel poll --issue <ID>\`. Worktree kept at ${worktree}.`;
+  return `keel: the worker reported the card blocked, so no stronger model was tried (REQ-RUN-13).\n\n${trim(failure)}\n\nFix the card or the repo, then retry with \`keel poll --issue <ID>\`. ${keptAt(worktree)}`;
 }
 
 /** The comment that closes an issue proven already done (REQ-LINEAR-30): the worker's claim and the evidence that held. */
@@ -94,14 +98,51 @@ async function closeDone(client, id, comment) {
     await client
       .comment(
         id,
-        `keel: the evidence that this issue is already done held, but keel could not move it to Done (${e.message}), so it stays open. Close it by hand, or retry with \`keel poll --issue ${id}\`.`,
+        `keel: the evidence that this issue is already done held, but keel could not move it to Done (${e.message}), so it stays open. Close it by hand; the next poll, or \`keel poll --issue ${id}\`, tries only the move again.`,
       )
       .catch((c) => {
-        throw new Error(`${e.message}; the comment that says the issue stays open failed too: ${c.message}`, { cause: e });
+        throw Object.assign(new Error(`${e.message}; the comment that says the issue stays open failed too: ${c.message}`, { cause: e }), {
+          unclosed: true,
+        });
       });
-    throw e;
+    // The evidence held: a caller records that, so a later poll repeats only the move (REQ-LINEAR-30).
+    throw Object.assign(e, { unclosed: true });
   }
   await client.comment(id, comment);
+}
+
+/**
+ * The poll row of a proven-done issue whose move to Done failed (REQ-LINEAR-30): `reportFailed` with the error, marked
+ * `unclosed`, so no later poll builds it or pays for its refine turn again, and each one only moves it (`closeAgain`).
+ */
+function recordUnclosed(repo, issue, error, byHand) {
+  const row = { repo, issue, outcome: 'reportFailed', detail: error, at: new Date().toISOString(), unclosed: true };
+  appendJsonl(pollLedgerFile(), byHand ? { ...row, byHand: true } : row);
+}
+
+/** Whether issue `id`'s latest poll row is a proven-done issue left open by a failed move (REQ-LINEAR-30). */
+const leftUnclosed = (repo, id) => latestPollRow(repo, id)?.unclosed === true;
+
+/**
+ * Move an issue left open by a failed move to Done again (REQ-LINEAR-30), with no refine turn and no build: its
+ * evidence held on an earlier base, and base only moves forward. A move that fails again is logged and gives the poll
+ * result `closeFailed` (exit 1), with no second "stays open" comment; the row stays, so the next poll tries again.
+ */
+async function closeAgain({ repo, client, issue, log, byHand = false }) {
+  try {
+    await client.done(issue);
+  } catch (e) {
+    if (networkFailure(e)) throw e; // REQ-LINEAR-40
+    log(`${issue}: proven done, but still not moved to Done (${e.message})`);
+    return { outcome: 'closeFailed', issue, detail: e.message };
+  }
+  recordPollAttempt(repo, { issue, outcome: 'alreadyDone', detail: { movedAgain: true }, byHand });
+  log(`${issue}: proven done at an earlier poll; moved to Done`);
+  await client.comment(
+    issue,
+    'keel: moved to Done: the evidence that this issue is already done held at an earlier poll; only the move had failed.',
+  );
+  return { outcome: 'alreadyDone', issue };
 }
 
 /** The test globs that cover the repo's test files at `ref`, each adding files the earlier ones miss (REQ-LINEAR-22). */
@@ -220,9 +261,10 @@ function followUpText(source, f, config, repo, base, origin = null) {
   const dir = path?.includes('/') ? `${path.slice(0, path.lastIndexOf('/'))}/**` : path;
   const paths = path ? [dir, ...testPathsAt(repo, base, config).filter((g) => g !== dir), '**/*.md'] : [];
   // A follow-up proves its fix with a new test, so it may change what every test-adding card changed (REQ-LINEAR-43).
-  const companions = paths.length ? testCompanionsAt(repo, base, config).filter((p) => !matchesAny(p, paths)) : [];
-  paths.push(...companions);
-  const allowEdits = [locked, ...companions.filter((p) => locksAny(p, config.verificationPaths))].filter(Boolean);
+  // A companion a glob in `paths` already covers adds no path, but a locked one still needs its allowEdits entry.
+  const companions = paths.length ? testCompanionsAt(repo, base, config) : [];
+  paths.push(...companions.filter((p) => !matchesAny(p, paths)));
+  const allowEdits = [...new Set([locked, ...companions.filter((p) => locksAny(p, config.verificationPaths))].filter(Boolean))];
   const block = [
     `kind: ${f.kind}`,
     'size: S',
@@ -243,7 +285,8 @@ function followUpText(source, f, config, repo, base, origin = null) {
   );
 }
 
-// A `path:line` citation in a finding (REQ-LINEAR-27): a path with a `/` or `.`, not inside a longer token, and a line
+// A `path:line` citation in a finding (REQ-LINEAR-27): a path with a `/` or `.` (or a file of the cited commit, which
+// `citation` reads back from before the token), not inside a longer token, and a line
 // number no letter or digit follows (a closing `_` of Markdown emphasis may).
 const CITE = /(?<![\w./@-])((?:[\w@.-]+\/)*[\w@-][\w@.-]*):(\d+)(?![\dA-Za-z])/g;
 const CITE_SPAN = 300; // how many characters before `:line`, on its line, a cited path may span
@@ -257,14 +300,17 @@ const CITE_SPAN = 300; // how many characters before `:line`, on its line, a cit
 function citation(f, files = new Set()) {
   for (const text of [f.detail, f.title])
     for (const m of (text ?? '').matchAll(CITE)) {
-      if (!/[./]/.test(m[1]) || m[1].endsWith('.')) continue;
       const end = m.index + m[1].length;
-      let path = m[1];
+      let path = null;
       for (let i = Math.max(text.lastIndexOf('\n', end) + 1, end - CITE_SPAN); i < end; i++)
         if (files.has(text.slice(i, end))) {
           path = text.slice(i, end);
           break;
         }
+      // A file of the commit is the path whatever its last word looks like (`scripts/quality gate:3`); with none, only a
+      // token with a `/` or `.` reads as one.
+      if (!path && (!/[./]/.test(m[1]) || m[1].endsWith('.'))) continue;
+      path ??= m[1];
       // `keel src/gate.js:95` names Keel as the repo the path is in (REQ-LINEAR-48).
       return { path, line: Number(m[2]), named: KEEL_NAMED.test(text.slice(0, end - path.length)) };
     }
@@ -392,7 +438,12 @@ function keelRoute(f, atBase, repo, project, home) {
   if (c.named) return h;
   if (!h.files.has(c.path)) return null;
   const commit = f.found?.commit;
-  return commit && exec('git', ['cat-file', '-e', `${commit}:${c.path}`], repo).status === 0 ? null : h;
+  if (commit && exec('git', ['cat-file', '-e', `${commit}:${c.path}`], repo).status === 0) return null;
+  // A path that any branch or remote-tracking ref of the built repo has touched is the repo's own, as one an unmerged
+  // branch adds: only a path the built repo never had is Keel's.
+  const touched = exec('git', ['log', '-1', '--format=%H', '--branches', '--remotes', '--', c.path], repo);
+  if (touched.status !== 0) throw new Error(`git log -- ${c.path} failed: ${touched.stderr.trim()}`);
+  return touched.stdout.trim() ? null : h;
 }
 
 /** Linear's answer to a comment on an archived (or deleted) issue (REQ-LINEAR-49). */
@@ -503,11 +554,15 @@ async function fileFollowUps({ repo, project, config, client, log, base = 'HEAD'
     for (const f of pending) {
       // A finding on Keel's own code is filed in Keel's project, deduped there, and never appended to a card of this
       // project (REQ-LINEAR-48).
+      // Keel's home and its project are read for this item: an error there (a keel.json that does not load, a project
+      // Linear cannot list) charges the item a try, so it leaves the queue after FILE_TRIES (REQ-LINEAR-22, -48).
+      current = f;
       const route = routeOf(f);
       if (route?.why) log(`follow-up "${f.title}" cites Keel's own code, but ${route.why}; filing it in ${project}`);
       const home = route && !route.why ? route : null;
       const dest = destOf(f);
       const { known, texts } = await seenIn(dest);
+      current = null;
       if (known.has(titleKey(f.title)) || texts.some((t) => t.includes(titleKey(f.title)))) {
         recordPollAttempt(repo, { issue: f.source, outcome: 'dup', detail: { source: f.source, title: f.title } });
         continue;
@@ -762,7 +817,7 @@ const refineHead = (r) => `keel: refine turn (tier ${r.tier})`;
  * The refine step before a build (REQ-LINEAR-32, -33): returns `{ issue }` to build (refined or as written), or
  * `{ outcome }` when this pass builds nothing (split, needs a human, proven done). `refineFn` runs the turn; null skips it.
  */
-async function refineStep({ repo, base, config, client, issue, project, log, refineFn, reserved }) {
+async function refineStep({ repo, base, config, client, issue, project, log, refineFn, reserved, byHand = false }) {
   if (!refineFn || !config.refineIssues) return { issue };
   const why = refineReason(issue);
   if (!why) return { issue };
@@ -787,11 +842,17 @@ async function refineStep({ repo, base, config, client, issue, project, log, ref
   if (p.kind === 'done') {
     const done = verifyDone({ repo, base, config, reason: `already satisfied: ${p.evidence}` });
     if (done.ok) {
-      await closeDone(
-        client,
-        issue.id,
-        `${refineHead(r)}: already done, closed without a build. Evidence: ${done.evidence.join('; ')}; checks green on base ${done.baseSha.slice(0, 12)}: ${done.checks.join(', ') || '(none configured)'}.`,
-      );
+      try {
+        await closeDone(
+          client,
+          issue.id,
+          `${refineHead(r)}: already done, closed without a build. Evidence: ${done.evidence.join('; ')}; checks green on base ${done.baseSha.slice(0, 12)}: ${done.checks.join(', ') || '(none configured)'}.`,
+        );
+      } catch (e) {
+        // The paid turn proved it done: recorded before the error goes on, so no later poll pays for it again (REQ-LINEAR-33).
+        if (e.unclosed) recordUnclosed(repo, issue.id, e.message, byHand);
+        throw e;
+      }
       return { outcome: { outcome: 'alreadyDone', issue: issue.id } };
     }
     await client.comment(
@@ -821,7 +882,7 @@ async function refineStep({ repo, base, config, client, issue, project, log, ref
       // Recorded before the error goes on, so the next poll does not split the issue again (REQ-LINEAR-33). With no
       // child filed for lack of network, nothing happened: the next poll refines the issue again (REQ-LINEAR-40).
       if (children.length || !networkFailure(e))
-        recordPollAttempt(repo, { issue: issue.id, outcome: 'split', detail: { children, error: e.message } });
+        recordPollAttempt(repo, { issue: issue.id, outcome: 'split', detail: { children, error: e.message }, byHand });
       throw e;
     }
     return { outcome: { outcome: 'split', issue: issue.id, children, detail: { children } } };
@@ -866,8 +927,9 @@ async function deferMissing({ repo, base, client, issue, card, log }) {
  * One issue → (refine) → card → run → report cycle (REQ-LINEAR-4, -5, -32). `runFn` defaults to `run` from run.js and
  * `refineFn` to the refine turn; tests inject fakes so no live worker or gate runs.
  */
-async function runOne({ repo, base, pr, merge, log, config, client, issue: picked, project, runFn, refineFn, reserved }) {
-  const step = await refineStep({ repo, base, config, client, issue: picked, project, log, refineFn, reserved });
+async function runOne({ repo, base, pr, merge, log, config, client, issue: picked, project, runFn, refineFn, reserved, byHand = false }) {
+  // `byHand` (an `--issue` run, REQ-LINEAR-14) goes on every row this cycle records, also one written before an error.
+  const step = await refineStep({ repo, base, config, client, issue: picked, project, log, refineFn, reserved, byHand });
   if (step.outcome) return step.outcome;
   const { issue } = step;
   const card = cardFromIssue(issue);
@@ -885,7 +947,9 @@ async function runOne({ repo, base, pr, merge, log, config, client, issue: picke
     // The build ran and was paid for: record it, then fail visibly, so the next poll does not build it again
     // (REQ-LINEAR-6). A transient stop stays retryable (REQ-LINEAR-19).
     const outcome = DEFERRED_STOPS.has(result.stopped) ? 'deferred' : 'reportFailed';
-    recordPollAttempt(repo, { issue: issue.id, outcome, detail: e.message });
+    // A proven-done issue whose move to Done failed is marked, so later polls only move it again (REQ-LINEAR-30).
+    if (outcome === 'reportFailed' && e.unclosed) recordUnclosed(repo, issue.id, e.message, byHand);
+    else recordPollAttempt(repo, { issue: issue.id, outcome, detail: e.message, byHand });
     const down = networkFailure(e);
     // Linear never heard of this build, and the issue state is unchanged: say which issue, so a human reports it (REQ-LINEAR-40).
     if (down)
@@ -908,7 +972,7 @@ async function reportRun({ repo, base, config, client, issue, result, log }) {
     await client.comment(
       issue.id,
       noted(
-        `keel: this issue was closed while keel ran, so its state is unchanged. Keel's ${result.pass ? 'passing' : 'unfinished'} branch \`${result.branch}\` is not needed; remove it with \`keel clean\`.`,
+        `keel: this issue was closed while keel ran, so its state is unchanged. ${result.worktree ? `Keel's ${result.pass ? 'passing' : 'unfinished'} branch \`${result.branch}\` is not needed; remove it with \`keel clean\`.` : 'Keel kept no worktree or branch for it.'}`,
       ),
     );
     return { outcome: 'closedMeanwhile', issue: issue.id, result };
@@ -1026,13 +1090,15 @@ async function pollOne({ repo, project, client, config, base, pr, merge, log, ru
     log(`${only} is not an open, eligible issue in ${project}; nothing to run`);
     return [{ outcome: 'none' }];
   }
+  // Proven done at an earlier poll, only its move to Done failed: move it again; nothing is refined or built (REQ-LINEAR-30).
+  if (leftUnclosed(repo, issue.id)) return [await closeAgain({ repo, client, issue: issue.id, log, byHand: true })];
   const held = cardLease(repo, base, cardFromIssue(issue), log);
   if (held.length) {
     // An open branch changes the same files: building now would conflict with it (REQ-LEASE-3). Not an attempt.
     log(`${issue.id} waits for path lease: ${describeConflicts(held)}`);
     return [{ outcome: 'leased', issue: issue.id }];
   }
-  const outcome = await runOne({ repo, base, pr, merge, log, config, client, issue, project, runFn, refineFn, reserved });
+  const outcome = await runOne({ repo, base, pr, merge, log, config, client, issue, project, runFn, refineFn, reserved, byHand: true });
   // A refined card whose paths an open branch holds is not an attempt (REQ-LEASE-3).
   if (outcome.outcome === 'leased') return [outcome];
   // The outcome keeps its own detail (a NEEDS_HUMAN question, SPLIT child IDs, REQ-LINEAR-33); byHand marks the run.
@@ -1133,6 +1199,7 @@ export async function poll({
   const prereqStates = new Map(); // prerequisite states read this poll (REQ-LINEAR-26)
   const deferredNow = new Set(); // issues this poll deferred (REQ-LINEAR-19)
   const leasedNow = new Set(); // issues whose paths an open branch holds (REQ-LEASE-3)
+  const movedNow = new Set(); // proven-done issues this poll tried to move to Done again (REQ-LINEAR-30)
   // Self-merges whose checks were pending at an earlier poll go first; none waits on CI here (REQ-MERGE-2).
   if (merge) results.push(...(await finishSelfMerges({ repo, config, client, log })));
   results.push(...filingFailed(await fileFollowUps({ repo, project, config, client, log, base, capacityFn, keelRoot }))); // what an earlier poll could not file
@@ -1172,6 +1239,12 @@ export async function poll({
       break;
     }
     const issues = await withTextPrerequisites(await client.listIssues(project), { client, log, states: prereqStates });
+    // Open issues proven done whose move to Done failed are moved again, once a poll, without a build (REQ-LINEAR-30).
+    for (const i of issues)
+      if (!movedNow.has(i.id) && leftUnclosed(repo, i.id)) {
+        movedNow.add(i.id);
+        results.push(await closeAgain({ repo, client, issue: i.id, log }));
+      }
     const attempted = attemptedIssueIds(repo);
     // A notKeel issue that no longer reads as human work, as when a keel block was added, is picked again (REQ-LINEAR-25).
     const triaged = notKeelIssueIds(repo);

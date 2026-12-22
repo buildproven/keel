@@ -1,6 +1,17 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import {
+  appendFileSync,
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { builderText, linkedDirs } from './config.js';
 import { changedFiles, exec, git, isDirty, revParse, withTempWorktree } from './git.js';
 import {
@@ -414,7 +425,7 @@ const HELD_OUT_REPLACED =
  * (REQ-RUN-46a). On DEFECT, author new ones into `heldDir` (REQ-RUN-17), kept only when they fail on base. With no
  * judge, the row records why (REQ-RUN-46b). Returns true when the run goes on with the new set; false escalates.
  */
-function checkHeldOut({ repo, card, hash, config, t, baseSha, runId, heldDir, wt, head, output, reserved, row, log }) {
+function checkHeldOut({ repo, card, hash, config, t, baseSha, runId, heldDir, named, wt, head, output, reserved, row, log }) {
   const files = listFiles(card.heldOut).map((path) => ({ path, text: readFileSync(join(card.heldOut, path), 'utf8') }));
   const { answer, why, ...spent } = judgeHeldOut({ config, builder: t, card, files, output, cwd: wt, head, reserved });
   Object.assign(row, { reviewCost: spent.cost, reviewUsage: spent.usage, reviewUnpriced: Boolean(spent.unpriced) }); // REQ-LED-13
@@ -432,11 +443,33 @@ function checkHeldOut({ repo, card, hash, config, t, baseSha, runId, heldDir, wt
   }
   row.heldOutDefect = verdict;
   log(`held-out tests defective per ${answer.by}: ${answer.reason}`);
+  // Re-authoring empties Keel's per-card dir; a dir the card names is never replaced, so one that is or holds Keel's
+  // per-card dir (or sits in it) keeps the old tests (REQ-RUN-46).
+  if (named && overlaps(named, heldDir)) {
+    row.heldOutDefect = { ...verdict, replaced: false };
+    log(`held-out re-author skipped: the card names ${named}, which overlaps Keel's own held-out dir ${heldDir}; escalating`);
+    return false;
+  }
   const error = authorHeldOut({ repo, card, hash, config, baseSha, runId, heldDir, log, defect: answer.reason });
   if (!error) return true;
   row.heldOutDefect = { ...verdict, replaced: false };
   log(`held-out re-author failed, so the old tests stay; escalating:\n${error.failure}`);
   return false;
+}
+
+/** Whether two paths are the same dir or one holds the other, read through symlinks (from the nearest existing dir). */
+function overlaps(a, b) {
+  const real = (p) => {
+    const rest = [];
+    let dir = resolve(p);
+    while (!existsSync(dir)) {
+      rest.unshift(basename(dir));
+      dir = dirname(dir);
+    }
+    return join(realpathSync(dir), ...rest);
+  };
+  const [x, y] = [real(a), real(b)];
+  return x === y || x.startsWith(`${y}${sep}`) || y.startsWith(`${x}${sep}`);
 }
 
 function excludeShared(repo, dirs) {
@@ -703,7 +736,8 @@ const runSpent = (runId) =>
     .reduce((n, r) => n + (typeof r.cost === 'number' ? r.cost : 0) + (typeof r.reviewCost === 'number' ? r.reviewCost : 0), 0);
 
 const FIX_KINDS = ['bug', 'feature'];
-const DISMISS = /^KEEL_DISMISS\s+(\S+):(\d+)\s+(.+)$/gm;
+// The path runs to the first `:<line> ` after it, so a path with spaces (`docs/quality gate.md:3`) keeps them (REQ-RUN-38).
+const DISMISS = /^KEEL_DISMISS\s+(.+?):(\d+)\s+(.+)$/gm;
 
 /** The text of the corrective turn on review notes (REQ-RUN-36). */
 export const fixFindingsText = (notes) =>
@@ -797,6 +831,9 @@ function fixFindings({ wt, card, config, t, attempt, branch, baseSha, receipt, n
   }
   return { receipt: accepted, cost: out.cost ?? null };
 }
+
+/** Gate stages a cross-family model judges: an outage of either says nothing about the build (REQ-GATE-21, -44). */
+const JUDGED_BY_MODEL = new Set(['review', 'test-edits']);
 
 const MAX_NETWORK_RETRIES = 2; // A stronger model fixes nothing about a dropped connection; retry the same tier this many times first.
 
@@ -911,7 +948,12 @@ export function run({ repo, card, config, base = 'HEAD', pr = false, merge = fal
     const result = runLocked({ repo, card, config, base, baseSha, baseBranch, branch, wt, pr: pr || merge, merge, reserved, log });
     // A sign-in or quota stop leaves no worker output to inspect, only a worktree that would block the next run (REQ-RUN-51).
     // Every other stop keeps its worktree for inspection (REQ-RUN-5, -13, -24, -45); the next run frees a clean one.
-    if (FREED_STOPS.has(result.stopped) && !result.pendingReview && result.worktree && holdsNoWork({ repo, wt, branch, baseSha })) {
+    if (
+      FREED_STOPS.has(result.stopped) &&
+      !result.pendingReview &&
+      result.worktree &&
+      holdsNoWork({ repo, card, config, wt, branch, baseSha })
+    ) {
       removeParkedWorktree({ repo, path: wt, branch });
       log(`removed empty worktree ${wt}: the run stopped before any change`);
       return { ...result, worktree: null };
@@ -962,16 +1004,58 @@ function keptHead({ repo, card, config, baseSha, branch, wt }) {
 }
 
 /**
- * Whether an earlier run of this card kept the worktree and it holds only Keel's own work (REQ-RUN-48): on its own
- * branch, clean, and every commit that no other branch outside keel/* or remote holds is a `keel attempt <n> leftovers`
- * commit (REQ-RUN-44). A pending-review head or worktree with any other work stays for a human.
+ * Whether an earlier run of this card kept the worktree (or only its branch) and it holds only Keel's own work
+ * (REQ-RUN-48): on its own branch, clean, with no ignored file a person put there since, and every commit that no other
+ * branch outside keel/* or remote holds is a `keel attempt <n> leftovers` commit (REQ-RUN-44) or held by a head Keel
+ * gated for the card. A pending-review head or worktree with any other work stays for a human.
  */
-function replaceableKept({ repo, card, branch, wt }) {
-  const rows = readLedger().filter((r) => r.card === card.id && r.repo === resolve(repo) && !r.poll);
+function replaceableKept({ repo, card, config, branch, wt }) {
+  const rows = cardRows(repo, card);
   const lastBuild = rows.findLast((r) => !r.role);
   // A held-out-author or other role row is enough evidence of the earlier run, but must not hide a pending-review build.
-  if (!rows.length || lastBuild?.pendingReview || !onBranch(wt, branch) || isDirty(wt)) return false;
-  return onlyCommits(repo, `refs/heads/${branch}`).every((c) => isLeftoversCommit(card.id, c));
+  if (lastBuild?.pendingReview) return false;
+  if (existsSync(wt) && (!onBranch(wt, branch) || isDirty(wt) || placedLater(wt, rows, config).length)) return false;
+  const commits = onlyCommits(repo, `refs/heads/${branch}`);
+  // A leftovers commit is Keel's own evidence too: a run killed after it and before its ledger row wrote none.
+  if (!rows.length && !commits.some((c) => isLeftoversCommit(card.id, c))) return false;
+  // A worker that committed itself made a commit that a head Keel gated for this card holds.
+  const heads = [...new Set(rows.map((r) => r.head).filter(Boolean))];
+  const gated = (c) => heads.some((h) => exec('git', ['merge-base', '--is-ancestor', c.hash, h], repo).status === 0);
+  return commits.every((c) => isLeftoversCommit(card.id, c) || gated(c));
+}
+
+/** This card's ledger rows in this repo (poll rows aside), oldest first. */
+const cardRows = (repo, card) => readLedger().filter((r) => r.card === card.id && r.repo === resolve(repo) && !r.poll);
+
+/**
+ * Ignored files in a kept worktree changed after Keel's last ledger row for the card (REQ-RUN-48): a person put them
+ * there, `git status` does not show them, and `git worktree remove --force` would delete them. Keel's own links to the
+ * shared dirs (REQ-GATE-49) are not theirs. With no row, every other ignored file counts.
+ */
+function placedLater(wt, rows, config) {
+  const since = Math.max(...rows.map((r) => Date.parse(r.at)).filter(Number.isFinite));
+  const shared = new Set(config.shareDirs.map((d) => d.replace(/\/+$/, '')));
+  return git(['ls-files', '-z', '--others', '--ignored', '--exclude-standard'], wt)
+    .split('\0')
+    .filter((p) => p && !shared.has(p.replace(/\/+$/, '')) && lstatSync(join(wt, p)).mtimeMs > since);
+}
+
+/**
+ * A kept `keel/<card id>` branch whose worktree is gone, as after a manual `git worktree remove` (REQ-RUN-48): deleted
+ * when it holds only Keel's work or nothing beyond the base, so `git worktree add -b` can make it again; any other
+ * work stops the run with the branch named.
+ */
+function freeOrphanBranch({ repo, card, config, branch, wt, baseSha, log }) {
+  const tip = exec('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], repo).stdout.trim();
+  if (!tip || existsSync(wt)) return;
+  git(['worktree', 'prune'], repo); // the removed worktree's registration, so the branch counts as checked out nowhere
+  const empty = exec('git', ['merge-base', '--is-ancestor', tip, baseSha], repo).status === 0;
+  if (!empty && !replaceableKept({ repo, card, config, branch, wt }))
+    throw new Error(
+      `branch ${branch} exists without its worktree and holds work Keel did not make — inspect it, then: git branch -D ${branch}`,
+    );
+  git(['branch', '-D', branch], repo);
+  log(`deleted branch ${branch} of an earlier run; its worktree ${wt} was removed`);
 }
 
 /** Stops that happen before the worker produced anything (REQ-RUN-51). */
@@ -981,14 +1065,16 @@ const FREED_STOPS = new Set(['auth', 'quota']);
  * Whether the card's worktree holds no work (REQ-RUN-51): its HEAD is its own `keel/<card id>` branch, it has no
  * uncommitted change and no untracked file, and the branch has no commit that `baseSha` lacks.
  */
-function holdsNoWork({ repo, wt, branch, baseSha }) {
+function holdsNoWork({ repo, card, config, wt, branch, baseSha }) {
   if (!existsSync(wt) || !onBranch(wt, branch) || isDirty(wt)) return false;
+  if (placedLater(wt, cardRows(repo, card), config).length) return false; // a person's ignored files (REQ-RUN-48)
   const tip = exec('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], repo).stdout.trim();
   return tip !== '' && exec('git', ['merge-base', '--is-ancestor', tip, baseSha], repo).status === 0;
 }
 
 function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, merge, reserved, log }) {
   const hash = cardHash(card);
+  const named = card.heldOut; // the held-out dir the card names itself, before Keel authors one (REQ-RUN-46)
   let kept = keptHead({ repo, card, config, baseSha, branch, wt });
   if (kept?.stale) {
     // Built on an old base, for an older card or ladder, or moved off: its verdict would not hold now (REQ-RUN-25).
@@ -1016,16 +1102,17 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
   if (kept) log(`gating the kept head ${kept.row.head} again; it waited for review (tier ${kept.row.tier})`);
   else {
     // A stopped run's kept worktree must not stop a safe retry of the same card (REQ-RUN-48).
-    if (existsSync(wt) && replaceableKept({ repo, card, branch, wt })) {
+    if (existsSync(wt) && replaceableKept({ repo, card, config, branch, wt })) {
       removeParkedWorktree({ repo, path: wt, branch });
       log(`removed kept worktree ${wt} of an earlier blocked run`);
     }
     // A clean worktree with no commit of its own, left by a run that stopped before any change, holds nothing (REQ-RUN-51).
-    if (existsSync(wt) && holdsNoWork({ repo, wt, branch, baseSha })) {
+    if (existsSync(wt) && holdsNoWork({ repo, card, config, wt, branch, baseSha })) {
       removeParkedWorktree({ repo, path: wt, branch });
       log(`removed empty worktree ${wt} of an earlier stopped run`);
     }
     if (existsSync(wt)) throw new Error(`worktree exists: ${wt} — inspect it, then: git worktree remove --force ${wt}`);
+    freeOrphanBranch({ repo, card, config, branch, wt, baseSha, log });
     git(['worktree', 'add', '--quiet', '-b', branch, wt, baseSha], repo);
   }
   excludeShared(repo, linkedDirs(config));
@@ -1077,7 +1164,9 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
   let runCost = 0; // null once any attempt is unpriced (REQ-RUN-16)
   const followUps = []; // found work across all attempts (REQ-RUN-26, -27)
   const approvedEdits = []; // allowEdits the other family approved (REQ-RUN-30)
-  let session = null; // the last CLI session and its tier, continued when the next call is the same CLI (REQ-RUN-33)
+  // The last CLI session and its tier, continued when the next call is the same CLI (REQ-RUN-33). A resumed run starts
+  // from the session that built the kept head, so a failed re-gate goes on in it on the same CLI (REQ-RUN-25).
+  let session = kept?.row.session && config.tiers[kept.row.tier] ? { tier: config.tiers[kept.row.tier], id: kept.row.session } : null;
   let heldOutFailed = null; // the held-out tests the last attempt failed on head (REQ-RUN-46)
   let heldOutChecked = false; // one defect check per held-out set (REQ-RUN-46)
   for (let attempt = 1; attempt <= config.maxAttempts; attempt++) {
@@ -1122,7 +1211,11 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
     try {
       // The first attempt of a resumed run gates the kept head instead of building (REQ-RUN-25).
       w = kept ? { status: 'ok', usage: null, cost: 0, durationMs: 0, output: '' } : turn(failure);
-      if (kept) row.resumed = true;
+      if (kept) {
+        row.resumed = true;
+        // The kept head's session stays on its row, so a run that waits for review again still resumes it (REQ-RUN-33).
+        if (session) row.session = session.id;
+      }
       kept = null;
       blocked = takeBlockedReason(wt);
       addFollowUps(followUps, takeFollowUps(wt));
@@ -1197,7 +1290,9 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
         }
         Object.assign(row, { gatePass: Boolean(receipt?.pass), gateMs: Date.now() - gateStart, head: receipt?.head ?? null });
         // Every stage passed but the reviewer was unavailable: keep this head for the next run (REQ-RUN-24).
-        if (receipt?.results.every((r) => r.pass || (r.name === 'review' && r.problems.every((p) => p.rule === 'review-unavailable'))))
+        if (
+          receipt?.results.every((r) => r.pass || (JUDGED_BY_MODEL.has(r.name) && r.problems.every((p) => p.rule === 'review-unavailable')))
+        )
           row.pendingReview = !receipt.pass;
         Object.assign(row, reviewSpend(receipt?.results ?? []));
         const flaky = (receipt?.results ?? []).filter((r) => r.flaky).map((r) => r.name);
@@ -1222,6 +1317,7 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
           baseSha,
           runId,
           heldDir,
+          named,
           wt,
           head: receipt.head,
           output,
@@ -1243,7 +1339,10 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
       return { pass: false, stopped: 'blocked', branch, worktree: wt, failure: w.output, followUps, approvedEdits };
     if (w.status === 'auth') return { pass: false, stopped: 'auth', branch, worktree: wt, failure: w.output, followUps };
     // A reviewer outage is not the builder's fault: stop rather than escalate (REQ-GATE-21).
-    const unavailable = receipt?.results.find((r) => r.name === 'review' && r.problems.some((p) => p.rule === 'review-unavailable'));
+    // The test-edit approver (REQ-GATE-44) is a reviewer too: its outage stops the run like the review's (REQ-CLI-10).
+    const unavailable = receipt?.results.find(
+      (r) => JUDGED_BY_MODEL.has(r.name) && r.problems.some((p) => p.rule === 'review-unavailable'),
+    );
     if (unavailable)
       return {
         pass: false,
@@ -1251,7 +1350,7 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
         pendingReview: Boolean(row.pendingReview),
         branch,
         worktree: wt,
-        failure: unavailable.output ?? '',
+        failure: unavailable.output ?? unavailable.problems.find((p) => p.why)?.why ?? '',
         followUps,
       };
     if (configFailure) return { pass: false, stopped: 'config', branch, worktree: wt, failure: configFailure, followUps, approvedEdits };
@@ -1262,8 +1361,10 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
         config.fixLowFindings &&
         FIX_KINDS.includes(card.kind) &&
         lowNotes.length &&
-        // Only a continued session is cheap: a fresh one would explore the repo again (REQ-RUN-33).
+        // Only a continued session is cheap: a fresh one would explore the repo again (REQ-RUN-33). A kept head gated
+        // without a call has no turn, even with the session that built it (REQ-RUN-36).
         session &&
+        !row.resumed &&
         sameCli(session.tier, t) &&
         (config.cardBudgetUsd === null || runSpent(runId) < config.cardBudgetUsd)
       ) {
