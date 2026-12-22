@@ -1,4 +1,5 @@
 {
+  "install": "npm ci",
   "checks": {
     "lint": "npm run lint",
     "format": "npm run format:check",
