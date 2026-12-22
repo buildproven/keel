@@ -1,20 +1,24 @@
 # Dependabot auto-merge (machine-setup REQ-DEPS-4). Copy this file unchanged to .github/workflows/.
 # It turns on GitHub auto-merge (squash) for a Dependabot PR whose update type is patch or minor;
 # branch protection and required CI then decide when it merges. Majors stay open for a card.
-# pull_request_target gives the write token auto-merge needs. It never checks out or runs PR code,
-# so the token never meets dependency code. The runner image has curl and jq, not gh.
+# It runs on pull_request: GitHub gives a Dependabot PR's run a read-only token that the job's permissions key raises
+# to the write auto-merge needs. pull_request_target is blocked in public repos since 2026-12-02 (startup_failure).
+# It never checks out or runs PR code, so the token never meets dependency code. The runner image has curl and jq, not gh.
 name: Dependabot auto-merge
 
-on: pull_request_target
+on: pull_request
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
   auto-merge:
     if: github.event.pull_request.user.login == 'dependabot[bot]'
     timeout-minutes: 5
+    # Only this job writes: auto-merge needs contents and pull-requests write.
+    permissions:
+      contents: write
+      pull-requests: write
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     steps:
       - name: Dependabot metadata
