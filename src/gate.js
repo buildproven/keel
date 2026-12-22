@@ -1023,19 +1023,35 @@ function baseGreenFile({ repo, base, config, cacheDir }) {
 
 // A failure word or mark, or a `path:<line>` location (a stack frame, a pytest or go error line), on a line naming a file.
 const FAILURE_MARK = /\b(?:FAIL(?:ED)?|failed|Error|not ok)\b|[✗✕×✖]/;
+// The first line of a runner console block (REQ-GATE-101): vitest prints a test's console output as
+// `stdout | <file> > <test>` or `stderr | <file> > <test>`, then the output, up to a blank line.
+const CONSOLE_BLOCK = /^(?:stdout|stderr) \| \S/;
+// A failure mark that outweighs a whole-file pass line (REQ-GATE-102).
+const FILE_FAIL_MARK = /\bFAIL\b|×/;
 /**
  * Whether runner output shows `path` failing (REQ-GATE-52): a line names it with a failure mark or a location. A line
- * that only names it (a runner listing each file it runs, `✓ test/x.test.js`) does not count, nor a mark in the path itself.
+ * that only names it (a runner listing each file it runs, `✓ test/x.test.js`) does not count, nor a mark in the path itself,
+ * nor a line in a console block, the output a passing test logs (REQ-GATE-101). A file marked as passed as a whole
+ * (`✓ <path> (<n> tests)`) that no `FAIL` or `×` line names does not fail (REQ-GATE-102), though a stack frame names it.
  */
-const failsIn = (out, path, dir) =>
-  out
-    .split('\n')
-    .some(
-      (line) =>
-        line.includes(path) &&
-        namesPath(line, path, dir) &&
-        (FAILURE_MARK.test(line.replaceAll(path, '')) || new RegExp(`${escapeRe(path)}:\\d`).test(line)),
-    );
+function failsIn(out, path, dir) {
+  const passLine = new RegExp(`^✓ +(?:${escapeRe(`${dir}/`)}|${escapeRe(`${realpathSync(dir)}/`)})?${escapeRe(path)} \\(\\d+ tests?\\b`);
+  const location = new RegExp(`${escapeRe(path)}:\\d`);
+  let block = false;
+  let failed = false;
+  let passed = false;
+  let marked = false;
+  for (const line of out.split('\n')) {
+    const plain = line.replace(ANSI, '').trim();
+    if (!plain) block = false;
+    else if (CONSOLE_BLOCK.test(plain)) block = true;
+    if (block || !plain.includes(path)) continue;
+    passed ||= passLine.test(plain);
+    marked ||= namesPath(plain, path, dir) && FILE_FAIL_MARK.test(plain.replaceAll(path, ''));
+    failed ||= line.includes(path) && namesPath(line, path, dir) && (FAILURE_MARK.test(line.replaceAll(path, '')) || location.test(line));
+  }
+  return failed && (!passed || marked);
+}
 
 /**
  * A red base baseline (REQ-GATE-52). It passes the red proof as `base-red-fixed` only when every failing file is a proof
