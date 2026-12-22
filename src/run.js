@@ -543,7 +543,13 @@ const onBranch = (wt, branch) => exec('git', ['symbolic-ref', '-q', 'HEAD'], wt)
  */
 function parkLeftovers(wt, card, attempt, branch, log) {
   const error = commitLeftovers(wt, card, attempt, branch);
-  if (!error || !onBranch(wt, branch) || !isDirty(wt)) return error;
+  if (error) saveAndResetLeftovers(wt, card, attempt, branch, log);
+  return error;
+}
+
+/** Save a rejected commit's staged diff and reset Keel's run worktree so it can be reaped (REQ-RUN-45). */
+function saveAndResetLeftovers(wt, card, attempt, branch, log) {
+  if (!onBranch(wt, branch) || !isDirty(wt)) return;
   const patch = git(['diff', '--binary', 'HEAD'], wt);
   const dir = join(stateDir(), 'leftovers');
   mkdirSync(dir, { recursive: true });
@@ -562,7 +568,6 @@ function parkLeftovers(wt, card, attempt, branch, log) {
   git(['reset', '-q', '--hard'], wt);
   git(['clean', '-q', '-fd'], wt);
   log(`attempt ${attempt}: the leftovers commit failed; saved the diff to ${file} and reset the worktree`);
-  return error;
 }
 
 /**
@@ -717,7 +722,8 @@ function enableAutoMerge(wt, prResult, head) {
 }
 
 /** Gate the worktree's HEAD for this card with the builder's cross-family reviewer. */
-const gateWorktree = ({ wt, baseSha, card, config, t, log, flaky = [] }) => {
+const gateWorktree = ({ wt, baseSha, card, config, t, reserved, log, flaky = [] }) => {
+  const reviewConfig = withoutReservedReviewers(config, reserved);
   let receipt;
   try {
     receipt = gate({
@@ -725,10 +731,10 @@ const gateWorktree = ({ wt, baseSha, card, config, t, log, flaky = [] }) => {
       repo: wt,
       base: baseSha,
       card,
-      config,
+      config: reviewConfig,
       receiptDir: join(stateDir(), 'receipts'),
       cacheDir: join(stateDir(), 'cache'),
-      reviewer: reviewerFor(config, t),
+      reviewer: reviewerFor(reviewConfig, t),
       spendFile: spendFile(),
       slotDir: join(stateDir(), 'locks'), // REQ-GATE-29
       log,
@@ -740,6 +746,13 @@ const gateWorktree = ({ wt, baseSha, card, config, t, log, flaky = [] }) => {
     if (receipt && error && (typeof error === 'object' || typeof error === 'function')) error.gateReceipt ??= receipt;
     throw error;
   }
+};
+
+/** A review/approval ladder without providers held back by the current plan windows (REQ-PLAN-3). */
+const withoutReservedReviewers = (config, reserved) => {
+  if (!reserved?.size) return config;
+  const tiers = config.tiers.filter((tier) => !reserved.has(tier.provider) && !reserved.has(tier.family ?? tier.provider));
+  return tiers.length === config.tiers.length ? config : { ...config, tiers };
 };
 
 /** Record gate time and any completed review even when persistence after the review throws (REQ-RUN-38). */
@@ -773,7 +786,7 @@ export const fixFindingsText = (notes) =>
  * (REQ-RUN-33). Returns the receipt to accept and the turn's cost: the new one when the re-gate passes, else the earlier
  * passing one with the worktree reset to its head (REQ-RUN-37). Appends its own ledger row (REQ-RUN-38).
  */
-function fixFindings({ wt, card, config, t, attempt, branch, baseSha, receipt, notes, session, row, followUps, log }) {
+function fixFindings({ wt, card, config, t, attempt, branch, baseSha, receipt, notes, session, row, followUps, reserved, log }) {
   const passed = receipt.head;
   log(`attempt ${attempt}: one corrective turn on ${notes.length} review note${notes.length === 1 ? '' : 's'} (tier ${row.tier})`);
   const { run, card: id, repo, base, tier, provider, model, effort, ruleTier, tierLabel: label, ruleLabel, cardHash, builderHash } = row;
@@ -811,7 +824,7 @@ function fixFindings({ wt, card, config, t, attempt, branch, baseSha, receipt, n
     if (!why && revParse('HEAD', wt) === passed && !isDirty(wt)) out.outcome = 'unchanged';
     if (!why && !out.outcome) {
       gateStart = Date.now();
-      const next = gateWorktree({ wt, baseSha, card, config, t, log });
+      const next = gateWorktree({ wt, baseSha, card, config, t, reserved, log });
       recordGateAccounting(out, gateStart, next); // REQ-LED-13
       if (next.pass) {
         Object.assign(out, { outcome: 'fixed', head: next.head });
@@ -1261,7 +1274,9 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
         row.blockedReason = blocked;
         // A block that only asks to edit locked test files goes to the other family, not to a human (REQ-RUN-30).
         const paths = config.approveAllowEdits ? editRequest(blocked, card, config, baseSha, wt) : [];
-        const verdict = paths.length ? approveEdits({ config, builder: t, card, request: blocked, paths, cwd: wt }) : null;
+        const verdict = paths.length
+          ? approveEdits({ config: withoutReservedReviewers(config, reserved), builder: t, card, request: blocked, paths, cwd: wt })
+          : null;
         if (verdict) {
           Object.assign(row, { reviewCost: verdict.cost, reviewUsage: verdict.usage, reviewUnpriced: Boolean(verdict.unpriced) }); // REQ-LED-13
           if (verdict.approved) {
@@ -1292,7 +1307,7 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
           log(`attempt ${attempt}: ${commitError.split('\n')[0]}; the next attempt gets its output`);
         }
         const gateStart = Date.now();
-        const gateHead = (flaky = []) => gateWorktree({ wt, baseSha, card, config, t, log, flaky });
+        const gateHead = (flaky = []) => gateWorktree({ wt, baseSha, card, config, t, reserved, log, flaky });
         receipt = commitError ? null : gateHead();
         // A check that failed twice in one gate may still be the machine, not the work: gate the same head once more
         // before a stronger tier is paid to change nothing (REQ-RUN-34, extends REQ-GATE-18).
@@ -1321,7 +1336,7 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
           log(`flaky (failed once, passed on retry): ${flaky.join(', ')}`);
         }
         configFailure = !['blocked', 'auth'].includes(w.status) ? unseenTestFailure(receipt) : null;
-        if (configFailure) row.workerStatus = 'config';
+        if (configFailure) row.workerStatus = 'blocked';
       }
       // The same held-out test failing on two builds may be the test's defect: a stronger tier cannot fix it (REQ-RUN-46).
       let failing = heldOutFailing(receipt);
@@ -1405,6 +1420,7 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
           session,
           row,
           followUps,
+          reserved,
           log,
         });
         receipt = fixed.receipt;
@@ -1468,6 +1484,9 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
     }
     const workerNote = w.status !== 'ok' ? `worker ${w.status}:\n${w.output}\n\n` : '';
     failure = commitError ?? workerNote + (receipt ? failureSummary(receipt, config.failureTailChars) : '');
+    // A next tier needs the rejected staged work (REQ-RUN-65). With no attempt left, preserve it as a patch and leave
+    // a clean worktree that normal cleanup can reap (REQ-RUN-45).
+    if (commitError && attempt === config.maxAttempts) saveAndResetLeftovers(wt, card, attempt, branch, log);
     if (
       touchesProtected(
         changedFiles(baseSha, 'HEAD', wt).map((f) => f.path),
@@ -1483,6 +1502,7 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
     if (config.cardBudgetUsd !== null) {
       const spent = runSpent(runId);
       if (spent >= config.cardBudgetUsd) {
+        if (commitError) saveAndResetLeftovers(wt, card, attempt, branch, log);
         log(`card budget reached: ${usd(spent)} of $${config.cardBudgetUsd}`);
         return { pass: false, stopped: 'budget', branch, worktree: wt, failure, followUps };
       }
@@ -1494,6 +1514,7 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
       continue;
     }
     if (next === null) {
+      if (commitError) saveAndResetLeftovers(wt, card, attempt, branch, log);
       // A provider out of quota is a provider stop; any other failure with only reserved tiers left is a failure the
       // poll must report, not a provider limit (REQ-RUN-68).
       if (w.status === 'quota') return { pass: false, stopped: 'quota', branch, worktree: wt, failure, followUps };

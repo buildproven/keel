@@ -64,7 +64,7 @@ test('REQ-RUN-49 a config stop does not train learned routing as a model failure
   run({ repo: dir, card: card(), config });
 
   const [configStop] = readLedger();
-  assert.equal(configStop.workerStatus, 'config');
+  assert.equal(configStop.workerStatus, 'blocked');
   const cheapFailures = Array.from({ length: 4 }, (_, index) => ({
     ...configStop,
     run: `cheap-${index}`,

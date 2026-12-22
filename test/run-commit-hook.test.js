@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { chmodSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { beforeEach, test } from 'node:test';
 import { parseCard } from '../src/config.js';
-import { readLedger } from '../src/ledger.js';
+import { readLedger, stateDir } from '../src/ledger.js';
 import { run } from '../src/run.js';
 import { fixtureConfig, fixtureRepo, g, tmp } from './helpers.js';
 
@@ -59,8 +59,10 @@ test('REQ-RUN-65 a commit rejected by a pre-commit hook is a failed attempt whos
   assert.match(second, /hook line 60: UNSAFE_PARSING/);
   assert.doesNotMatch(readFileSync(join(prompts, 'prompt-1.txt'), 'utf8'), /UNSAFE_PARSING/);
 
-  // The run's failure is the hook output too, and the staged work stays in the worktree.
+  // The run's failure is the hook output too. The final attempt is saved as a patch and reset so cleanup can reap it.
   assert.match(r.failure, /hook line 60: UNSAFE_PARSING/);
-  assert.match(g(r.worktree, 'status', '--porcelain'), /src\/add\.js/);
-  assert.equal(readFileSync(join(r.worktree, 'src/add.js'), 'utf8'), EDIT);
+  assert.equal(g(r.worktree, 'status', '--porcelain'), '');
+  const patch = join(stateDir(), 'leftovers', 'T-65-attempt-2.patch');
+  assert.ok(existsSync(patch));
+  assert.match(readFileSync(patch, 'utf8'), /src\/add\.js/);
 });
