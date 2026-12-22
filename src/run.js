@@ -26,6 +26,7 @@ import {
   repairLines,
   shell,
   staticStage,
+  writeInside,
 } from './gate.js';
 import { isLeftoversCommit, leftoversMessage, onlyCommits } from './autoclean.js';
 import { removeParkedWorktree } from './clean.js';
@@ -400,19 +401,38 @@ const heldOutFor = (heldDir, card) => {
   return existsSync(heldDir) && existsSync(file) && readFileSync(file, 'utf8').trim() === cardHash(card);
 };
 
-/** The test names a held-out stage that failed on head names in its private output (REQ-RUN-46), or null. */
-function heldOutFailing(receipt) {
+/** The test names a held-out stage that failed on head names in `fullOutput` or its private output (REQ-RUN-46), or null. */
+function heldOutFailing(receipt, fullOutput = null) {
   const r = receipt?.results.find((x) => x.name === 'held-out' && x.problems.some((p) => p.rule === 'held-out-fails-on-head'));
   // Colour is common in captured Vitest/Jest output. Remove terminal escapes before matching their FAIL markers;
   // otherwise two identical failures look unnamed and the defect check never runs (REQ-RUN-46a).
   const ansi = new RegExp(String.raw`\x1B\[[0-?]*[ -/]*[@-~]`, 'g');
-  const output = (r?.privateOutput ?? '').replace(ansi, '');
+  const output = (fullOutput ?? r?.privateOutput ?? '').replace(ansi, '');
   const vitest = output
     .split('\n')
     .map((line) => /^FAIL\s+(.+)$/.exec(line.trim())?.[1])
     .filter(Boolean);
   const names = [...new Set([...failingTests(output), ...vitest])];
   return r && names.length ? names : null;
+}
+
+/**
+ * Re-run a held-out failure in a private scratch checkout when its 2,000-character receipt tail names no test
+ * (REQ-RUN-46). The gate intentionally persists only that tail, so a fail mark before a long trace would otherwise be
+ * lost. The complete output is used only to identify the failing test and never reaches a builder or the receipt.
+ */
+function fullHeldOutFailure({ repo, head, card, config }) {
+  if (!head || !card.heldOut || !existsSync(card.heldOut)) return null;
+  const files = listFiles(card.heldOut);
+  if (!files.length) return null;
+  return withTempWorktree(repo, head, (dir) => {
+    if (prepareCheckout(repo, dir, config)) return null;
+    for (const rel of files) {
+      if (existsSync(join(dir, rel))) return null;
+      if (writeInside(dir, rel, (target) => copyFileSync(join(card.heldOut, rel), target))) return null;
+    }
+    return shell(heldOutTestCommand(config, files), dir, config).out;
+  });
 }
 
 /** The failure text after a held-out defect (REQ-RUN-46): it names no test, output, or reason, all held out (REQ-RUN-19). */
@@ -1304,7 +1324,11 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
         if (configFailure) row.workerStatus = 'config';
       }
       // The same held-out test failing on two builds may be the test's defect: a stronger tier cannot fix it (REQ-RUN-46).
-      const failing = heldOutFailing(receipt);
+      let failing = heldOutFailing(receipt);
+      // The receipt keeps only the private tail. If it has no fail mark, run the same tests in a scratch checkout and
+      // parse their complete output; a long trace after the mark must not suppress the defect check (REQ-RUN-46).
+      if (!failing && receipt?.results.some((r) => r.name === 'held-out' && r.problems.some((p) => p.rule === 'held-out-fails-on-head')))
+        failing = heldOutFailing(receipt, fullHeldOutFailure({ repo, head: receipt.head, card, config }));
       if (failing && heldOutFailed?.some((n) => failing.includes(n)) && !heldOutChecked && config.heldOutAuthorTier !== null) {
         heldOutChecked = true;
         const output = receipt.results.find((r) => r.name === 'held-out').privateOutput;
