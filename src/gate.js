@@ -27,7 +27,7 @@ import { linkedDirs } from './config.js';
 import { outLine, reviewStage, signInFixes, testEditStage } from './review.js';
 import { stateDir } from './ledger.js';
 import { holdGateLock } from './run-lock.js';
-import { OPEN_HOLD_MS, fixedSlots, withGateSlot } from './slots.js';
+import { OPEN_HOLD_MS, cpuIdleShare, fixedSlots, slotsInUse, withGateSlot } from './slots.js';
 import { recordGateTimes, timingLine } from './timing.js';
 import {
   COMMAND_TIMEOUT_SEC,
@@ -755,19 +755,27 @@ export function proofFiles(ctx) {
  * Run a head command; on failure run it once more on the same checkout (REQ-GATE-18). A pass on the retry is
  * reported as flaky with the first failure kept, so a load-induced timeout neither escalates the model nor hides.
  */
-function runHead(command, dir, { config, clock }, opts = {}) {
+function runHead(command, dir, { config, clock, sampleLoad }, { load: withLoad = false, ...opts } = {}) {
   const start = clock();
   const first = shell(command, dir, config, {}, opts);
   // The time of the first run: a flaky retry doubles the wall time but says nothing about the command's speed (REQ-GATE-45),
   // on the awake clock, so a sleep in the middle is not counted (REQ-GATE-69).
   const ms = Math.round(clock() - start);
   if (first.code === 0) return { code: 0, out: first.out, ms };
+  // The machine's load when the first run ended, before the retry adds its own (REQ-GATE-109): a test step only.
+  const load = withLoad ? { load: sampleLoad() } : {};
   const again = shell(command, dir, config, {}, opts);
-  if (again.code === 0) return { code: 0, out: first.out, flaky: true, ms };
+  if (again.code === 0) return { code: 0, out: first.out, flaky: true, ms, ...load };
   // The first failure is the one reported, its timeout included: a retry can fail only because of what the first run
   // left, as a port a dev server still held did (BUI-2389). The retry's failure follows as a second note.
-  return { ...first, ms, retry: again };
+  return { ...first, ms, ...load, retry: again };
 }
+
+/**
+ * The load reading of a failed or flaky test step (REQ-GATE-109): the gate slots held (`slotsInUse`, 0 without a slot
+ * dir) and the CPU idle share over a 1 s sample, rounded to 3 places.
+ */
+const machineLoad = (slotDir) => () => ({ gates: slotDir ? slotsInUse(slotDir) : 0, idle: Math.round(cpuIdleShare() * 1000) / 1000 });
 
 /** How a failed run ended, for the retry note (REQ-GATE-18). */
 const ended = (r) => (r.timedOut ? 'stopped at its limit' : r.signal ? `stopped by ${r.signal}` : `exit ${r.code}`);
@@ -842,7 +850,10 @@ function testLogFile(repo, head, receiptDir) {
  * then the tail as before, then the path of the saved full output, so a failure followed by many lines is not lost.
  */
 function testStepResult(name, r, { repo, head, receiptDir, config }, rule) {
-  const result = headResult(name, r, rule, { limitSec: commandLimitSec(config.testCommand, config), isTest: true });
+  const result = {
+    ...headResult(name, r, rule, { limitSec: commandLimitSec(config.testCommand, config), isTest: true }),
+    ...(r.load ? { load: r.load } : {}), // REQ-GATE-109
+  };
   if (r.code === 0) return result;
   const excerpts = failureExcerpts(r.out);
   const path = testLogFile(repo, head, receiptDir);
@@ -911,14 +922,15 @@ function headSteps(ctx, dir, results, failed, resume = null) {
       skip = name !== resume.after;
       continue;
     }
-    const r = runHead(command, dir, ctx);
-    if (command === config.testCommand) suiteOut = r.out;
-    results.push(command === config.testCommand ? testStep(name, r) : headResult(name, r));
+    const isTest = command === config.testCommand;
+    const r = runHead(command, dir, ctx, { load: isTest });
+    if (isTest) suiteOut = r.out;
+    results.push(isTest ? testStep(name, r) : headResult(name, r));
     if (r.code !== 0) break;
   }
   const testedByChecks = Object.values(config.checks).includes(config.testCommand);
   if (!skip && results.every((r) => r.pass) && needsProof(card) && !testedByChecks) {
-    const r = runHead(config.testCommand, dir, ctx);
+    const r = runHead(config.testCommand, dir, ctx, { load: true });
     suiteOut = r.out;
     results.push(testStep('regression-on-head', r, 'regression-fails-on-head'));
   }
@@ -1522,6 +1534,7 @@ function gateHeld({
   clock = awakeNow, // the clock stage times are read on: awake time, not wall time (REQ-GATE-69); a test sets its own
   log = () => {},
   slotDir = null,
+  sampleLoad = machineLoad(slotDir), // the REQ-GATE-109 load reading; a test sets its own
   flaky = [],
   continues = [], // commits whose work this head carries uncommitted, set by `keel run` only (REQ-RUN-69, REQ-GATE-23)
 }) {
@@ -1551,6 +1564,7 @@ function gateHeld({
     reviewer,
     spendFile,
     clock,
+    sampleLoad,
     receiptDir,
     previous: previousReview(receiptDir, card, head, repo, continues),
     changed: failed() ? [] : changedFiles(from, head, repo),

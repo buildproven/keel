@@ -124,3 +124,32 @@ test('REQ-REPORT-10 a stage that passed only on the REQ-GATE-18 retry counts as 
   assert.ok(!out.some((c) => c.cls === 'test'), 'a stage that passed is never counted as failed');
   assert.match(formatRecurring(out, 14), /^ {2}test flaky: 3 gates, 3 cards \(previous 14 days: 1\)$/m);
 });
+
+test('REQ-REPORT-11 a test class prints the mean gates and idle share of its receipts that have load, and leaves out older ones', () => {
+  const rows = [
+    receipt('A', daysAgo(1), 'test', ['test-load-flaky'], { load: { gates: 0, idle: 0.5 } }),
+    receipt('B', daysAgo(2), 'test', ['test-load-flaky'], { load: { gates: 1, idle: 0.7 } }),
+    receipt('C', daysAgo(3), 'test', ['test-load-flaky']), // an older receipt: no load
+    receipt('D', daysAgo(20), 'test', ['test-load-flaky'], { load: { gates: 9, idle: 0 } }), // the window before
+  ];
+  const out = recurring(rows, { days: 14, now: NOW });
+  const [c] = out;
+  assert.equal(c.cls, 'test test-load-flaky');
+  assert.deepEqual(c.load, { gates: 0.5, idle: 0.6, n: 2 });
+  assert.match(
+    formatRecurring(out, 14),
+    /^ {2}test test-load-flaky: 3 gates, 3 cards \(previous 14 days: 1\); load: 0\.5 gates, 60% idle$/m,
+  );
+});
+
+test('REQ-REPORT-11 a class with no receipt that has load prints no load, and a malformed load is left out', () => {
+  const rows = [
+    receipt('A', daysAgo(1), 'test', ['test-load-flaky']),
+    receipt('B', daysAgo(2), 'test', ['test-load-flaky'], { load: null }),
+    receipt('C', daysAgo(3), 'test', ['test-load-flaky'], { load: { gates: 'two', idle: 0.4 } }),
+  ];
+  const out = recurring(rows, { days: 14, now: NOW });
+  assert.equal(out[0].load, undefined);
+  assert.match(formatRecurring(out, 14), /^ {2}test test-load-flaky: 3 gates, 3 cards \(previous 14 days: 0\)$/m);
+  assert.doesNotMatch(formatRecurring(out, 14), /load:/);
+});
