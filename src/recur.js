@@ -23,22 +23,32 @@ export function readReceipts(dir) {
  * The failure classes of one receipt: `<stage> <rule>` per rule of each failed stage, `<stage>` for a command stage
  * that only exited non-zero, and a review with no reviewer split by why each was out. A test stage that passed only on
  * the REQ-GATE-80 re-run is `<stage> load-flaky-retried`, passed gate or not (REQ-REPORT-9); a stage that passed only on
- * the REQ-GATE-18 retry is `<stage> flaky`, passed gate or not (REQ-REPORT-10).
+ * the REQ-GATE-18 retry is `<stage> flaky`, passed gate or not (REQ-REPORT-10). Each class maps to the stage it came
+ * from, so the report can read that stage's load (REQ-REPORT-11).
  */
 function classes(r) {
-  const out = new Set();
+  const out = new Map();
+  const add = (cls, s) => {
+    if (!out.has(cls)) out.set(cls, s); // the first stage that names a class is the one whose load counts
+  };
   for (const s of r.results) {
-    if (s?.flakyRetry) out.add(`${s.name} load-flaky-retried`);
-    if (s?.pass && s.flaky) out.add(`${s.name} flaky`);
+    if (s?.flakyRetry) add(`${s.name} load-flaky-retried`, s);
+    if (s?.pass && s.flaky) add(`${s.name} flaky`, s);
     if (!s || s.pass || r.pass) continue;
     const rules = (s.problems ?? []).map((p) => p?.rule).filter(Boolean);
-    if (!rules.length) out.add(s.name);
+    if (!rules.length) add(s.name, s);
     for (const rule of rules) {
       const why = rule === 'review-unavailable' ? [...new Set((s.unavailable ?? []).map((u) => u.status))].sort().join('+') : '';
-      out.add(why ? `${s.name} ${rule} ${why}` : `${s.name} ${rule}`);
+      add(why ? `${s.name} ${rule} ${why}` : `${s.name} ${rule}`, s);
     }
   }
   return out;
+}
+
+/** A stage's REQ-GATE-109 load reading, or null: older receipts have none, and a malformed one is left out (REQ-REPORT-11). */
+function loadOf(s) {
+  const l = s?.load;
+  return l && Number.isFinite(l.gates) && Number.isFinite(l.idle) ? l : null;
 }
 
 /**
@@ -64,20 +74,29 @@ export function recurring(receipts, { days = RECUR_DAYS, now = new Date() } = {}
     const at = Date.parse(r.at);
     if (!(at > start - days * DAY && at <= end)) continue;
     const recent = at > start;
-    for (const cls of classes(r)) {
-      const t = tally.get(cls) ?? { cls, gates: 0, cards: new Set(), before: 0 };
+    for (const [cls, s] of classes(r)) {
+      const t = tally.get(cls) ?? { cls, gates: 0, cards: new Set(), before: 0, loads: [] };
       if (recent) {
         t.gates++;
         for (const c of cardsOf(r)) t.cards.add(c);
+        const load = loadOf(s);
+        if (load) t.loads.push(load);
       } else t.before++;
       tally.set(cls, t);
     }
   }
   return [...tally.values()]
     .filter((t) => t.gates >= MIN_GATES && t.cards.size >= MIN_CARDS)
-    .map((t) => ({ ...t, cards: t.cards.size }))
+    .map(({ loads, ...t }) => ({ ...t, cards: t.cards.size, ...(loads.length ? { load: meanLoad(loads) } : {}) }))
     .sort((a, b) => b.cards - a.cards || b.gates - a.gates || a.cls.localeCompare(b.cls))
     .slice(0, TOP);
+}
+
+const round = (x, places) => Math.round(x * 10 ** places) / 10 ** places;
+/** The mean gates and idle share of a class's load readings, and how many there were (REQ-REPORT-11). */
+function meanLoad(loads) {
+  const mean = (key) => loads.reduce((a, l) => a + l[key], 0) / loads.length;
+  return { gates: round(mean('gates'), 2), idle: round(mean('idle'), 3), n: loads.length };
 }
 
 export function formatRecurring(rows, days) {
@@ -85,7 +104,11 @@ export function formatRecurring(rows, days) {
   if (!rows.length) return `${head}: none recurred`;
   return [
     `${head}:`,
-    ...rows.map((c) => `  ${c.cls}: ${c.gates} gates, ${c.cards} cards (previous ${days} days: ${c.before})`),
+    ...rows.map(
+      (c) =>
+        `  ${c.cls}: ${c.gates} gates, ${c.cards} cards (previous ${days} days: ${c.before})` +
+        (c.load ? `; load: ${c.load.gates} gates, ${Math.round(c.load.idle * 100)}% idle` : ''),
+    ),
     'Prevent the top class at its source: file a Bug card with its Root cause and Prevention sections (cards skill) in the tool that owns it, then watch its count fall here.',
   ].join('\n');
 }
