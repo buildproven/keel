@@ -61,6 +61,7 @@ const LIST_ISSUES = `
       nodes {
         identifier title description priority createdAt estimate labels(first: 10) { nodes { name } }
         inverseRelations(first: 20) { nodes { type issue { identifier state { type } } } }
+        parent { identifier description }
       }
     }
   }
@@ -182,6 +183,8 @@ export function linearHttpClient() {
         blockedBy: (n.inverseRelations?.nodes ?? [])
           .filter((r) => r.type === 'blocks' && !['completed', 'canceled'].includes(r.issue.state.type))
           .map((r) => r.issue.identifier),
+        // The parent issue whose `[shared]` requirements this card must keep (REQ-CARD-26); a top-level issue has none.
+        ...(n.parent ? { parent: { id: n.parent.identifier, description: n.parent.description } } : {}),
       }));
     },
     /**

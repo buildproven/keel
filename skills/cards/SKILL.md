@@ -123,6 +123,11 @@ issues; `keel poll` (nightly, or `keel poll --issue <ID> --merge`) builds them.
 - Name a new test file, marked `(new)`, for the bug or feature's regression tests. Without `testFilesCommand` in
   keel.json, an existing test file stays locked, so a card whose only test path already exists stops as blocked
   (`keel check-card`, REQ-CARD-12).
+- When one feature is built in more than one product repo, file one parent issue whose `## Requirements` hold the
+  shared EARS lines, each on one line and tagged `[shared]` at its end, and file each product card as a sub-issue of
+  it that copies every `[shared]` line word for word into its own `## Requirements`, adding only product-specific
+  lines. `keel check-card <ID>` fails a sub-issue that drops one (REQ-CARD-26): two cards with their own text drifted
+  apart (lifescape BUI-2376 and wanderpage BUI-2377 built daily tool-call counts differently, fix BUI-2760).
 - Every requirement has an acceptance line a test can check. If you cannot write one,
   the card is not ready: ask, or mark it `no-keel`.
 - Protected paths (auth, payments, migrations, infra) need a held-out-test-friendly
