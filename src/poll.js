@@ -1,5 +1,5 @@
 import { holdsUncommitted, removeParkedWorktree } from './clean.js';
-import { exec, isDirty, revParse, showFile, withTempWorktree } from './git.js';
+import { exec, isDirty, mergedCommit, revParse, showFile, withTempWorktree } from './git.js';
 import { ALREADY_SATISFIED, verifyDone } from './done.js';
 import { judgeCard, uncoveredTraceability } from './check-card.js';
 import {
@@ -1269,10 +1269,36 @@ async function deferRejected({ repo, base, client, issue, card, log }) {
 }
 
 /**
- * One issue → (refine) → card → run → report cycle (REQ-LINEAR-4, -5, -32). `runFn` defaults to `run` from run.js and
- * `refineFn` to the refine turn; tests inject fakes so no live worker or gate runs.
+ * Before any refine or worker turn (REQ-LINEAR-64): when a first-parent commit of base names the issue as merged and
+ * the REQ-LINEAR-33 done check holds on base, close the issue and return the `alreadyDone` outcome. When the checks
+ * do not hold, say so on the issue and return null, so it builds as written; with no such commit, return null.
+ */
+async function mergedOnBase({ repo, base, config, client, issue, log }) {
+  const merged = mergedCommit(repo, base, issue.id);
+  if (!merged) return null;
+  const sha7 = merged.sha.slice(0, 7);
+  const done = verifyDone({ repo, base, config, reason: `already satisfied: commit ${merged.sha}` });
+  if (!done.ok) {
+    log(`${issue.id}: merged in ${sha7} but the checks did not hold: ${done.why}; building as written`);
+    await client.comment(issue.id, `keel: merged in ${sha7} but the checks did not hold: ${done.why}; building as written`);
+    return null;
+  }
+  await closeDone(
+    client,
+    issue.id,
+    `keel: already merged on base in ${sha7} (${merged.subject}); closed without a build. Checks green on base ${done.baseSha.slice(0, 12)}: ${done.checks.join(', ') || '(none configured)'}`,
+  );
+  log(`${issue.id}: already merged on base in ${sha7}`);
+  return { outcome: 'alreadyDone', issue: issue.id, detail: { merged: merged.sha } };
+}
+
+/**
+ * One issue → (merged on base) → (refine) → card → run → report cycle (REQ-LINEAR-4, -5, -32, -64). `runFn` defaults
+ * to `run` from run.js and `refineFn` to the refine turn; tests inject fakes so no live worker or gate runs.
  */
 async function runOne({ repo, base, pr, merge, log, config, client, issue: picked, project, runFn, refineFn, reserved }) {
+  const merged = await mergedOnBase({ repo, base, config, client, issue: picked, log });
+  if (merged) return merged;
   const step = await refineStep({ repo, base, config, client, issue: picked, project, log, refineFn, reserved });
   if (step.outcome) return step.outcome;
   const { issue } = step;
