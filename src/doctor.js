@@ -1,12 +1,12 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { spawnAwake } from './awake.js';
 import { LINEAR_ISSUE_LIMIT, LINEAR_WARN_AT } from './config.js';
 import { CORES_PER_GATE } from './slots.js';
 import { linearKey, signInFix, testWorkers, workerEnv } from './env.js';
-import { prepareCheckout, shell } from './gate.js';
+import { DRIVER_MARK, prepareCheckout, shell } from './gate.js';
 import { exec, git, revParse, withTempWorktree } from './git.js';
 import { duplicateWork, expandCommand, fmtMs, serialReason } from './timing.js';
 import { runWorker } from './workers.js';
@@ -20,7 +20,14 @@ const tail = (s, n = 1500) => (s.length > n ? `…${s.slice(-n)}` : s);
  */
 export function doctor({ repo, base, config, slowSuiteMs = SLOW_SUITE_MS }) {
   const sha = revParse(base, repo);
-  return withTempWorktree(repo, sha, (dir) => {
+  // REQ-CLI-24: read before this doctor starts drivers of its own (theirs have a live gate, so they never count).
+  const orphans = orphanDrivers(repo).map((d) => ({
+    name: 'driver',
+    kind: 'advice',
+    pass: true,
+    output: `keel test driver ${d.pid} in ${d.worktree} outlived its gate ${d.gate}; stop it and its commands with kill ${d.pid}`,
+  }));
+  const rows = withTempWorktree(repo, sha, (dir) => {
     const installed = prepareCheckout(repo, dir, config);
     if (installed) return [{ name: 'install', kind: 'install', pass: false, output: tail(installed.out) }];
     const rows = config.install ? [{ name: 'install', kind: 'install', pass: true, output: '' }] : [];
@@ -35,6 +42,96 @@ export function doctor({ repo, base, config, slowSuiteMs = SLOW_SUITE_MS }) {
     for (const [name, command] of Object.entries(config.acceptance)) run(name, 'acceptance', command);
     return [...rows, ...advice(rows, config, dir, testInChecks, slowSuiteMs)];
   });
+  return [...rows, ...orphans];
+}
+
+/** Whether a process runs: `kill -0` finds it, or finds it is another user's (REQ-CLI-24). */
+function running(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    if (e.code === 'ESRCH') return false;
+    if (e.code === 'EPERM') return true;
+    throw e;
+  }
+}
+
+/**
+ * A /proc read of a process that ended while it was read, or of another user, gives nothing; that is no error
+ * (REQ-CLI-24, as REQ-GATE-18's procListeners).
+ */
+function readProc(fn) {
+  try {
+    return fn();
+  } catch (e) {
+    if (['ENOENT', 'EACCES', 'ESRCH', 'EPERM'].includes(e.code)) return null;
+    throw e;
+  }
+}
+
+/** The gate pid of an argument `keel-driver=<pid>` (REQ-GATE-110), else null. */
+const markedGate = (arg) => {
+  const m = arg.match(new RegExp(`^${DRIVER_MARK}=(\\d+)$`));
+  return m ? Number(m[1]) : null;
+};
+
+/**
+ * The keel test drivers on this machine (REQ-CLI-24): `{ pid, gate }` of each process with an argument
+ * `keel-driver=<gate pid>`, the launcher's first (REQ-GATE-110). On Linux from /proc, else from `ps`, which shows each
+ * process's arguments on one line with spaces between them; a newline in an argument is shown as `\012`. A watchdog
+ * holds the mark only inside its quoted shell command, so it is not a driver.
+ */
+function listDrivers() {
+  const found = [];
+  if (process.platform === 'linux') {
+    for (const name of readdirSync('/proc').filter((n) => /^\d+$/.test(n))) {
+      const args = readProc(() => readFileSync(`/proc/${name}/cmdline`, 'utf8'))?.split('\0') ?? [];
+      const gate = args.map(markedGate).find((pid) => pid !== null);
+      if (gate !== undefined) found.push({ pid: Number(name), gate });
+    }
+    return found;
+  }
+  const r = exec('ps', ['-A', '-ww', '-o', 'pid=,args='], '/');
+  if (r.error || r.status !== 0) throw new Error(`ps could not list keel test drivers: ${r.error?.message ?? r.stderr.trim()}`);
+  for (const line of r.stdout.split('\n')) {
+    const m = line.match(new RegExp(`^\\s*(\\d+)\\s.*\\s${DRIVER_MARK}=(\\d+)(?=\\s|$)`));
+    if (m) found.push({ pid: Number(m[1]), gate: Number(m[2]) });
+  }
+  return found;
+}
+
+/** A process's working directory, real path (REQ-CLI-24): from /proc on Linux, else from lsof; null when it ended. */
+function processCwd(pid) {
+  if (process.platform === 'linux') return readProc(() => realpathSync(readlinkSync(`/proc/${pid}/cwd`)));
+  const r = exec('lsof', ['-nPbw', '-a', '-p', String(pid), '-d', 'cwd', '-F', 'n'], '/');
+  if (r.error) throw new Error(`lsof could not read the checkout of keel test driver ${pid}: ${r.error.message}`);
+  const name = r.stdout.split('\n').find((l) => l.startsWith('n'));
+  return name ? name.slice(1) : null; // lsof exits 1, silent, when the process has ended
+}
+
+/** The real path of the git common dir of the checkout at `dir`, or null when it is no checkout now (REQ-CLI-24). */
+function commonDir(dir) {
+  const r = exec('git', ['rev-parse', '--git-common-dir'], dir);
+  if (r.error || r.status !== 0) return null;
+  return readProc(() => realpathSync(resolve(dir, r.stdout.trim())));
+}
+
+/**
+ * The keel test drivers in a checkout of `repo` whose gate is gone (REQ-CLI-24): `{ pid, gate, worktree }`. A launcher
+ * stops its command and ends within about 2 s of its gate (REQ-GATE-110); one still there is stuck, and before that fix
+ * such a driver ran a whole games suite with no gate to read it (BUI-2666). Only this repo's checkouts count, so the
+ * doctor of one repo never names, nor depends on, another repo's drivers.
+ */
+export function orphanDrivers(repo) {
+  const repository = realpathSync(resolve(repo, git(['rev-parse', '--git-common-dir'], repo).trim()));
+  const out = [];
+  for (const { pid, gate } of listDrivers()) {
+    if (running(gate)) continue;
+    const worktree = processCwd(pid);
+    if (worktree && commonDir(worktree) === repository) out.push({ pid, gate, worktree });
+  }
+  return out;
 }
 
 /** A test run longer than this is a large suite, where one core is a real cost (REQ-CLI-13). */
