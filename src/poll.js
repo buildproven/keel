@@ -1571,16 +1571,17 @@ async function withTextPrerequisites(issues, { client, log, states }) {
 /**
  * `--project` wins; otherwise the repo's own keel.json names its Linear project (REQ-LINEAR-10). A `--project`
  * that differs from that `linearProject` is a usage error: it would build another project's issues in this repo
- * (REQ-LINEAR-34).
+ * (REQ-LINEAR-34). With neither, the error names `command`, the command that asked (`gate`, `check-card`, `run`), and
+ * `poll` when none is passed.
  */
-export function resolveProject(explicit, config, repo = '.') {
+export function resolveProject(explicit, config, repo = '.', command = 'poll') {
   const own = config.linearProject;
   if (explicit && own && explicit !== own)
     throw new UsageError(
       `--project ${JSON.stringify(explicit)} differs from "linearProject" ${JSON.stringify(own)} in the keel.json of ${repo}; run keel poll in that project's repo, or drop --project`,
     );
   const project = explicit ?? own;
-  if (!project) throw new UsageError('poll needs --project <name> or "linearProject" in keel.json');
+  if (!project) throw new UsageError(`${command} needs --project <name> or "linearProject" in keel.json`);
   return project;
 }
 
