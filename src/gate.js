@@ -537,15 +537,15 @@ export function shell(command, dir, config, extraEnv = {}, { test = false } = {}
   const [stdout, stderr] = [join(files, 'stdout'), join(files, 'stderr')];
   try {
     const limits = [OUTPUT_MAX, OUTPUT_POLL_MS, LEFTOVER_GRACE_MS].map(String);
-    const launch = [process.execPath, '-e', LAUNCHER, stdout, stderr, ...limits, command];
-    const r = sh(`exec ${launch.map(quote).join(' ')}`, dir, {
-      env: {
-        ...checkEnv(process.env, config.workerEnvAllow),
-        ...(isTestRun(command, config, test) ? testWorkerEnv(config) : {}),
-        ...extraEnv,
-      },
-      timeoutSec: commandLimitSec(command, config, { test }),
-    });
+    const launch = [process.execPath, '-e', LAUNCHER, `${DRIVER_MARK}=${process.pid}`, stdout, stderr, ...limits, command];
+    const env = {
+      ...checkEnv(process.env, config.workerEnvAllow),
+      ...(isTestRun(command, config, test) ? testWorkerEnv(config) : {}),
+      ...extraEnv,
+    };
+    const r = withDefaultSignals(() =>
+      sh(`exec ${launch.map(quote).join(' ')}`, dir, { env, timeoutSec: commandLimitSec(command, config, { test }) }),
+    );
     // A run that failed or was stopped may leave a dev server it started holding its port (REQ-GATE-18); one that
     // passed stopped its own (a test runner closes its webServer). Only those are looked for: a lookup costs ~40 ms.
     if (r.code !== 0) stopListeners(dir);
@@ -553,6 +553,27 @@ export function shell(command, dir, config, extraEnv = {}, { test = false } = {}
     return { ...r, out: `${readOutput(stdout)}${readOutput(stderr)}${r.out}` };
   } finally {
     rmSync(files, { recursive: true, force: true });
+  }
+}
+
+/** The signals that end a gate at once while a configured command runs (REQ-GATE-110). */
+const DRIVER_SIGNALS = ['SIGTERM', 'SIGINT', 'SIGHUP'];
+
+/**
+ * Run `fn`, a wait in spawnSync, with DRIVER_SIGNALS at their default action, then put back this process's listeners
+ * (REQ-GATE-110). Node runs no listener inside spawnSync: one, such as the REQ-RUN-47 cleanup, holds a SIGTERM back until
+ * the command ends, which kept a stopped games gate alive for the whole of a 90 min test run (BUI-2666). The default
+ * action ends the gate at once, and its launcher, which watches the gate's pid, stops the command and removes the empty
+ * GH_CONFIG_DIR that the cleanup would have removed. The listeners are read after the command's env is built, since
+ * building it can add the cleanup's first listener.
+ */
+function withDefaultSignals(fn) {
+  const held = DRIVER_SIGNALS.map((s) => [s, process.rawListeners(s)]);
+  for (const [s] of held) process.removeAllListeners(s);
+  try {
+    return fn();
+  } finally {
+    for (const [s, listeners] of held) for (const l of listeners) process.on(s, l);
   }
 }
 
@@ -630,25 +651,45 @@ function procListeners(inside) {
     .map(Number);
 }
 
+/** The launcher's first argument, `keel-driver=<gate pid>` (REQ-GATE-110, REQ-CLI-24). */
+export const DRIVER_MARK = 'keel-driver';
 const OUTPUT_MAX = 64 * 1024 * 1024; // bytes kept of each output file, as the 64 MiB pipe buffer kept before (REQ-GATE-74)
 const OUTPUT_POLL_MS = 250; // how often the output files are measured; a runaway writes at most this long past the limit
 const LEFTOVER_GRACE_MS = 2000; // how long a process the launcher stops has after SIGTERM before SIGKILL
 
 /**
- * The launcher of a configured command (REQ-GATE-74), run as `node -e LAUNCHER <stdout> <stderr> <max> <pollMs>
- * <graceMs> <command>` under the awake watchdog (REQ-GATE-67). It runs `/bin/sh -c <command>` in a process group of its own with
+ * The launcher of a configured command (REQ-GATE-74), run as `node -e LAUNCHER keel-driver=<gate pid> <stdout> <stderr>
+ * <max> <pollMs> <graceMs> <command>` under the awake watchdog (REQ-GATE-67). It runs `/bin/sh -c <command>` in a process group of its own with
  * stdout and stderr in the two files, and fd 3 (the watchdog's note pipe) closed, so nothing the command starts holds it.
  * The whole group gets SIGTERM when a file passes `max` bytes (as the 64 MiB pipe buffer stopped a command before), when
  * the watchdog forwards a signal (its timeout), and when the command ends, since a process it left behind would
  * otherwise write to the file with no closed pipe to stop it; what is still in the group `graceMs` later gets SIGKILL.
  * After the command ends the launcher waits for the group to empty, at most `graceMs` and a little more (a zombie no
  * one reaps stays in it), then exits as the command did. A process that left the group (`setsid`) is out of reach.
+ * Its first argument, `keel-driver=<gate pid>` (DRIVER_MARK), names the gate (REQ-GATE-110) and marks it for `keel doctor`
+ * (REQ-CLI-24). Every `pollMs` it checks that the gate and its own parent, the watchdog, still run; when one is gone,
+ * the group gets SIGTERM as above, and when the gate is gone, the launcher removes the gate's empty `keel-nogh-` dir
+ * (GH_CONFIG_DIR, REQ-RUN-47) once the group is stopped, since the gate ended by the signal without its cleanup.
  */
 const LAUNCHER = `
 const { spawn } = require('node:child_process');
-const { fstatSync, openSync } = require('node:fs');
+const { fstatSync, openSync, rmSync } = require('node:fs');
 const { constants } = require('node:os');
-const [outPath, errPath, max, pollMs, graceMs, command] = process.argv.slice(1);
+const { basename } = require('node:path');
+const [mark, outPath, errPath, max, pollMs, graceMs, command] = process.argv.slice(1);
+const gate = Number(mark.slice(mark.indexOf('=') + 1));
+const parent = process.ppid;
+const gone = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (e) {
+    if (e.code === 'ESRCH') return true;
+    if (e.code === 'EPERM') return false; // it runs as another user
+    throw e;
+  }
+};
+let orphaned = false;
 const out = openSync(outPath, 'w');
 const err = openSync(errPath, 'w');
 const child = spawn('/bin/sh', ['-c', command], { stdio: ['inherit', out, err, 'ignore'], detached: true });
@@ -669,12 +710,18 @@ const stop = (signal) => {
 const FORWARD = ['SIGTERM', 'SIGINT', 'SIGHUP'];
 for (const s of FORWARD) process.on(s, () => stop(s));
 const timer = setInterval(() => {
+  if (!orphaned && (gone(gate) || process.ppid !== parent)) {
+    orphaned = true;
+    stop('SIGTERM');
+  }
   if (fstatSync(out).size > Number(max) || fstatSync(err).size > Number(max)) stop('SIGTERM');
 }, Number(pollMs));
 child.on('exit', (code, signal) => {
   clearInterval(timer);
   for (const s of FORWARD) process.removeAllListeners(s);
   const done = () => {
+    const gh = process.env.GH_CONFIG_DIR;
+    if (gh && basename(gh).startsWith('keel-nogh-') && gone(gate)) rmSync(gh, { recursive: true, force: true });
     if (signal) process.kill(process.pid, signal);
     process.exit(signal ? 128 + constants.signals[signal] : code); // a signal Node ignores (SIGPIPE) exits as a shell reports it
   };
