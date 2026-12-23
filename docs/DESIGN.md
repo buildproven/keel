@@ -379,6 +379,10 @@ Open source
 - **REQ-OSS-3** `docs/DESIGN.md` shall say in one line that `BUI-` and `KEEL-` ids are internal tracker ids.
 - **REQ-OSS-4** The README shall give the command that links a skill: `ln -s "$PWD/skills/<name>" ~/.claude/skills/<name>`.
 
+CI (`.github/workflows/ci.yml`)
+
+- **REQ-CI-1** `.github/workflows/ci.yml` shall run on `push` to `main` as well as on `pull_request` and `workflow_dispatch`, with the same `test` job and steps (`npm test`, `npm run lint`, `npm run format:check`). Its concurrency shall cancel an older run only for pull requests (`cancel-in-progress: ${{ github.event_name == 'pull_request' }}`), and a run that is not for a pull request shall be grouped by its commit SHA (`github.event.pull_request.number || github.sha`), so a newer push to `main` does not cancel a pending run of an older one and every commit on `main` gets a finished run. The header comment shall say why the push run exists. Rationale: the workflow ran only on `pull_request` and `workflow_dispatch`, and branch protection does not require an up-to-date base, so a merged tree (a merge or a `ship` train) can differ from every gated head and nothing checked it (build sweep 2026-12-21, gap 4; BUI-2729).
+
 Benchmark (`bench/swebench/`)
 
 - **REQ-BENCH-1** When `bench/swebench/test.sh` runs the tests, it shall start the container with a name (`keel-bench-<pid>-<time>`) and a time limit (env `KEEL_BENCH_TEST_TIMEOUT`, default 1800 s; a value that is not a positive integer is an error, exit 2): the command in the container runs under `timeout`, and a host-side watchdog kills the named container when the limit is hit. The script shall then exit non-zero. Rationale: on 2026-10-16, five SWE-bench containers with a hung `bin/test` under qemu were still running 3.5 days after they started, because `docker run --rm` had no name and no limit (BUI-1323).
