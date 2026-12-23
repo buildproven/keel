@@ -246,11 +246,50 @@ test('REQ-LINEAR-64 mergedCommit reads the first-parent history only, and the ne
 
 test('REQ-LINEAR-64 mergedCommit reads a revert as the newest word: reverted work is not merged', () => {
   const { dir } = fixtureRepo();
-  commit(dir, { 'a.txt': 'a\n' }, 'fix(T-5): a (#3)');
-  commit(dir, { 'a.txt': 'b\n' }, 'Revert "fix(T-5): a (#3)"\n\nThis reverts commit 0123456.');
+  const first = commit(dir, { 'a.txt': 'a\n' }, 'fix(T-5): a (#3)');
+  commit(dir, { 'a.txt': 'b\n' }, `Revert "fix(T-5): a (#3)"\n\nThis reverts commit ${first}.`);
   assert.equal(mergedCommit(dir, 'HEAD', 'T-5'), null);
   const again = commit(dir, { 'a.txt': 'c\n' }, 'fix(T-5): a again (#4)');
   assert.equal(mergedCommit(dir, 'HEAD', 'T-5').sha, again);
+  // A revert that names the issue but no commit still takes the work out.
+  commit(dir, { 'a.txt': 'd\n' }, 'Revert "fix(T-5): a again (#4)"');
+  assert.equal(mergedCommit(dir, 'HEAD', 'T-5'), null);
+});
+
+test('REQ-LINEAR-64 a revert that names the reverted commit, not the issue, takes the work out', () => {
+  // GitHub's revert of a squash commit whose only issue reference is the body's `Closes T-7`.
+  const { dir } = fixtureRepo();
+  const squash = commit(dir, { 'x.txt': 'x\n' }, 'feat: x (#4)\n\nCloses T-7');
+  assert.equal(mergedCommit(dir, 'HEAD', 'T-7').sha, squash);
+  const revert = commit(dir, { 'x.txt': null }, `Revert "feat: x (#4)" (#5)\n\nThis reverts commit ${squash.slice(0, 7)}.`);
+  assert.equal(mergedCommit(dir, 'HEAD', 'T-7'), null, 'an abbreviated sha names the commit too');
+  // Reverting the revert puts the work back: the original commit counts again.
+  commit(dir, { 'x.txt': 'x\n' }, `Revert "Revert "feat: x (#4)" (#5)"\n\nThis reverts commit ${revert}.`);
+  assert.equal(mergedCommit(dir, 'HEAD', 'T-7').sha, squash);
+});
+
+test('REQ-LINEAR-64 a poll builds an issue whose merged commit a newer commit reverts', async () => {
+  const { dir, shas } = originRepo();
+  commit(dir, { 'src/x.js': null }, `Revert "feat: x (#4)" (#5)\n\nThis reverts commit ${shas[0]}.`);
+  g(dir, 'push', '-q', 'origin', 'main');
+  const client = fakeClient([issueOf('T-7')]);
+  const build = recorder();
+  const results = await poll({
+    repo: dir,
+    project: 'x',
+    client,
+    config: fixtureConfig(),
+    base: 'origin/main',
+    runFn: build.fn,
+    gateFn: null,
+    log: () => {},
+  });
+  assert.equal(results[0].outcome, 'inReview');
+  assert.deepEqual(
+    build.cards.map((c) => c.id),
+    ['T-7'],
+  );
+  assert.deepEqual(client.closed, []);
 });
 
 test('REQ-LINEAR-64 mergedCommit searches the last 2000 commits of base by default, and no further', () => {

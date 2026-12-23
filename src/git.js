@@ -51,16 +51,30 @@ function namesIssue(subject, message, id) {
   );
 }
 
+/** The commits a revert's message names (`This reverts commit <sha>`, as `git revert` and GitHub write it). */
+const REVERTS = /\bThis reverts commit ([0-9a-f]{7,40})\b/gi;
+
 /**
  * The newest commit of the first-parent history of `base` (its last `limit` commits) whose message names issue `id`
- * as merged work (REQ-LINEAR-64), as `{ sha, subject }`, else null. When that newest commit is a revert (`Revert …`),
- * the work was taken out again, so it is null too. A git error throws.
+ * as merged work (REQ-LINEAR-64), as `{ sha, subject }`, else null. A revert takes work out again: a commit that a
+ * newer one reverts (`This reverts commit <sha>`, even when the revert does not name the issue) does not count, and a
+ * revert that is reverted itself takes nothing out. A revert is never the merged commit; one that names the issue but
+ * no commit (`Revert …` with no `This reverts commit` line) means the work was taken out, so the result is null. A git
+ * error throws.
  */
 export function mergedCommit(repo, base, id, limit = MERGED_SEARCH) {
   const out = git(['log', '--first-parent', `--max-count=${limit}`, '--format=%H%x1f%s%x1f%B%x1e', revParse(base, repo), '--'], repo);
+  const reverted = [];
   for (const record of out.split('\x1e')) {
     const [sha, subject, message] = record.replace(/^\n/, '').split('\x1f');
-    if (message !== undefined && namesIssue(subject, message, id)) return /^Revert\b/.test(subject) ? null : { sha, subject };
+    if (message === undefined || reverted.some((s) => sha.startsWith(s))) continue;
+    const reverts = [...message.matchAll(REVERTS)].map((m) => m[1].toLowerCase());
+    reverted.push(...reverts);
+    if (reverts.length || /^Revert\b/.test(subject)) {
+      if (!reverts.length && namesIssue(subject, message, id)) return null;
+      continue;
+    }
+    if (namesIssue(subject, message, id)) return { sha, subject };
   }
   return null;
 }
