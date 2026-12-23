@@ -451,6 +451,27 @@ export function cardWarnings(repo, sha, card, judged, labels = []) {
   ];
 }
 
+/** Text with every run of whitespace (line breaks too) as one space, trimmed (REQ-CARD-26). */
+const squash = (text) => text.replace(/\s+/g, ' ').trim();
+
+/**
+ * The `[shared]` lines of the parent issue's `## Requirements` that the issue's own `## Requirements` (its whole
+ * description when it has none, as `requirementsText` reads it) does not hold word for word (REQ-CARD-26),
+ * whitespace-normalized and without their list marker: a product card that drops one builds the feature to another spec
+ * than its sibling products (BUI-2376 and BUI-2377 drifted apart that way). The issue's description is read, not the
+ * mapped card, whose `## Requirements` also holds the context above the first heading (`cardFromIssue`). An issue with
+ * no parent, or a parent with no `[shared]` line, gives none.
+ */
+export function missingShared(issue) {
+  const shared = sectionText(issue.parent?.description ?? '', 'Requirements')
+    .split('\n')
+    .filter((line) => line.includes('[shared]'))
+    .map((line) => squash(line).replace(/^(?:[-*+]|\d+[.)])\s+/, ''));
+  if (!shared.length) return [];
+  const own = squash(requirementsText(issue.description ?? ''));
+  return shared.filter((line) => !own.includes(line));
+}
+
 /** The card of an open issue, as `keel poll` maps it (REQ-LINEAR-2); a mapping error is a CardError (REQ-CARD-9). */
 async function issueCard(id, issues, command = 'check-card') {
   return (await issueAndCard(id, issues, command)).card;
@@ -506,17 +527,20 @@ export function issueBranchHint(repo) {
 
 /**
  * `keel check-card <ISSUE-ID | card.md>` (REQ-CARD-7..10): parse the card as `keel poll` would and list each exactly
- * named path that is not on `base` and not marked new. `issues` returns the project's open issues; it is called only
+ * named path that is not on `base` and not marked new, and, for an issue, each `[shared]` requirement of its parent
+ * that the card drops (REQ-CARD-26). `issues` returns the project's open issues; it is called only
  * for an issue ID. Returns the exit code: 0 when the card would build, 1 when it would be skipped or deferred.
  */
 export async function checkCard({ repo, base, target, issues, log, isFile = () => false }) {
   let card;
   let labels = [];
+  let shared = [];
   try {
     if (ISSUE_ID.test(target) && !isFile(target)) {
       const found = await issueAndCard(target, issues);
       card = found.card;
       labels = found.issue.labels ?? [];
+      shared = missingShared(found.issue).map((line) => `shared requirement missing from parent ${found.issue.parent.id}: ${line}`);
     } else card = readCard(target);
   } catch (e) {
     // REQ-CLI-19: a missing Linear key is not a bad card; it stops the command (one line, exit 2) like `gate --card`.
@@ -533,7 +557,9 @@ export async function checkCard({ repo, base, target, issues, log, isFile = () =
     return 1;
   }
   const judged = judgeCard(repo, base, card);
-  const { sha, messages } = judged;
+  const { sha } = judged;
+  // REQ-CARD-26: a dropped shared requirement fails check-card only; `keel poll` does not judge it (not in judgeCard).
+  const messages = [...judged.messages, ...shared];
   // REQ-CARD-22: with no warning, the output and the exit code are as before.
   for (const m of [...messages, ...cardWarnings(repo, sha, card, judged, labels)]) log(`check-card ${card.id}: ${m}`);
   if (messages.length) return 1;
