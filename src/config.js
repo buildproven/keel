@@ -502,6 +502,31 @@ export function parseCard(text, file) {
   };
 }
 
+/**
+ * The text of a card's `## Prevention` section, up to the next `#` or `##` heading, or null when it has none
+ * (REQ-CARD-27). The card text may be a card file or an issue mapped by `cardFromIssue`.
+ */
+export function preventionSection(text) {
+  const m = /^##[ \t]+Prevention\b[^\n]*\n?([\s\S]*?)(?=^#{1,2}[ \t]|(?![\s\S]))/im.exec(text ?? '');
+  return m ? m[1] : null;
+}
+
+/**
+ * The `keel report --recur` class (REQ-LED-20) a card's `## Prevention` section names on a `Recur class: <class>` line,
+ * else null (REQ-CARD-27, REQ-LED-23). A list marker, bold around the label, and a code span around the class are
+ * allowed; an empty class is none.
+ */
+export function recurClass(text) {
+  const section = preventionSection(text);
+  if (section === null) return null;
+  const m = /^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?Recur class:(?:\*\*)?[ \t]*(.*)$/im.exec(section);
+  const value = m?.[1]
+    .trim()
+    .replace(/^`(.*)`$/, '$1')
+    .trim();
+  return value || null;
+}
+
 /** Read and parse a card file; a file that cannot be read is a CardError naming it (REQ-CARD-2). */
 export function readCard(file) {
   let text;

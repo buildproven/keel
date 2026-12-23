@@ -25,6 +25,7 @@ import {
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { recurClass } from './config.js';
 import { checkEnv } from './env.js';
 import { builtCardFile } from './run.js';
 
@@ -482,7 +483,9 @@ function settleOpenTrain(ctx, open, prs, report) {
   const members = saved.members.map((branch) => ({ branch, pr: prs.find((p) => p.headRefName === branch) ?? null }));
   finish(ctx, saved.train, members, open.url, saved.head);
   log(`finished train ${saved.train} from an earlier run`);
-  record(ctx, { train: saved.train, outcome: 'merged', members: saved.members, pr: open.url, sha: saved.head, earlierRun: true });
+  // A current.json from before REQ-LED-23 has no `recorded`: its row lists the branches only.
+  const recorded = saved.recorded ?? saved.members;
+  record(ctx, { train: saved.train, outcome: 'merged', members: recorded, pr: open.url, sha: saved.head, earlierRun: true });
   report.merged.push(...saved.members);
   report.prs.push(open.url);
   return { settled: [open, ...members.map((m) => m.pr).filter(Boolean)], train: saved.train, members: saved.members };
@@ -858,8 +861,17 @@ function deliver(ctx, wt, members, id, branch) {
   writeFileSync(bodyFile, prBody(id, members));
   const url = createPr(ctx, branch, prTitle(id, members), bodyFile);
   log(`train PR ${url}`);
-  // The gated head is recorded with the open PR, so a later run can finish this train when its checks pass (REQ-SHIP-12).
-  writeState(ctx, { train: id, branch, members: members.map((m) => m.branch), pr: url, head: sha, step: 'checks' });
+  // The gated head is recorded with the open PR, so a later run can finish this train when its checks pass (REQ-SHIP-12),
+  // and `recorded` is the member list that run's row gives (REQ-LED-23).
+  writeState(ctx, {
+    train: id,
+    branch,
+    members: members.map((m) => m.branch),
+    recorded: memberList(members),
+    pr: url,
+    head: sha,
+    step: 'checks',
+  });
   waitChecks(ctx.primary, url);
   finish(ctx, id, members, url, sha);
   return { pr: url, sha };
@@ -902,6 +914,20 @@ const dropState = (ctx) => rmSync(stateFile(ctx), { force: true });
 function writeState(ctx, state) {
   writeFileSync(stateFile(ctx), JSON.stringify({ ...state, pid: process.pid, at: new Date().toISOString() }, null, 2));
 }
+
+/**
+ * A train row's member list (REQ-LED-23): each member's branch, or `{ branch, prevents }` for a member whose card's
+ * Prevention names a recur class, so a row with no such member is as before.
+ */
+function memberList(members) {
+  return members.map((m) => {
+    const prevents = recurClass(m.card?.text);
+    return prevents ? { branch: m.branch, prevents } : m.branch;
+  });
+}
+
+/** The branch of a train row's member entry (`memberList`); older rows hold branch names only. */
+const memberBranch = (m) => (typeof m === 'string' ? m : m.branch);
 
 function record(ctx, result) {
   appendFileSync(
@@ -967,7 +993,7 @@ function ship(repoDir, named) {
             record(ctx, {
               train: id,
               outcome: 'not merged',
-              members: merged.map((m) => m.branch),
+              members: memberList(merged),
               skipped: conflicts,
               error: e.message.split('\n')[0],
             });
@@ -975,7 +1001,7 @@ function ship(repoDir, named) {
           }
           report.merged.push(...merged.map((m) => m.branch));
           report.prs.push(done.pr);
-          record(ctx, { train: id, outcome: 'merged', members: merged.map((m) => m.branch), skipped: conflicts, ...done });
+          record(ctx, { train: id, outcome: 'merged', members: memberList(merged), skipped: conflicts, ...done });
           break;
         }
         git(wt, 'push', '-q', 'origin', '--delete', branch); // only the train branch this run pushed
@@ -984,7 +1010,7 @@ function ship(repoDir, named) {
           log(`train ${id} has no change against origin/${base}; members dropped`);
           for (const m of merged) dequeue(info.name, m.branch);
           report.dropped.push(...merged.map((m) => m.branch));
-          record(ctx, { train: id, outcome: 'no change', members: merged.map((m) => m.branch), stage: g.stage, skipped: conflicts });
+          record(ctx, { train: id, outcome: 'no change', members: memberList(merged), stage: g.stage, skipped: conflicts });
           break;
         }
         log(`gate ${id}: FAIL at stage ${g.stage}; bisecting`);
@@ -994,7 +1020,7 @@ function ship(repoDir, named) {
           const why = `every member fails alone at stage ${stage}: the base or the environment likely fails (run keel doctor); nobody is blamed`;
           log(`gate ${id}: ${why}`);
           report.blocked = why;
-          record(ctx, { train: id, outcome: 'blocked', members: merged.map((m) => m.branch), stage, skipped: conflicts });
+          record(ctx, { train: id, outcome: 'blocked', members: memberList(merged), stage, skipped: conflicts });
           break;
         }
         log(`culprit ${culprit.branch}: fails at stage ${stage}; dropped from the train`);
@@ -1003,7 +1029,7 @@ function ship(repoDir, named) {
         record(ctx, {
           train: id,
           outcome: 'failed',
-          members: merged.map((m) => m.branch),
+          members: memberList(merged),
           culprit: culprit.branch,
           stage,
           skipped: conflicts,
@@ -1086,7 +1112,7 @@ function status(repoDir) {
     const rows = existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean).slice(-5) : [];
     for (const row of rows.map((l) => JSON.parse(l)))
       process.stdout.write(
-        `  ${row.at} train ${row.train} ${row.outcome}${row.pr ? ` ${row.pr}` : ''}${row.culprit ? ` culprit ${row.culprit} (${row.stage})` : ''}${row.members ? ` [${row.members.join(', ')}]` : ''}${row.skipped?.length ? ` skipped ${row.skipped.map((s) => s.branch).join(', ')}` : ''}\n`,
+        `  ${row.at} train ${row.train} ${row.outcome}${row.pr ? ` ${row.pr}` : ''}${row.culprit ? ` culprit ${row.culprit} (${row.stage})` : ''}${row.members ? ` [${row.members.map(memberBranch).join(', ')}]` : ''}${row.skipped?.length ? ` skipped ${row.skipped.map((s) => s.branch).join(', ')}` : ''}\n`,
       );
   }
 }

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { basename, join, resolve, posix } from 'node:path';
-import { CardError, DEFAULTS, readCard } from './config.js';
+import { CardError, DEFAULTS, preventionSection, readCard, recurClass } from './config.js';
 import { exec, git, mainWorktree, mergedCommit, revParse, showFile } from './git.js';
 import { stateDir } from './ledger.js';
 import { gateCommands, runnerFiles } from './gate.js';
@@ -406,11 +406,21 @@ export function approvalTests(repo, sha, card, exclude = []) {
 }
 
 /**
- * The warnings `keel check-card` prints after its judgment (REQ-CARD-20, REQ-CARD-21, REQ-CARD-23, REQ-CARD-24,
- * REQ-CARD-25): locked files the card likely needs in `allowEdits`, and requirement IDs base already defines. They
- * predict, so they do not change the exit code, and `keel poll` does not defer on them.
+ * Whether a card is a Bug card whose `## Prevention` section names no `Recur class:` (REQ-CARD-27): `kind: bug`, or an
+ * issue labeled `Bug` (a keel block may give it another kind).
  */
-export function cardWarnings(repo, sha, card, judged) {
+function lacksRecurClass(card, labels = []) {
+  const bug = card.kind === 'bug' || labels.some((l) => l.toLowerCase() === 'bug');
+  return bug && preventionSection(card.text) !== null && recurClass(card.text) === null;
+}
+
+/**
+ * The warnings `keel check-card` prints after its judgment (REQ-CARD-20, REQ-CARD-21, REQ-CARD-23, REQ-CARD-24,
+ * REQ-CARD-25, REQ-CARD-27): locked files the card likely needs in `allowEdits`, requirement IDs base already defines,
+ * and a Bug card's Prevention that names no recur class. They predict, so they do not change the exit code, and
+ * `keel poll` does not defer on them. `labels` are the issue's labels when the card came from one.
+ */
+export function cardWarnings(repo, sha, card, judged, labels = []) {
   const importing = importingTests(repo, sha, card);
   const reported = [...judged.lockedWithoutAllow, ...importing.map(({ test }) => test)];
   const ids = judged.ids;
@@ -435,15 +445,23 @@ export function cardWarnings(repo, sha, card, judged) {
     ...definedOnBase(repo, sha, card).map(
       (id) => `warning: ${id} is already defined on base: renumber it, or say the card changes that requirement`,
     ),
+    ...(lacksRecurClass(card, labels)
+      ? ['warning: Prevention names no recur class: add "Recur class: <class>" from keel report --recur']
+      : []),
   ];
 }
 
 /** The card of an open issue, as `keel poll` maps it (REQ-LINEAR-2); a mapping error is a CardError (REQ-CARD-9). */
 async function issueCard(id, issues, command = 'check-card') {
+  return (await issueAndCard(id, issues, command)).card;
+}
+
+/** The open issue `id` and its card (`issueCard`); check-card reads the issue's labels too (REQ-CARD-27). */
+async function issueAndCard(id, issues, command = 'check-card') {
   const issue = (await issues()).find((i) => i.id === id);
   if (!issue) throw new UsageError(`${command}: ${id} is not an open issue of the project`);
   try {
-    return cardFromIssue(issue);
+    return { issue, card: cardFromIssue(issue) };
   } catch (e) {
     if (e instanceof CardError) throw e;
     // REQ-CARD-9, REQ-LINEAR-3: cardFromIssue throws a plain Error for an issue it cannot map (no description, an
@@ -493,8 +511,13 @@ export function issueBranchHint(repo) {
  */
 export async function checkCard({ repo, base, target, issues, log, isFile = () => false }) {
   let card;
+  let labels = [];
   try {
-    card = ISSUE_ID.test(target) && !isFile(target) ? await issueCard(target, issues) : readCard(target);
+    if (ISSUE_ID.test(target) && !isFile(target)) {
+      const found = await issueAndCard(target, issues);
+      card = found.card;
+      labels = found.issue.labels ?? [];
+    } else card = readCard(target);
   } catch (e) {
     // REQ-CLI-19: a missing Linear key is not a bad card; it stops the command (one line, exit 2) like `gate --card`.
     if (!(e instanceof CardError) || e instanceof LinearKeyError) throw e;
@@ -512,7 +535,7 @@ export async function checkCard({ repo, base, target, issues, log, isFile = () =
   const judged = judgeCard(repo, base, card);
   const { sha, messages } = judged;
   // REQ-CARD-22: with no warning, the output and the exit code are as before.
-  for (const m of [...messages, ...cardWarnings(repo, sha, card, judged)]) log(`check-card ${card.id}: ${m}`);
+  for (const m of [...messages, ...cardWarnings(repo, sha, card, judged, labels)]) log(`check-card ${card.id}: ${m}`);
   if (messages.length) return 1;
   log(`check-card ${card.id}: pass (every exact path is on base ${sha.slice(0, 12)} or marked new)`);
   return 0;

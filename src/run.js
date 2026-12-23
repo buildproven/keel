@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { builderText, linkedDirs } from './config.js';
+import { builderText, linkedDirs, recurClass } from './config.js';
 import { changedFiles, exec, git, isDirty, revParse, withTempWorktree } from './git.js';
 import {
   cardFolders,
@@ -367,6 +367,12 @@ function authorHeldOut(args) {
   };
 }
 
+/** `{ prevents: <class> }` when the card's Prevention names a recur class, else `{}`: each row of its run gets it (REQ-LED-23). */
+function preventsOf(card) {
+  const c = recurClass(card.text);
+  return c ? { prevents: c } : {};
+}
+
 /** One author run (REQ-RUN-17): the failure and worker status, `collision` with the paths (REQ-RUN-62), or null. */
 function authorOnce({ repo, card, hash, config, baseSha, runId, heldDir, log, defect = null, forbidden = [] }) {
   const index = config.heldOutAuthorTier;
@@ -385,6 +391,7 @@ function authorOnce({ repo, card, hash, config, baseSha, runId, heldDir, log, de
     effort: t.effort,
     gatePass: false,
     head: null,
+    ...preventsOf(card),
   };
   let status = null;
   try {
@@ -940,6 +947,7 @@ function fixFindings({ wt, card, config, t, attempt, branch, baseSha, receipt, n
     notes: notes.length,
     head: passed,
     continued: true,
+    ...preventsOf(card),
   };
   let why;
   let accepted = receipt;
@@ -1416,6 +1424,7 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
       gatePass: false,
       head: null,
       ...(restartedFrom ? { restartedFrom } : {}), // the failed commit this attempt's diff came from (REQ-RUN-69)
+      ...preventsOf(card),
     };
     restartedFrom = null;
     let w;
