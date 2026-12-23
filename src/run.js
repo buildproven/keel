@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { builderText, linkedDirs, recurClass } from './config.js';
+import { builderText, isProtected, linkedDirs, recurClass } from './config.js';
 import { changedFiles, exec, git, isDirty, revParse, withTempWorktree } from './git.js';
 import {
   cardFolders,
@@ -39,7 +39,7 @@ const FOLLOWUP_KINDS = ['bug', 'feature', 'chore', 'human'];
 // A card built from an issue: its PR body closes the issue, and a self-merge moves it to Done (REQ-MERGE-8, -9).
 const ISSUE_CARD = /^[A-Z]+-\d+$/;
 
-const touchesProtected = (paths, config) => paths.some((p) => matchesAny(p.replace(/\*.*$/, 'x'), config.protected));
+const touchesProtected = (paths, config) => paths.some((p) => isProtected(p, config));
 
 /** Start tier from size and protected paths (REQ-RUN-2). */
 export function startTier(card, config) {

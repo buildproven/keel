@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { git, headHasCommit, showFile } from './git.js';
+import { globMatches } from './glob.js';
 import { UsageError } from './usage.js';
 
 export const KINDS = ['bug', 'feature', 'refactor', 'ui', 'infra', 'chore'];
@@ -25,6 +26,16 @@ export const SEVERITIES = ['critical', 'high', 'medium', 'low'];
  */
 export const LINEAR_ISSUE_LIMIT = 250;
 export const LINEAR_WARN_AT = LINEAR_ISSUE_LIMIT - 50;
+
+// Committed placeholder env files hold no values: the default `**/.env*` protected glob skips them (REQ-RUN-95). No
+// other default glob can match them, since a wildcard never matches a leading dot (glob.js).
+const PLACEHOLDER_ENV = new Set(['.env.example', '.env.sample', '.env.template']);
+
+/** True when a path counts as `protected` (REQ-RUN-4, REQ-RUN-95, REQ-RUN-96); a card path glob is read up to its first `*`. */
+export function isProtected(path, config) {
+  if (config.protectedDefault && PLACEHOLDER_ENV.has(basename(path))) return false;
+  return config.protected.some((g) => globMatches(path.replace(/\*.*$/, 'x'), g));
+}
 
 export const DEFAULTS = {
   // No default checks/testCommand (REQ-CFG-1): the gate is language-free (REQ-PROJ-1) and must not
@@ -325,6 +336,8 @@ export function loadConfig(repo, ref) {
   config.heldOutFilesCommand = !own(user, 'heldOutCommand') ? config.testFilesCommand : null;
   // shareDirs written in keel.json are dirs the checks need; the defaults are only linked when present (REQ-GATE-49).
   config.shareDirsRequired = own(user, 'shareDirs');
+  // Only the default protected list skips placeholder env files; a list keel.json writes is read as written (REQ-RUN-95).
+  config.protectedDefault = !own(user, 'protected');
   if (table(config.startTier)) {
     // startTier merges over the default floors, so a partial table keeps the others (REQ-CFG-1). Default floors follow
     // the configured ladder; floors written in keel.json are validated as written.
