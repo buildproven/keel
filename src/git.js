@@ -32,6 +32,39 @@ export function git(args, cwd) {
 
 /** Resolve a ref to exactly one commit SHA; option-like refs are rejected by --end-of-options. */
 export const revParse = (ref, cwd) => git(['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`], cwd).trim();
+
+/** How many first-parent commits of base `mergedCommit` reads (REQ-LINEAR-64). */
+export const MERGED_SEARCH = 2000;
+
+/**
+ * Whether a commit message names issue `id` as merged work (REQ-LINEAR-64): `Closes <id>` or `Fixes <id>`, a subject
+ * that starts `<id>:` or `<id> `, or `(<id>)`; the ID is not preceded or followed by a letter, digit or `-`, so `T-70`
+ * and `AT-7` do not name `T-7`.
+ */
+function namesIssue(subject, message, id) {
+  const at = id.replace(/[^A-Za-z0-9]/g, (c) => `\\${c}`);
+  const bounded = `(?<![A-Za-z0-9-])${at}(?![A-Za-z0-9-])`;
+  return (
+    new RegExp(`\\b(?:closes|fixes)\\s+${bounded}`, 'i').test(message) ||
+    new RegExp(`^${at}[: ]`).test(subject) ||
+    new RegExp(`\\(${at}\\)`).test(message)
+  );
+}
+
+/**
+ * The newest commit of the first-parent history of `base` (its last `limit` commits) whose message names issue `id`
+ * as merged work (REQ-LINEAR-64), as `{ sha, subject }`, else null. When that newest commit is a revert (`Revert …`),
+ * the work was taken out again, so it is null too. A git error throws.
+ */
+export function mergedCommit(repo, base, id, limit = MERGED_SEARCH) {
+  const out = git(['log', '--first-parent', `--max-count=${limit}`, '--format=%H%x1f%s%x1f%B%x1e', revParse(base, repo), '--'], repo);
+  for (const record of out.split('\x1e')) {
+    const [sha, subject, message] = record.replace(/^\n/, '').split('\x1f');
+    if (message !== undefined && namesIssue(subject, message, id)) return /^Revert\b/.test(subject) ? null : { sha, subject };
+  }
+  return null;
+}
+
 /** True when HEAD names a commit; false on an unborn branch, as in a fresh `git init` (REQ-SLOT-6). Git that cannot start throws. */
 export function headHasCommit(cwd) {
   const r = exec('git', ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], cwd);

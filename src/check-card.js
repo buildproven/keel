@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { basename, join, resolve, posix } from 'node:path';
 import { CardError, DEFAULTS, readCard } from './config.js';
-import { exec, git, mainWorktree, revParse, showFile } from './git.js';
+import { exec, git, mainWorktree, mergedCommit, revParse, showFile } from './git.js';
 import { stateDir } from './ledger.js';
 import { gateCommands, runnerFiles } from './gate.js';
 import { fold, locksAny, matchesAny } from './scan.js';
@@ -77,6 +77,26 @@ const cardIds = (text) => [
     ...[...sectionText(text, 'Acceptance').matchAll(TITLE)].map((m) => m[1]),
   ]),
 ];
+/** A requirement a card's `## Requirements` defines (REQ-CARD-25): a list item that starts `REQ-<AREA>-<n>:`. */
+const NUMBERED = /^[ \t]*[-*][ \t]+(?:\*\*)?(REQ-[A-Z][A-Z0-9]*(?:-[A-Z][A-Z0-9]*)*-\d+)(?:\*\*)?:/gm;
+/** The repo's requirement files, where `**REQ-<AREA>-<n>**` defines a requirement (REQ-CARD-25). */
+const REQUIREMENT_FILES = ['docs/DESIGN.md', 'REQUIREMENTS.md'];
+
+/**
+ * The requirement IDs the card's `## Requirements` defines that base `sha` already defines in a requirement file
+ * (REQ-CARD-25): the build would give an existing requirement a second meaning, unless the card changes it.
+ */
+export function definedOnBase(repo, sha, card) {
+  const ids = [...new Set([...sectionText(card.text ?? '', 'Requirements').matchAll(NUMBERED)].map((m) => m[1]))];
+  if (!ids.length) return [];
+  const defined = new Set(
+    REQUIREMENT_FILES.flatMap((f) =>
+      [...(showFile(sha, f, repo) ?? '').matchAll(/\*\*(REQ-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)\*\*/g)].map((m) => m[1]),
+    ),
+  );
+  return ids.filter((id) => defined.has(id));
+}
+
 /** `REQ-SETUP-12` → `<WORD>-<n>`: each part after `REQ` a capital word, a number, or something else. */
 const idShape = (id) =>
   id
@@ -386,9 +406,9 @@ export function approvalTests(repo, sha, card, exclude = []) {
 }
 
 /**
- * The warnings `keel check-card` prints after its judgment (REQ-CARD-20, REQ-CARD-21, REQ-CARD-23, REQ-CARD-24): locked files the
- * card likely needs in `allowEdits`. They predict, so they do not change the exit code, and `keel poll` does not defer
- * on them.
+ * The warnings `keel check-card` prints after its judgment (REQ-CARD-20, REQ-CARD-21, REQ-CARD-23, REQ-CARD-24,
+ * REQ-CARD-25): locked files the card likely needs in `allowEdits`, and requirement IDs base already defines. They
+ * predict, so they do not change the exit code, and `keel poll` does not defer on them.
  */
 export function cardWarnings(repo, sha, card, judged) {
   const importing = importingTests(repo, sha, card);
@@ -411,6 +431,9 @@ export function cardWarnings(repo, sha, card, judged) {
     ...scriptConfigsWithoutAllow(repo, sha, card, judged.lockedWithoutAllow).map(
       (p) =>
         `warning: the requirements mention a script, CI, build or test command; ${p} is locked (scripts or runner); it likely needs allowEdits (add it, or say in the card why the fix leaves it unchanged)`,
+    ),
+    ...definedOnBase(repo, sha, card).map(
+      (id) => `warning: ${id} is already defined on base: renumber it, or say the card changes that requirement`,
     ),
   ];
 }
@@ -480,6 +503,12 @@ export async function checkCard({ repo, base, target, issues, log, isFile = () =
   }
   if (exec('git', ['rev-parse', '--verify', '--quiet', '--end-of-options', `${base}^{commit}`], repo).status !== 0)
     throw new UsageError(`check-card: --base ${base} is not a commit in ${repo}`);
+  // An issue base already names as merged is not built (REQ-LINEAR-64), so its card is not judged (REQ-CARD-25).
+  const merged = ISSUE_ID.test(card.id) ? mergedCommit(repo, base, card.id) : null;
+  if (merged) {
+    log(`check-card ${card.id}: already merged on base in ${merged.sha.slice(0, 7)} (${merged.subject})`);
+    return 1;
+  }
   const judged = judgeCard(repo, base, card);
   const { sha, messages } = judged;
   // REQ-CARD-22: with no warning, the output and the exit code are as before.
