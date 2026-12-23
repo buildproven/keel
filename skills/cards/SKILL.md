@@ -41,6 +41,8 @@ issues; `keel poll` (nightly, or `keel poll --issue <ID> --merge`) builds them.
 
      <Bug only: the test, check, `keel doctor` line, or skill rule that stops this class recurring>
 
+     Recur class: <the class as `keel report --recur` prints it, for example `test test-load-flaky`>
+
      ## Requirements
 
      - REQ-<AREA>-<n>: When <trigger>, the <system> shall <observable response>.
@@ -59,6 +61,9 @@ issues; `keel poll` (nightly, or `keel poll --issue <ID> --merge`) builds them.
    list (`- src/a.js` on its own line) is rejected and the card is skipped.
 
    Keep `Root cause` and `Prevention` as headings: a `Word:` line above the first heading is read as a card header.
+   In `Prevention`, the `Recur class:` line names the failure class the card should stop, copied from
+   `keel report --recur`; every ledger row of its build records it as `prevents`, so a later report can show whether
+   the class fell (REQ-LED-23). `keel check-card` warns when a Bug card's `Prevention` has none (REQ-CARD-27).
 
    Before you name a requirement ID, check that it is free: search the repo's `docs/DESIGN.md` for `**REQ-<AREA>-<n>**`
    (`grep -n 'REQ-GATE-76\*\*' docs/DESIGN.md`). When it is already defined, take the next free number in that area. A
@@ -74,7 +79,8 @@ issues; `keel poll` (nightly, or `keel poll --issue <ID> --merge`) builds them.
    BUI-1889). Then fix or explain every warning: a `warning:` line names a locked file the fix likely needs in
    `allowEdits`, an existing test that imports a source file in `paths`, an existing test named in `paths` whose edit
    would need the other model family's approval (which one provider's quota can block), or `package.json` (or a
-   runner file) when the requirements mention a script, CI, build or test command. Add the file to `allowEdits`,
+   runner file) when the requirements mention a script, CI, build or test command, or a Bug card's `Prevention` with no
+   `Recur class:` line. Add the file to `allowEdits` (or the line to `Prevention`),
    split the card, or say in the card why the fix leaves the file unchanged. Warnings do not change the exit code, but a missed one costs a full
    gate round (BUI-2252).
 
