@@ -235,7 +235,7 @@ if (shipArgs) {
       let card;
       if (values.card && ISSUE_ID.test(values.card) && !existsSync(values.card)) {
         // An issue ID gates with the card `keel run` built it from, and its held-out dir (REQ-CARD-17, REQ-CARD-18).
-        const issues = () => linearHttpClient().listIssues(resolveProject(values.project, config, repo));
+        const issues = () => linearHttpClient().listIssues(resolveProject(values.project, config, repo, 'gate'));
         card = await gateCardForIssue({ repo, id: values.card, issues });
         log(
           `card ${card.id} from Linear: kind ${card.kind}, size ${card.size}${card.heldOut ? ', with its held-out tests' : card.heldOutExpected ? `; no held-out dir at ${card.heldOutExpected}` : ''}`,
@@ -342,7 +342,7 @@ if (shipArgs) {
       const base = values.base ?? cardBase(repo); // REQ-BASE-1, 2
       const limit = limitOption(values.limit, 1);
       const config = loadConfig(repo, base);
-      const project = resolveProject(values.project, config, repo);
+      const project = resolveProject(values.project, config, repo, isIssueRun ? 'run' : 'poll');
       if (values.issue !== undefined && !/^[A-Z]+-[0-9]+$/.test(values.issue))
         throw new UsageError(`--issue ${JSON.stringify(values.issue)} must look like BUI-123`);
       const results = await poll({
@@ -368,7 +368,7 @@ if (shipArgs) {
       // parse is still reported without git (REQ-CARD-9, REQ-CLI-18).
       const issues = () => {
         needWorkTree(command, repo);
-        return linearHttpClient().listIssues(resolveProject(values.project, loadConfig(repo, base), repo));
+        return linearHttpClient().listIssues(resolveProject(values.project, loadConfig(repo, base), repo, command));
       };
       process.exitCode = await checkCard({ repo, base, target: arg, issues, log, isFile: existsSync });
     } else if (command === 'doctor') {
