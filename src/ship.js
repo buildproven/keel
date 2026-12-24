@@ -1,4 +1,4 @@
-// keel ship: merge ready branches through a per-repo merge train around `keel gate --status` (DESIGN REQ-SHIP-1..25, 30, 31).
+// keel ship: merge ready branches through a per-repo merge train around `keel gate --status` (DESIGN REQ-SHIP-1..26, 30..36).
 //   keel ship <repo-dir> [<branch>...]                               one train: every queued branch and every local branch
 //                                                                     with an open PR (or only the named branches), ONE gate, ONE PR
 //   keel ship add <repo-dir> <branch> <card.md> <pr-title> <body.md>  queue a branch with its keel card and PR text
@@ -707,6 +707,29 @@ function gate(ctx, wt, members, id, status) {
   return { pass: r.status === 0, stage };
 }
 
+/**
+ * REQ-SHIP-35, REQ-SHIP-36: the head of a one-member train whose `keel/gate` already passed on the tree the train would
+ * gate, or null. The head must contain `origin/<base>` and the train tip must have its tree; then the head's success
+ * status proves the same gate, so ship reuses it and the train branch is that head (a base that requires `keel/gate`
+ * then sees it on the train PR). Any other train, or a status GitHub cannot give, is gated as before (REQ-SHIP-4).
+ */
+function reusableGate(ctx, wt, members, id) {
+  if (members.length !== 1) return null;
+  const { sha } = members[0];
+  if (!gitOk(wt, 'merge-base', '--is-ancestor', `origin/${ctx.base}`, sha)) return null;
+  if (git(wt, 'rev-parse', 'HEAD^{tree}') !== git(wt, 'rev-parse', `${sha}^{tree}`)) return null;
+  const r = run(
+    'gh',
+    ['api', `repos/{owner}/{repo}/commits/${sha}/status`, '--jq', '.statuses[] | select(.context == "keel/gate") | .state'],
+    { cwd: ctx.primary, allowFail: true },
+  );
+  if (r.status !== 0) {
+    log(`gate ${id}: cannot read the keel/gate status of ${sha} (exit ${r.status}): ${(r.stderr || r.stdout).trim()}; gating the train`);
+    return null;
+  }
+  return r.stdout.split('\n').some((s) => s.trim() === 'success') ? sha : null;
+}
+
 /** A train of the first `members` on a fresh worktree; returns the gate result (a sub-train of a train that merged cleanly). */
 function gatePrefix(ctx, members, id) {
   const wt = worktree(ctx);
@@ -1014,8 +1037,11 @@ function ship(repoDir, named) {
           break;
         }
         writeState(ctx, { train: id, branch, members: merged.map((m) => m.branch), step: 'gate' });
+        const reused = reusableGate(ctx, wt, merged, id);
+        if (reused) git(wt, 'checkout', '-q', '--detach', reused); // the same tree, and the commit that carries keel/gate
         git(wt, 'push', '-q', 'origin', `HEAD:refs/heads/${branch}`);
-        const g = gate(ctx, wt, merged, id, true);
+        if (reused) log(`gate ${id}: reused keel/gate on ${reused}`);
+        const g = reused ? { pass: true, stage: null } : gate(ctx, wt, merged, id, true);
         if (g.pass) {
           let done;
           try {
