@@ -795,7 +795,27 @@ function prBody(id, members) {
   return `${head}\n\n${parts.join('\n\n')}\n`;
 }
 
-function waitChecks(cwd, pr) {
+/**
+ * The train PR's state and head, asked only when GitHub calls its merge state UNKNOWN, as it does for a PR that is no
+ * longer open (REQ-SHIP-33, REQ-SHIP-34). An answer without `state` counts as open.
+ */
+function prState(cwd, pr) {
+  const text = run('gh', ['pr', 'view', pr, '--json', 'state,headRefOid'], { cwd }).stdout.trim();
+  let answer;
+  try {
+    answer = JSON.parse(text);
+  } catch {
+    // REQ-SHIP-33: only a parse failure lands here, and it stops ship with gh's answer.
+    throw new ShipError(`gh pr view ${pr} --json state,headRefOid did not answer JSON: ${text.split('\n')[0]}`);
+  }
+  return { state: answer?.state ?? 'OPEN', head: answer?.headRefOid ?? '' };
+}
+
+/**
+ * Wait until GitHub can merge the train PR at the gated head `sha`. Returns `'merged'` when GitHub merged it at that
+ * head meanwhile (its auto-merge fired, REQ-SHIP-33); a PR closed or merged at another head stops ship (REQ-SHIP-34).
+ */
+function waitChecks(cwd, pr, sha) {
   let unregistered = 0;
   let blocked = 0;
   for (;;) {
@@ -811,7 +831,15 @@ function waitChecks(cwd, pr) {
     }
     // GitHub, not the check list, decides whether the PR can merge.
     const state = run('gh', ['pr', 'view', pr, '--json', 'mergeStateStatus', '-q', '.mergeStateStatus'], { cwd }).stdout.trim();
-    if (MERGEABLE_STATES.has(state)) return;
+    if (MERGEABLE_STATES.has(state)) return 'open';
+    if (state === 'UNKNOWN') {
+      const now = prState(cwd, pr);
+      if (now.state === 'MERGED' && now.head === sha) return 'merged';
+      if (now.state !== 'OPEN')
+        throw new ShipError(
+          `${pr} is ${now.state} at ${now.head || 'an unknown head'}, not merged at the gated head ${sha}; its members stay queued`,
+        );
+    }
     const nothingFailed = r.status === 0 || /no checks reported/i.test(out);
     if (!WAITING_STATES.has(state) || !nothingFailed) {
       throw new ShipError(
@@ -872,16 +900,19 @@ function deliver(ctx, wt, members, id, branch) {
     head: sha,
     step: 'checks',
   });
-  waitChecks(ctx.primary, url);
-  finish(ctx, id, members, url, sha);
+  const merged = waitChecks(ctx.primary, url, sha) === 'merged';
+  finish(ctx, id, members, url, sha, merged);
   return { pr: url, sha };
 }
 
-/** Merge the train PR at its gated head, close each member PR, drop the members from the queue, fast-forward (REQ-SHIP-5). */
-function finish(ctx, id, members, url, sha) {
-  run('gh', ['pr', 'merge', url, '--squash', '--match-head-commit', sha], { cwd: ctx.primary });
+/**
+ * Merge the train PR at its gated head, close each member PR, drop the members from the queue, fast-forward (REQ-SHIP-5).
+ * `alreadyMerged`: GitHub merged it at that head on its own, so there is nothing to merge (REQ-SHIP-33).
+ */
+function finish(ctx, id, members, url, sha, alreadyMerged = false) {
+  if (!alreadyMerged) run('gh', ['pr', 'merge', url, '--squash', '--match-head-commit', sha], { cwd: ctx.primary });
   dropState(ctx);
-  log(`merged ${url} at ${sha}`);
+  log(alreadyMerged ? `${url} was already merged at ${sha}` : `merged ${url} at ${sha}`);
   for (const m of members) {
     if (m.pr) closeMember(ctx, m.pr.number, `Merged in merge train ${id}: ${url}`);
     dequeue(ctx.name, m.branch);
