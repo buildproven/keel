@@ -1641,6 +1641,10 @@ function gateHeld({
       // Dependency dirs stay in place; other install outputs are restored to their post-install contents after each reset.
       keep: config.shareDirs,
       preservePrepared: Boolean(config.install),
+      // A check may delete a linked dir (`git clean` keeps it, but cannot bring it back); link it again (REQ-GATE-111).
+      afterReset: (dir) => {
+        if (!config.install) linkShared(repo, dir, linkedDirs(config));
+      },
       onFallback: (e) =>
         improve.add(
           `IMPROVE: the shared ${which} checkout could not be reset, so a stage ran in a fresh worktree (REQ-GATE-59): ${e.message.split('\n')[0]}`,
