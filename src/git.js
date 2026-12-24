@@ -269,9 +269,14 @@ const cleanExclude = (path) => `/${path.replace(/\/+$/, '').replace(/[\\*?[\]]/g
  * `git clean -ffdx` that keeps only the `keep` dirs (the shared dependency dirs), then restores any other paths made by
  * `prepare` to their prepared contents, so no stage sees what an earlier one left. When the reset fails, that stage runs
  * in a fresh worktree, prepared again, and `onFallback` gets the error (REQ-GATE-59). `fn` gets the dir and what `prepare`
- * returned. `close` removes the checkout and preparation snapshot (REQ-GATE-60).
+ * returned. After each reset, `afterReset` gets the dir, so a linked dir a stage deleted is linked again (REQ-GATE-111).
+ * `close` removes the checkout and preparation snapshot (REQ-GATE-60).
  */
-export function sharedWorktree(repo, ref, { prepare = () => null, keep = [], preservePrepared = false, onFallback = () => {} } = {}) {
+export function sharedWorktree(
+  repo,
+  ref,
+  { prepare = () => null, keep = [], preservePrepared = false, afterReset = () => {}, onFallback = () => {} } = {},
+) {
   let dir = null;
   let added = false;
   let prepared = null;
@@ -299,6 +304,7 @@ export function sharedWorktree(repo, ref, { prepare = () => null, keep = [], pre
           mkdirSync(dirname(target), { recursive: true });
           cpSync(join(snapshot, path), target, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
         }
+        afterReset(dir);
       } catch (e) {
         // REQ-GATE-59: a checkout that cannot be reset is not fresh; this stage gets a fresh one and the cause is named.
         onFallback(e);
