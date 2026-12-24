@@ -27,6 +27,12 @@ const MEMORY_POLL_MS = 10_000;
 const MEMORY_LOG_MS = 5 * MIN;
 const RESET_MARGIN_MS = 2 * MIN;
 const NO_RESET_WAIT_MS = 30 * MIN; // a quota stop that names no reset
+/** The wait between ship runs refused because another ship holds the repo's lock (REQ-CHAIN-27). */
+export const SHIP_BUSY_WAIT_MS = 30_000;
+/** Ship runs refused as busy before the ship counts as failed (REQ-CHAIN-28). */
+export const SHIP_BUSY_TRIES = 120;
+/** Ship's refusal when another ship holds the repo's lock: exit 3 and this line (REQ-SHIP-2). */
+const SHIP_BUSY = /^ship: .+? is busy: /m;
 /** Poll outcomes of a built card whose branch the next `ship` takes (REQ-CHAIN-1). */
 const SHIPPED = new Set(['inReview', 'autoMerge', 'selfMerge']);
 /** Poll outcomes that need no new build, but nothing to ship: a human reviews it, or the card was already done. */
@@ -128,6 +134,14 @@ export const spawnRun =
       return { ...r, card: null, cardError: `cannot read the card record ${builtCardFile(repo, id)}: ${e.message}` };
     }
   };
+
+/** A whole number of at least `min` from environment variable `name`, else `fallback` when it is unset (REQ-CHAIN-27). */
+function envCount(name, fallback, min) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  if (!/^\d+$/.test(raw) || Number(raw) < min) throw new UsageError(`${name} must be a whole number of at least ${min} (got ${raw})`);
+  return Number(raw);
+}
 
 /** The real ship step: Keel's own `keel ship <repo> <branch...>` as a child process, never a `ship` on PATH (REQ-SHIP-25). */
 export const spawnShip = (repo, branches) => teeRun(process.execPath, [KEEL_BIN, 'ship', repo, ...branches], repo);
@@ -422,7 +436,7 @@ function saveState(file, state) {
 }
 
 /**
- * `keel chain` (REQ-CHAIN-1..8, REQ-CHAIN-20..26): build each card in order, queue each built branch with its card, run `keel ship` for the branches built since the last ship at each
+ * `keel chain` (REQ-CHAIN-1..8, REQ-CHAIN-20..28): build each card in order, queue each built branch with its card, run `keel ship` for the branches built since the last ship at each
  * `--ship` step and at the end, and keep the progress in `stateFile` after every step. Resolves `{ exitCode, state }`:
  * 0 when every card was built and every ship passed, 1 when a card failed or a ship failed, 3 when quota, memory, or the
  * network stopped the chain (the next `keel chain` of the same list resumes it).
@@ -440,6 +454,8 @@ export async function chain({
   stateFile = chainStateFile(repo),
   queue = shipQueue,
   unqueue = shipUnqueue,
+  shipWaitMs = envCount('KEEL_CHAIN_SHIP_WAIT_MS', SHIP_BUSY_WAIT_MS, 0),
+  shipTries = envCount('KEEL_CHAIN_SHIP_TRIES', SHIP_BUSY_TRIES, 1),
 }) {
   const state = startState(stateFile, repo, steps, log);
   // Cards from step `from` on that this chain has still to build (REQ-CHAIN-6).
@@ -471,7 +487,13 @@ export async function chain({
     if (!state.pending.length) return save(from);
     const branches = state.pending.map((id) => `keel/${id}`);
     log(`chain: ship ${branches.join(' ')}`);
-    const r = await ship(repo, branches);
+    let r = await ship(repo, branches);
+    // REQ-CHAIN-27, REQ-CHAIN-28: another ship holds the repo's lock; wait and run the same ship, up to shipTries runs.
+    for (let tries = 1; r.code === 3 && !r.signal && SHIP_BUSY.test(r.output ?? '') && tries < shipTries; tries++) {
+      log('chain: ship busy; waiting');
+      await sleep(shipWaitMs);
+      r = await ship(repo, branches);
+    }
     if (r.code === 0) state.pending = [];
     else {
       const { merged: done, gone, unchanged, otherFailure } = shipReport(r.output);
