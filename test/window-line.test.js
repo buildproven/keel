@@ -27,7 +27,9 @@ function gateOutput(cfg, spent = {}) {
   const state = tmp('keel-state-');
   for (const [family, tokens] of Object.entries({ codex: 950, ...spent }))
     appendFileSync(join(state, 'review-spend.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), family, tokens })}\n`);
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'CLAUDECODE' && k !== 'KEEL_AUTHOR'));
+  // BUI-2740: the operator's own Keel config (KEEL_LAST_RESORT_REVIEW=0 turns the fallback reviewer off, REQ-GATE-56)
+  // must not reach the gate under test, so every KEEL_* name is dropped, not only the ones known today.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'CLAUDECODE' && !k.startsWith('KEEL_')));
   const run = spawnSync(process.execPath, [resolve('bin/keel.js'), 'gate', '--base', 'base', '--author', 'claude'], {
     cwd: dir,
     encoding: 'utf8',
