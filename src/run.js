@@ -1,12 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
+import { awakeNow } from './awake.js';
 import { builderText, isProtected, linkedDirs, recurClass } from './config.js';
 import { changedFiles, exec, git, isDirty, revParse, withTempWorktree } from './git.js';
 import {
   cardFolders,
   failureSummary,
   gate,
+  hangsOnBase,
+  heldOutAuthorLimitSec,
+  heldOutBaseLimitSec,
   heldOutTestCommand,
   inconclusive,
   installProblem,
@@ -314,13 +318,14 @@ export function heldOutName(p, config) {
 /**
  * The heldOutName of each authored file, but only when the tests, renamed on the base checkout, still fail there as a
  * real failure that names a renamed file; otherwise the original names (a rename that breaks an import proves nothing).
+ * The renamed run gets the gate's base limit scaled from the first base run's `firstMs` (REQ-RUN-98, REQ-GATE-112).
  */
-function keptNames(dir, added, config) {
+function keptNames(dir, added, config, firstMs) {
   const renamed = added.map((p) => heldOutName(p, config));
   if (renamed.every((p, i) => p === added[i])) return added;
   const move = (from, to) => from.forEach((p, i) => p !== to[i] && renameSync(join(dir, p), join(dir, to[i])));
   move(added, renamed);
-  const r = shell(heldOutTestCommand(config, renamed), dir, config, {}, { test: true });
+  const r = shell(heldOutTestCommand(config, renamed), dir, config, {}, { test: true, limitSec: heldOutBaseLimitSec(firstMs, config) });
   move(renamed, added);
   const ok = !inconclusive(r) && r.code !== 0 && renamed.some((p, i) => p !== added[i] && r.out.includes(basename(p)));
   return ok ? renamed : added;
@@ -419,12 +424,17 @@ function authorOnce({ repo, card, hash, config, baseSha, runId, heldDir, log, de
         .filter((p) => p && (matchesAny(p, config.testGlobs) || p.split('/').some((seg) => /^heldout/i.test(seg))));
       const tests = added.filter((p) => matchesAny(p, config.testGlobs));
       if (!tests.length) return 'the author wrote no new test file';
-      const r = shell(heldOutTestCommand(config, added), dir, config, {}, { test: true });
+      // No head run exists yet, so the limit is fixed; a loop that never ends on base costs minutes (REQ-RUN-98).
+      const limitSec = heldOutAuthorLimitSec(config);
+      const start = awakeNow();
+      const r = shell(heldOutTestCommand(config, added), dir, config, {}, { test: true, limitSec });
+      const firstMs = Math.round(awakeNow() - start);
       const out = r.out.slice(-2000);
+      if (r.timedOut) return `the authored tests ${hangsOnBase(limitSec)} (REQ-RUN-98):\n${out}`;
       if (inconclusive(r)) return `the authored tests did not run (exit ${r.code}):\n${out}`;
       if (r.code === 0) return `the authored tests pass on base, so they prove nothing:\n${out}`;
       if (!tests.some((p) => r.out.includes(basename(p)))) return `the failure on base does not name an authored test file:\n${out}`;
-      const kept = keptNames(dir, added, config);
+      const kept = keptNames(dir, added, config, firstMs);
       const collision = collisions(card, kept);
       if (collision.length) return { collision }; // Nothing is written, so a retry never reuses them (REQ-RUN-63).
       // The card hash goes first and comes back last, so a half-written set is never reused (REQ-RUN-63).
@@ -472,7 +482,8 @@ function heldOutStillFails({ repo, baseSha, heldDir, config }) {
       mkdirSync(dirname(join(dir, rel)), { recursive: true });
       copyFileSync(join(heldDir, rel), join(dir, rel));
     }
-    const r = shell(heldOutTestCommand(config, files), dir, config, {}, { test: true });
+    // A run stopped at the REQ-RUN-98 limit keeps the set, as any run that cannot tell: the gate then names the hang.
+    const r = shell(heldOutTestCommand(config, files), dir, config, {}, { test: true, limitSec: heldOutAuthorLimitSec(config) });
     return inconclusive(r) || r.code !== 0;
   });
 }

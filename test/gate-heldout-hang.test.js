@@ -1,14 +1,20 @@
-// REQ-GATE-112, REQ-RUN-97 (card BUI-2843): a held-out test that passes on head but spins on base is stopped at a limit
-// taken from the head run and named `held-out-hangs-on-base`; the author prompt asks for a step limit on each loop.
+// REQ-GATE-112, REQ-RUN-97, REQ-RUN-98 (card BUI-2843): a held-out test that passes on head but spins on base is stopped
+// at a limit taken from the head run and named `held-out-hangs-on-base`; the author prompt asks for a step limit on each
+// loop, and `keel run`'s own base checks of authored tests are bounded too.
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
 import { beforeEach, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { parseCard } from '../src/config.js';
-import { gate, heldOutBaseLimitSec } from '../src/gate.js';
-import { authorPrompt } from '../src/run.js';
+import { gate, heldOutAuthorLimitSec, heldOutBaseLimitSec } from '../src/gate.js';
+import { authorPrompt, run } from '../src/run.js';
 import { FIXED_SRC, REGRESSION_TEST, commit, fixtureConfig, fixtureRepo, tmp, write } from './helpers.js';
+
+const FAKE = fileURLToPath(new URL('./fake-worker.js', import.meta.url));
 
 beforeEach(() => {
   process.env.KEEL_STATE_DIR = tmp('keel-state-');
+  process.env.KEEL_FAKE_LOG = join(tmp('keel-log-'), 'calls.jsonl');
 });
 
 // Ends on head (add is a + b); on base (a - b) add(n, 1) is never n + 1, so the loop never ends.
@@ -58,4 +64,38 @@ test('REQ-RUN-97 the held-out author prompt says each loop needs a step limit', 
   const prompt = authorPrompt({ id: 'T-1', paths: ['test/**'], text: '# T-1: x\n' });
   assert.match(prompt, /loop/i);
   assert.match(prompt, /step limit/);
+});
+
+test('REQ-RUN-98 the author base check runs to the smaller of 600 s and testTimeoutSec', () => {
+  const config = (testTimeoutSec) => ({ ...fixtureConfig(), testTimeoutSec });
+  assert.equal(heldOutAuthorLimitSec(config(3600)), 600, 'a 3600 s suite limit is cut to 600 s');
+  assert.equal(heldOutAuthorLimitSec(config(300)), 300, 'a shorter testTimeoutSec is kept');
+});
+
+test('REQ-RUN-98 authored tests that spin on base stop the run held-out-author, naming the hang, within the limit', () => {
+  const { dir } = fixtureRepo();
+  const author = {
+    provider: 'exec',
+    model: 'exec-author',
+    effort: 'high',
+    command: [
+      'node',
+      '-e',
+      `const fs = require('fs');
+fs.readFileSync(0, 'utf8');
+fs.mkdirSync('test', { recursive: true });
+fs.writeFileSync('test/held.test.js', ${JSON.stringify(SPINS_ON_BASE)});
+console.log(JSON.stringify({ total_cost_usd: 0.01, usage: { input_tokens: 1, output_tokens: 1 } }));`,
+    ],
+  };
+  const builder = { provider: 'exec', model: 'exec-good', effort: 'low', command: ['node', FAKE, 'good'] };
+  const card = parseCard('# T-4: fix add\nkind: bug\nsize: M\n\n## Requirements\n- REQ-ADD-1: add(a, b) shall return a + b.\n');
+  const start = Date.now();
+  const r = run({ repo: dir, card, config: fixtureConfig({ tiers: [builder, author], heldOutAuthorTier: 1, testTimeoutSec: 3 }) });
+  const sec = (Date.now() - start) / 1000;
+  assert.equal(r.pass, false);
+  assert.equal(r.stopped, 'held-out-author');
+  assert.match(r.failure, /stopped at 3 s/, 'the failure names the limit');
+  assert.match(r.failure, /a loop waits for a state base never reaches/);
+  assert.ok(sec < 25, `the run ended in ${sec} s`);
 });

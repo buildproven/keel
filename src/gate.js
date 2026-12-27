@@ -1414,6 +1414,15 @@ export const heldOutBaseLimitSec = (headMs, config) =>
     Math.max(HELD_OUT_BASE_FLOOR_SEC, Math.ceil((HELD_OUT_BASE_FACTOR * headMs) / 1000)),
   );
 
+const HELD_OUT_AUTHOR_BASE_SEC = 600; // the author's base check (REQ-RUN-98): no head run exists yet to scale from
+
+/** The awake-time limit of `keel run`'s base check of authored held-out tests (REQ-RUN-98): 600 s, or testTimeoutSec when less. */
+export const heldOutAuthorLimitSec = (config) => Math.min(commandLimitSec(null, config, { test: true }), HELD_OUT_AUTHOR_BASE_SEC);
+
+/** Why a held-out run on base was stopped at `limitSec` (REQ-GATE-112, REQ-RUN-98). */
+export const hangsOnBase = (limitSec) =>
+  `on base were stopped at ${limitSec} s of awake time: a loop waits for a state base never reaches; give each loop a step limit so it fails on base`;
+
 /**
  * Held-out tests (REQ-GATE-10): required for M/L bug/feature cards. They must pass on head and, for
  * bug/feature, fail on base — which also proves they ran. Problems never carry the path.
@@ -1455,9 +1464,7 @@ function heldOut(ctx) {
     if (onBase.timedOut)
       return {
         ...fail('held-out', 'held-out-hangs-on-base', {
-          detail:
-            `the held-out tests passed on head in ${Math.ceil(onHead.ms / 1000)} s, but on base were stopped at ${limitSec} s of awake ` +
-            `time (REQ-GATE-112): a loop waits for a state base never reaches; give each loop a step limit so it fails on base`,
+          detail: `the held-out tests passed on head in ${Math.ceil(onHead.ms / 1000)} s, but ${hangsOnBase(limitSec)} (REQ-GATE-112)`,
         }),
         privateOutput: tail(onBase.out),
       };
