@@ -266,6 +266,8 @@ export const authorPrompt = (card, defect, forbidden = []) =>
     ...folderLine(card),
     'Each test must fail on the current code because the required behavior is missing, and pass once the card is implemented as written.',
     'Test only behavior the card states, through interfaces the card or the existing code names. Do not depend on new internal names the card does not give.',
+    // REQ-RUN-97: a loop that waits for a state the current code never reaches spins on base until the gate stops it.
+    'Give each loop a step limit (such as `for (let i = 0; i < 10000 && !done; i++)`) and fail the test when the limit is reached, so a test fails on the current code and never waits forever.',
     // REQ-RUN-66: the builder writes its own fixtures; a shared support path would make the gate refuse to copy.
     'Put every support file you add (fixtures, data, helpers) under a directory or file name that starts with `heldout`, such as `tests/fixtures/heldout-<topic>/`, so the builder never writes the same path.',
     // A re-authoring after a defect check (REQ-RUN-46) must not write the same defect again.
