@@ -526,9 +526,10 @@ export function staticStage({ repo, base, card, config }) {
 /**
  * Configured commands run without secret-looking (REQ-RUN-12) or coding-agent (REQ-GATE-51) environment variables. The
  * test command, and a test-files or held-out command (`test: true`), runs to `testTimeoutSec` of awake time, every
- * other command to 900 s (REQ-GATE-75), and gets the gate's core share as its worker cap (REQ-SLOT-5).
+ * other command to 900 s (REQ-GATE-75), and gets the gate's core share as its worker cap (REQ-SLOT-5). A `limitSec` sets
+ * a shorter limit for one run: the held-out run on base (REQ-GATE-112).
  */
-export function shell(command, dir, config, extraEnv = {}, { test = false } = {}) {
+export function shell(command, dir, config, extraEnv = {}, { test = false, limitSec = null } = {}) {
   // REQ-GATE-74: the command writes its stdout and stderr straight to files, never to a pipe. A pipe holds only what
   // its reader has taken; the rest waits in the writer's memory and is lost when the writer ends first (a runner's
   // `process.exit`, `--test-force-exit`): on Linux CI the saved log kept 172 of 402 lines (BUI-2260). Node writes to a
@@ -544,7 +545,7 @@ export function shell(command, dir, config, extraEnv = {}, { test = false } = {}
       ...extraEnv,
     };
     const r = withDefaultSignals(() =>
-      sh(`exec ${launch.map(quote).join(' ')}`, dir, { env, timeoutSec: commandLimitSec(command, config, { test }) }),
+      sh(`exec ${launch.map(quote).join(' ')}`, dir, { env, timeoutSec: limitSec ?? commandLimitSec(command, config, { test }) }),
     );
     // A run that failed or was stopped may leave a dev server it started holding its port (REQ-GATE-18); one that
     // passed stopped its own (a test runner closes its webServer). Only those are looked for: a lookup costs ~40 ms.
@@ -1381,7 +1382,7 @@ export function cardFolders(paths) {
  * gate's shared head checkout (REQ-GATE-57), base in the shared base checkout red proof uses (REQ-GATE-90); each is
  * reset before the stage, so no file another stage overlaid is left.
  */
-function runHeldOut({ repo, base, head, card, config, onHead, onBase }, ref, files) {
+function runHeldOut({ repo, base, head, card, config, clock, onHead, onBase }, ref, files, limitSec = null) {
   const shared = { [head]: onHead, [base]: onBase }[ref];
   const checkout = shared ?? ((fn) => withTempWorktree(repo, ref, (dir) => fn(dir, { installed: prepareCheckout(repo, dir, config) })));
   return checkout((dir, { installed }) => {
@@ -1393,9 +1394,34 @@ function runHeldOut({ repo, base, head, card, config, onHead, onBase }, ref, fil
       if (existsSync(join(dir, rel))) return { error: 'held-out-overwrite' };
       if (writeInside(dir, rel, (t) => copyFileSync(join(card.heldOut, rel), t))) return { error: 'unsafe-path' };
     }
-    return shell(heldOutTestCommand(config, files), dir, config, {}, { test: true });
+    // Only the command is timed, on the awake clock: the base limit comes from it (REQ-GATE-112).
+    const start = clock();
+    const r = shell(heldOutTestCommand(config, files), dir, config, {}, { test: true, limitSec });
+    return { ...r, ms: Math.round(clock() - start) };
   });
 }
+
+const HELD_OUT_BASE_FLOOR_SEC = 120; // the shortest base limit (REQ-GATE-112): a slow start on base is no hang
+const HELD_OUT_BASE_FACTOR = 5; // times the head run's awake time (REQ-GATE-112)
+
+/**
+ * The awake-time limit of the held-out run on base (REQ-GATE-112): the larger of 120 s and 5 times the head run's
+ * `headMs`, rounded up to a second, never past the `testTimeoutSec` every held-out run has (REQ-GATE-75).
+ */
+export const heldOutBaseLimitSec = (headMs, config) =>
+  Math.min(
+    commandLimitSec(null, config, { test: true }),
+    Math.max(HELD_OUT_BASE_FLOOR_SEC, Math.ceil((HELD_OUT_BASE_FACTOR * headMs) / 1000)),
+  );
+
+const HELD_OUT_AUTHOR_BASE_SEC = 600; // the author's base check (REQ-RUN-98): no head run exists yet to scale from
+
+/** The awake-time limit of `keel run`'s base check of authored held-out tests (REQ-RUN-98): 600 s, or testTimeoutSec when less. */
+export const heldOutAuthorLimitSec = (config) => Math.min(commandLimitSec(null, config, { test: true }), HELD_OUT_AUTHOR_BASE_SEC);
+
+/** Why a held-out run on base was stopped at `limitSec` (REQ-GATE-112, REQ-RUN-98). */
+export const hangsOnBase = (limitSec) =>
+  `on base were stopped at ${limitSec} s of awake time: a loop waits for a state base never reaches; give each loop a step limit so it fails on base`;
 
 /**
  * Held-out tests (REQ-GATE-10): required for M/L bug/feature cards. They must pass on head and, for
@@ -1430,8 +1456,18 @@ function heldOut(ctx) {
   if (onHead.code !== 0)
     return { ...fail('held-out', 'held-out-fails-on-head'), privateOutput: tail(onHead.out), failing: failingTests(onHead.out) };
   if (needsProof(card)) {
-    const onBase = runHeldOut(ctx, base, files);
+    // A synchronous loop that waits for the feature never ends on base, and no runner can time out its own worker:
+    // the limit comes from the head run, so a hang costs minutes, not testTimeoutSec (REQ-GATE-112).
+    const limitSec = heldOutBaseLimitSec(onHead.ms, config);
+    const onBase = runHeldOut(ctx, base, files, limitSec);
     if (onBase.error) return fail('held-out', onBase.error, onBase.extra);
+    if (onBase.timedOut)
+      return {
+        ...fail('held-out', 'held-out-hangs-on-base', {
+          detail: `the held-out tests passed on head in ${Math.ceil(onHead.ms / 1000)} s, but ${hangsOnBase(limitSec)} (REQ-GATE-112)`,
+        }),
+        privateOutput: tail(onBase.out),
+      };
     if (onBase.code === 0 || inconclusive(onBase)) return { ...fail('held-out', 'held-out-not-executed'), privateOutput: tail(onBase.out) };
   }
   return { name: 'held-out', pass: true, problems: [], privateOutput: tail(onHead.out) };
