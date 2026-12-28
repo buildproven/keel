@@ -29,14 +29,16 @@ test('REQ-BENCH-2 test.sh sets its TERM/INT/HUP trap before it starts the contai
 });
 
 // `run` records its pid, sends TERM to the script that started it at once (the earliest moment a signal can find a
-// started container), then hangs like a stuck container until `kill`/`stop`/`rm` ends it or it gets TERM itself.
+// started container), then hangs like a stuck container until `kill`/`stop`/`rm` ends it or it gets TERM itself. Its
+// sleep holds no output: test.sh may KILL the client before its trap runs, and an orphan sleep that kept test.sh's stdout
+// open delayed `close` past the test's time limit.
 const FAKE_DOCKER = `#!/bin/sh
 log="$FAKE_DOCKER_LOG"
 printf '%s\\n' "$*" >> "$log"
 case "$1" in
   run)
     echo $$ > "$log.run.pid"
-    sleep 60 &
+    sleep 60 >/dev/null 2>&1 &
     child=$!
     trap 'kill $child 2>/dev/null; exit 137' TERM
     kill -TERM "$PPID"
