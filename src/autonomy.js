@@ -20,6 +20,7 @@ const NOT_A_RUN = new Set([
   'self-merge',
   'self-merged',
   'self-merge-closed',
+  'check-rerun', // one rerun of a red check on a certified PR (REQ-MERGE-11)
   'refined', // the refine step before a build (REQ-LINEAR-33)
   'split', // the issue became sub-issues; each is a run of its own (REQ-LINEAR-33)
 ]);

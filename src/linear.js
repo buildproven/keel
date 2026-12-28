@@ -10,7 +10,8 @@ export const SELF_MERGE_ROWS = ['self-merge', 'self-merged', 'self-merge-failed'
 
 // A `refined` row (REQ-LINEAR-33) is the step before a build, not an attempt; the build's own outcome follows it.
 // A `held` row (REQ-LINEAR-37) records filing that waits for room in the workspace.
-const SKIP_ROWS = ['filed', 'appended', 'found', 'dup', 'stale', 'file-error', 'held', 'refined'];
+// A `check-rerun` row (REQ-MERGE-11) is one rerun of a red check on a certified PR.
+const SKIP_ROWS = ['filed', 'appended', 'found', 'dup', 'stale', 'file-error', 'held', 'refined', 'check-rerun'];
 
 /** Every issue id previously attempted by `keel poll` for this repo (REQ-LINEAR-6). */
 export function attemptedIssueIds(repo) {
@@ -81,6 +82,18 @@ export const notKeelIssueIds = (repo) => issueIdsWithLatest(repo, 'notKeel');
 
 /** Issues whose latest poll outcome for this repo is `skipped` (REQ-LINEAR-3): unmapped until their text is a card (REQ-LINEAR-46). */
 export const skippedIssueIds = (repo) => issueIdsWithLatest(repo, 'skipped');
+
+/** The issue's keel block with its white space collapsed, or '' (REQ-LINEAR-67): what a stopped build was scoped by. */
+export const keelBlock = (issue) => (KEEL_BLOCK.exec(issue.description ?? '')?.[1] ?? '').replace(/\s+/g, ' ').trim();
+
+/**
+ * True when the issue's latest outcome for this repo is a stop that recorded its keel block, and the block is another
+ * one now (REQ-LINEAR-67): a person corrected the card, so the poll builds it again.
+ */
+export function correctedSinceStop(repo, issue) {
+  const stopped = latestPollRow(repo, issue.id)?.detail?.stoppedBlock;
+  return typeof stopped === 'string' && stopped !== keelBlock(issue);
+}
 
 /** True when the issue's current text maps to a valid card (REQ-LINEAR-46). */
 export function mapsToCard(issue) {
