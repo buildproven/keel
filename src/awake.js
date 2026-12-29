@@ -14,6 +14,16 @@ const WATCHDOG = fileURLToPath(import.meta.url);
 const FORWARD = ['SIGTERM', 'SIGINT', 'SIGHUP'];
 /** How long a stopped command's process group has after SIGTERM before SIGKILL (REQ-GATE-82). */
 const KILL_AFTER_MS = 5000;
+/**
+ * The grace of a watchdog under another one (REQ-GATE-113), which each watchdog sets for its command. It is a fifth of its
+ * own, so the inner SIGKILL comes before that of the outer watchdog and of the gate's launcher (2 s, REQ-GATE-110),
+ * which would otherwise end the inner watchdog first and leave its command, in a group of its own, running for good.
+ */
+const GRACE_ENV = 'KEEL_NESTED_STOP_GRACE_MS';
+const graceMs = () => {
+  const given = Number(process.env[GRACE_ENV]);
+  return given > 0 && given < KILL_AFTER_MS ? given : KILL_AFTER_MS;
+};
 
 /** The tick of a timeout: a twentieth of it, 20 ms to 1 s. A gap over ten ticks is suspended time. */
 export const tickFor = (timeoutMs) => Math.min(1000, Math.max(20, Math.floor(timeoutMs / 20)));
@@ -66,7 +76,7 @@ function parseNote(raw) {
  * command left behind may hold the command's pipes, but never the caller's, so the caller is not kept waiting.
  * The command runs in a process group of its own, and every signal goes to the whole group, so nothing it started is
  * left running (REQ-GATE-82, REQ-GATE-83): on a timeout or a forwarded signal, the group gets that signal, then SIGKILL
- * `KILL_AFTER_MS` later if any member remains, and the watchdog exits once the group is empty or killed. When the
+ * `graceMs()` later if any member remains, and the watchdog exits once the group is empty or killed. When the
  * command exits by itself, what is still in its group gets SIGKILL at once. A process that left the group (`setsid`)
  * is out of reach; it holds only the command's pipes, which the timeout drops as before. On macOS a process forked while
  * the group is signalled can miss the signal (killpg does not wait for a fork in progress); the SIGKILL ends it.
@@ -78,7 +88,9 @@ function watch(timeoutMs, cmd, args) {
   let awake = 0;
   let suspended = 0; // the gaps not counted as awake (REQ-GATE-69)
   let last = performance.now();
-  const child = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+  const grace = graceMs();
+  const env = { ...process.env, [GRACE_ENV]: String(Math.max(50, Math.floor(grace / 5))) };
+  const child = spawn(cmd, args, { env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
   /** Signal the command's process group; false when the group is gone (a member we may not signal still counts). */
   const group = (signal) => {
     try {
@@ -138,7 +150,7 @@ function watch(timeoutMs, cmd, args) {
     killer ??= setTimeout(() => {
       killed = true;
       group('SIGKILL');
-    }, KILL_AFTER_MS);
+    }, grace);
   };
   const forward = Object.fromEntries(FORWARD.map((s) => [s, () => end(s)]));
   for (const s of FORWARD) process.on(s, forward[s]);
