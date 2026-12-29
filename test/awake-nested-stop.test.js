@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { shell } from '../src/gate.js';
 import { sh } from '../src/git.js';
 import { tmp, write } from './helpers.js';
 
@@ -49,5 +50,26 @@ test('REQ-GATE-113 each level gives its command a fifth of its own wait; an abse
   };
   for (const value of [undefined, '', 'x', '0', '-1', '9000']) assert.equal(seen(value), '1000', String(value));
   assert.equal(seen('1000'), '200');
-  assert.equal(seen('100'), '50');
+  assert.equal(seen('100'), '20');
+  assert.equal(seen('3'), '1');
+});
+
+test('REQ-GATE-113 a gate under a watchdog stops its command before its own watchdog ends the launcher', async () => {
+  const dir = tmp();
+  const file = join(dir, 'p');
+  const before = process.env.KEEL_NESTED_STOP_GRACE_MS;
+  process.env.KEEL_NESTED_STOP_GRACE_MS = '1000';
+  try {
+    const r = shell('echo $$ > p; trap "" TERM; sleep 40; :', dir, { workerEnvAllow: [] }, {}, { limitSec: 2 });
+    assert.equal(r.timedOut, true);
+    const pid = pidIn(file);
+    assert.ok(pid, 'the command never started');
+    for (const end = Date.now() + 500; alive(pid) && Date.now() < end;) await delay(50);
+    assert.equal(alive(pid), false, `command ${pid} still runs`);
+  } finally {
+    if (before === undefined) delete process.env.KEEL_NESTED_STOP_GRACE_MS;
+    else process.env.KEEL_NESTED_STOP_GRACE_MS = before;
+    const pid = pidIn(file);
+    if (pid && alive(pid)) process.kill(pid, 'SIGKILL');
+  }
 });

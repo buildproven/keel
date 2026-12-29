@@ -16,8 +16,8 @@ const FORWARD = ['SIGTERM', 'SIGINT', 'SIGHUP'];
 const KILL_AFTER_MS = 5000;
 /**
  * The grace of a watchdog under another one (REQ-GATE-113), which each watchdog sets for its command. It is a fifth of its
- * own, so the inner SIGKILL comes before that of the outer watchdog and of the gate's launcher (2 s, REQ-GATE-110),
- * which would otherwise end the inner watchdog first and leave its command, in a group of its own, running for good.
+ * own, and the gate's launcher (REQ-GATE-110) between the two waits two fifths, so each inner SIGKILL comes before the
+ * outer one, which would otherwise end the inner watchdog first and leave its command, in a group of its own, running for good.
  */
 const GRACE_ENV = 'KEEL_NESTED_STOP_GRACE_MS';
 const graceMs = () => {
@@ -89,7 +89,7 @@ function watch(timeoutMs, cmd, args) {
   let suspended = 0; // the gaps not counted as awake (REQ-GATE-69)
   let last = performance.now();
   const grace = graceMs();
-  const env = { ...process.env, [GRACE_ENV]: String(Math.max(50, Math.floor(grace / 5))) };
+  const env = { ...process.env, [GRACE_ENV]: String(Math.max(1, Math.floor(grace / 5))) };
   const child = spawn(cmd, args, { env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
   /** Signal the command's process group; false when the group is gone (a member we may not signal still counts). */
   const group = (signal) => {
