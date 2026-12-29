@@ -1483,14 +1483,14 @@ export const hangsOnBase = (limitSec) =>
   `on base were stopped at ${limitSec} s of awake time: a loop waits for a state base never reaches; give each loop a step limit so it fails on base`;
 
 /**
- * Held-out tests (REQ-GATE-10): required for M/L bug/feature cards. They must pass on head and, for
- * bug/feature, fail on base — which also proves they ran. Problems never carry the path.
+ * The held-out rules that need only the card and the file system (REQ-GATE-10, REQ-GATE-120): `held-out-required`,
+ * `held-out-missing` and `held-out-empty`. The gate runs this right after its static checks, before any install or
+ * command, so a card fault costs seconds, not a suite run. Null when nothing is wrong or no held-out tests are due.
  */
-function heldOut(ctx) {
-  const { base, head, card, config } = ctx;
-  const required = config.heldOutRequired.includes(card.size) && needsProof(card);
+function heldOutCard(ctx) {
+  const { card, config } = ctx;
   if (!card.heldOut) {
-    if (!required) return null;
+    if (!(config.heldOutRequired.includes(card.size) && needsProof(card))) return null;
     // An issue card gated by `keel gate --card <ISSUE-ID>` names the dir `keel run` writes (REQ-CARD-18).
     const where = card.heldOutExpected
       ? {
@@ -1501,8 +1501,19 @@ function heldOut(ctx) {
     return fail('held-out', 'held-out-required', { size: card.size, ...where });
   }
   if (!isAbsolute(card.heldOut) || !existsSync(card.heldOut)) return fail('held-out', 'held-out-missing');
+  if (!listFiles(card.heldOut).length) return fail('held-out', 'held-out-empty');
+  return null;
+}
+
+/**
+ * Held-out tests (REQ-GATE-10): required for M/L bug/feature cards. They must pass on head and, for
+ * bug/feature, fail on base — which also proves they ran. Problems never carry the path. `heldOutCard` already
+ * passed, so a card with no `heldOut` here needs none.
+ */
+function heldOut(ctx) {
+  const { base, head, card, config } = ctx;
+  if (!card.heldOut) return null;
   const files = listFiles(card.heldOut);
-  if (!files.length) return fail('held-out', 'held-out-empty');
   const onHead = runHeldOut(ctx, head, files);
   if (onHead.error) return fail('held-out', onHead.error, onHead.extra);
   // A run stopped at its limit is not a failing test (REQ-GATE-75): name the limit, never `failing: []`.
@@ -1769,7 +1780,20 @@ function gateHeld({
   let waitMs = 0;
   let slotsTaken = 0;
   try {
-    for (const stage of [staticChecks, secretsStage, candidateStages, redProof, testEditProof, heldOut, mutation, testEdits, review]) {
+    // The card-only held-out rules fail before any install or command runs (REQ-GATE-120).
+    const stages = [
+      staticChecks,
+      heldOutCard,
+      secretsStage,
+      candidateStages,
+      redProof,
+      testEditProof,
+      heldOut,
+      mutation,
+      testEdits,
+      review,
+    ];
+    for (const stage of stages) {
       if (failed()) break;
       const run = () => timed(() => [stage(ctx)].flat().filter(Boolean), clock);
       const asked = Date.now();
