@@ -5,7 +5,9 @@ import { judgeCard, uncoveredTraceability } from './check-card.js';
 import {
   attemptedIssueIds,
   cardFromIssue,
+  correctedSinceStop,
   filedToday,
+  keelBlock,
   latestPollRow,
   mapsToCard,
   notKeelIssueIds,
@@ -80,7 +82,7 @@ function reservedComment({ failure, worktree }) {
 }
 
 function blockedComment({ failure, worktree }) {
-  return `keel: the worker reported the card blocked, so no stronger model was tried (REQ-RUN-13).\n\n${trim(failure)}\n\nFix the card or the repo, then retry with \`keel poll --issue <ID>\`. Worktree kept at ${worktree}.`;
+  return `keel: the worker reported the card blocked, so no stronger model was tried (REQ-RUN-13).\n\n${trim(failure)}\n\nFix the card or the repo, then retry with \`keel poll --issue <ID>\`. Worktree kept at ${worktree}. After an edit of the card's keel block, the next poll builds it again by itself (REQ-LINEAR-67).`;
 }
 
 /** The comment that closes an issue proven already done (REQ-LINEAR-30): the worker's claim and the evidence that held. */
@@ -1403,7 +1405,7 @@ async function reportRun({ repo, base, config, client, issue, result, log, proje
   }
   if (result.stopped === 'config') {
     await client.comment(issue.id, noted(result.failure));
-    return { outcome: 'blocked', issue: issue.id, result };
+    return { outcome: 'blocked', issue: issue.id, result, detail: { stoppedBlock: keelBlock(issue) } };
   }
   if (result.stopped === 'base-red') {
     const held = await holdOnBaseRed({ client, issue, result, project, log });
@@ -1421,10 +1423,10 @@ async function reportRun({ repo, base, config, client, issue, result, log, proje
     }
     const unproven = done ? `\n\nThe worker says the card is already satisfied, but the evidence did not hold: ${done.why}.` : '';
     await client.comment(issue.id, noted(`${blockedComment(result)}${unproven}`));
-    return { outcome: 'blocked', issue: issue.id, result };
+    return { outcome: 'blocked', issue: issue.id, result, detail: { stoppedBlock: keelBlock(issue) } };
   }
   await client.comment(issue.id, noted(failedComment(result)));
-  return { outcome: 'failed', issue: issue.id, result };
+  return { outcome: 'failed', issue: issue.id, result, detail: { stoppedBlock: keelBlock(issue) } };
 }
 
 /** Whether `text` names every red file (REQ-POLL-1, -2), or, with none named, is the suite's fix card title. */
@@ -1687,6 +1689,8 @@ export async function poll({
     // A skipped issue whose text now maps to a card, as when its keel block was fixed, is picked again (REQ-LINEAR-46).
     const unmapped = skippedIssueIds(repo);
     for (const i of issues) if (unmapped.has(i.id) && mapsToCard(i)) attempted.delete(i.id);
+    // A blocked or failed issue whose keel block a person corrected since is picked again (REQ-LINEAR-67).
+    for (const i of issues) if (attempted.has(i.id) && correctedSinceStop(repo, i)) attempted.delete(i.id);
     const skipped = new Map();
     const waits = new Map();
     const human = new Map();

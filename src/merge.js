@@ -26,17 +26,22 @@ export function pendingSelfMerges(repo) {
 
 /**
  * The checks on the certified SHA (REQ-MERGE-2): every check run, commit status, and workflow run must have completed
- * successfully, and `keel/gate` must be among them. Returns { failed, waiting } as lists of names.
+ * successfully, and `keel/gate` must be among them. Returns { failed, waiting } as lists of names, and `rerun`: the IDs
+ * of the failed workflow runs when only Actions checks failed, else none (REQ-MERGE-11).
  */
 function checkState(repo, rollup, sha) {
   const failed = [];
   const waiting = [];
+  const rerun = [];
+  let statusFailed = false;
   let gate = false;
   for (const c of rollup ?? []) {
     if (c.__typename === 'StatusContext') {
       if (c.context === GATE_CONTEXT && c.state === 'SUCCESS') gate = true;
       if (c.state === 'SUCCESS') continue;
-      (['PENDING', 'EXPECTED'].includes(c.state) ? waiting : failed).push(c.context);
+      const pending = ['PENDING', 'EXPECTED'].includes(c.state);
+      (pending ? waiting : failed).push(c.context);
+      if (!pending) statusFailed = true;
     } else {
       if (c.status !== 'COMPLETED') waiting.push(c.name);
       else if (!OK_CONCLUSIONS.has(c.conclusion)) failed.push(c.name);
@@ -52,7 +57,7 @@ function checkState(repo, rollup, sha) {
       '--paginate',
       `repos/{owner}/{repo}/actions/runs?head_sha=${sha}&per_page=100`,
       '--jq',
-      '[.workflow_runs[] | {name, status, conclusion}]',
+      '[.workflow_runs[] | {id, name, status, conclusion}]',
     ],
     repo,
   );
@@ -64,10 +69,19 @@ function checkState(repo, rollup, sha) {
       .filter((l) => l.trim())
       .flatMap((l) => JSON.parse(l))) {
       if (w.status !== 'completed') waiting.push(`workflow ${w.name}`);
-      else if (!OK_CONCLUSIONS.has(String(w.conclusion).toUpperCase())) failed.push(`workflow ${w.name}`);
+      else if (!OK_CONCLUSIONS.has(String(w.conclusion).toUpperCase())) {
+        failed.push(`workflow ${w.name}`);
+        if (w.id) rerun.push(String(w.id));
+      }
     }
-  return { failed, waiting };
+  return { failed, waiting, rerun: statusFailed ? [] : rerun };
 }
+
+/** True when Keel already reran the red checks of this PR head (REQ-MERGE-11). */
+const reran = (repo, p) =>
+  readJsonl(pollLedgerFile()).some(
+    (r) => r.repo === repo && r.outcome === 'check-rerun' && r.detail?.pr === p.pr && r.detail?.sha === p.sha,
+  );
 
 /** The PR's state and auto-merge request after a merge race, or null when `gh pr view` fails. */
 function prAfterMerge(repo, pr) {
@@ -77,7 +91,7 @@ function prAfterMerge(repo, pr) {
 
 /**
  * What to do with one pending self-merge now (REQ-MERGE-2..7): `{ act: 'merge' }`, `{ act: 'wait', why }`,
- * `{ act: 'fail', reason }`, `{ act: 'settle', outcome }`, or `{ act: 'skip', why }`.
+ * `{ act: 'rerun', ids, why }`, `{ act: 'fail', reason }`, `{ act: 'settle', outcome }`, or `{ act: 'skip', why }`.
  */
 function decide(repo, p, timeoutMinutes, now) {
   const view = exec(
@@ -97,7 +111,12 @@ function decide(repo, p, timeoutMinutes, now) {
   // A conflict is REQ-LINEAR-23's: the poll closes the PR and builds the issue again.
   if (pr.mergeable === 'CONFLICTING') return { act: 'skip', why: 'conflicts with its base; left to the conflict rebuild' };
   if (pr.isDraft) return { act: 'fail', reason: 'the PR is a draft' };
-  const { failed, waiting } = checkState(repo, pr.statusCheckRollup, p.sha);
+  const { failed, waiting, rerun } = checkState(repo, pr.statusCheckRollup, p.sha);
+  const again = reran(repo, p);
+  if (failed.length && rerun.length && !again) return { act: 'rerun', ids: rerun, why: `failed ${failed.join(', ')}` };
+  // BLOCKED with nothing left to wait for: a required check is red twice, so GitHub never merges it (REQ-MERGE-11).
+  if (failed.length && again && !waiting.length && pr.mergeStateStatus === 'BLOCKED')
+    return { act: 'fail', reason: `check ${failed.join(', ')} failed again after one rerun` };
   if (failed.length)
     return autoMerge
       ? { act: 'wait', why: `GitHub auto-merge remains armed despite failed check ${failed.join(', ')}` }
@@ -162,7 +181,14 @@ export async function finishSelfMerges({ repo, config, client, log, now = Date.n
         else d = { act: 'fail', reason: `gh pr merge failed: ${out(m)}` };
       }
     }
-    if (d.act === 'wait') log(`${label}: self-merge waits for ${d.why}`);
+    if (d.act === 'rerun') {
+      // Recorded first, so a red check is rerun once whatever gh answers (REQ-MERGE-11).
+      recordPollAttempt(repo, { issue: p.issue, outcome: 'check-rerun', detail: { pr: p.pr, sha: p.sha, runs: d.ids } });
+      for (const id of d.ids) {
+        const r = exec('gh', ['run', 'rerun', id, '--failed'], repo);
+        log(`${label}: ${r.status === 0 ? 'reran' : 'could not rerun'} the ${d.why} of ${p.pr} once${r.status === 0 ? '' : `: ${out(r)}`}`);
+      }
+    } else if (d.act === 'wait') log(`${label}: self-merge waits for ${d.why}`);
     else if (d.act === 'skip') log(`${label}: self-merge of ${p.pr} ${d.why}`);
     else if (d.act === 'settle') {
       recordPollAttempt(repo, { issue: p.issue, outcome: d.outcome, detail: { pr: p.pr, sha: p.sha } });
