@@ -27,7 +27,9 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { recurClass } from './config.js';
 import { checkEnv } from './env.js';
+import { stateDir as keelStateDir } from './ledger.js';
 import { builtCardFile } from './run.js';
+import { OPEN_HOLD_MS, fixedSlots, withGateSlot } from './slots.js';
 
 const STATE = process.env.SHIP_STATE_DIR ?? join(homedir(), '.local', 'state', 'keel', 'ship');
 const POLL_MS = Number(process.env.SHIP_POLL_MS ?? 15000);
@@ -694,6 +696,23 @@ function mergeAll(wt, members, id, policy) {
   return { merged, conflicts };
 }
 
+/**
+ * Push the train tip (REQ-SHIP-4). A repo's `pre-push` hook often runs its whole suite, so while git would run one here
+ * the push holds a machine-wide gate slot, as `keel test` does (REQ-SLOT-2). A refused push keeps its whole output in a
+ * file: the last lines alone name no failing test (REQ-SHIP-37).
+ */
+function pushTrain(ctx, wt, id, branch) {
+  const push = () => run('git', ['push', '-q', 'origin', `HEAD:refs/heads/${branch}`], { cwd: wt, allowFail: true });
+  const hook = resolve(wt, git(wt, 'rev-parse', '--git-path', 'hooks/pre-push'));
+  const slot = { dir: join(keelStateDir(), 'locks'), cap: fixedSlots(), log, holdMs: OPEN_HOLD_MS };
+  const r = existsSync(hook) ? withGateSlot(slot, push) : push();
+  if (r.status === 0) return;
+  const out = `${r.stderr}${r.stdout}`.trim();
+  const file = join(stateDir(ctx.name), `push-${id}.log`);
+  writeFileSync(file, `${out}\n`);
+  throw new ShipError(`git push of ${branch} failed (exit ${r.status}); whole output in ${file}:\n${out.split('\n').slice(-8).join('\n')}`);
+}
+
 /** One `keel gate` on the train tip with the combined card; the failing stage comes from keel's `keel: FAIL <stage>` lines (REQ-SHIP-14). */
 function gate(ctx, wt, members, id, status) {
   const dir = mkdtempSync(join(ctx.scratch, 'card-'));
@@ -1031,7 +1050,7 @@ function ship(repoDir, named) {
           break;
         }
         writeState(ctx, { train: id, branch, members: merged.map((m) => m.branch), step: 'gate' });
-        git(wt, 'push', '-q', 'origin', `HEAD:refs/heads/${branch}`);
+        pushTrain(ctx, wt, id, branch);
         const g = gate(ctx, wt, merged, id, true);
         if (g.pass) {
           let done;
