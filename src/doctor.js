@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnAwake } from './awake.js';
 import { LINEAR_ISSUE_LIMIT, LINEAR_WARN_AT } from './config.js';
@@ -266,6 +266,25 @@ export function setupAdvice(config) {
       `dailyBudgetUsd ${config.dailyBudgetUsd} counts list-price estimates, not what a Claude or Codex subscription charges, and stops the poll early; planLimits (${config.planLimits ? `5h ${config.planLimits.fiveHour}%, week ${config.planLimits.week}%` : 'off'}) guards the plan windows: remove dailyBudgetUsd unless the tiers bill an API key`,
     );
   return advice;
+}
+
+/**
+ * A `WARN` for each codex tier whose model Codex does not list (REQ-CLI-25), from the model list Codex itself keeps in
+ * `models_cache.json`. No file (Codex not installed, or never run) or a file without a list says nothing.
+ */
+export function codexModelAdvice(config, file = join(process.env.CODEX_HOME ?? join(homedir(), '.codex'), 'models_cache.json')) {
+  if (!existsSync(file)) return [];
+  let models;
+  try {
+    models = JSON.parse(readFileSync(file, 'utf8')).models;
+  } catch (e) {
+    return [`${file} is not JSON (${e.message}); the codex tiers were not checked`]; // REQ-CLI-25: said, never fails the doctor
+  }
+  if (!Array.isArray(models) || !models.length) return [];
+  const listed = models.filter((m) => m.visibility === 'list').map((m) => m.slug);
+  return config.tiers
+    .filter((t) => t.provider === 'codex' && !models.some((m) => m.slug === t.model))
+    .map((t) => `codex does not list tier model ${t.model}, so every attempt on it fails; it lists ${listed.join(', ')}`);
 }
 
 /**

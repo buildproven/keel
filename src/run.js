@@ -63,6 +63,7 @@ const NOT_THE_MODEL = new Set([
   'quota',
   'network',
   'auth',
+  'model-refused',
   'config',
   'base-red',
   'test-load-flaky',
@@ -602,7 +603,7 @@ const COMMIT_TAIL_LINES = 40;
 const lastLines = (text, n) => text.trimEnd().split('\n').slice(-n).join('\n');
 
 /** Statuses that say nothing about the work: the next tier, or the next run, continues it as it is (REQ-RUN-44). */
-const KEEP_DIRTY = new Set(['ok', 'approved', 'auth', 'quota', 'network']);
+const KEEP_DIRTY = new Set(['ok', 'approved', 'auth', 'quota', 'network', 'model-refused']);
 const onBranch = (wt, branch) => exec('git', ['symbolic-ref', '-q', 'HEAD'], wt).stdout.trim() === `refs/heads/${branch}`;
 
 /**
@@ -1114,6 +1115,16 @@ export function retryReserved(tiers, lowest, reserved, log = () => {}) {
 }
 
 /**
+ * The tier to use when `refused` holds tiers whose model the provider does not offer (REQ-RUN-100): `tier` itself when
+ * it can run, else the next tier above it, else the highest at or above `lowest` below it, else null.
+ */
+export function skipRefused(tiers, tier, lowest, reserved, refused) {
+  if (tier === null || !refused.has(tier)) return tier;
+  const usable = tiers.map((_, i) => i).filter((i) => i >= lowest && !refused.has(i) && !reserved.has(tiers[i].provider));
+  return usable.find((i) => i > tier) ?? usable.at(-1) ?? null;
+}
+
+/**
  * The base test files a receipt's red proof found failing outside the card (REQ-RUN-74, REQ-GATE-52), with the
  * baseline's output tail, or null when the red proof did not fail as `baseline-not-green` or every red file is the
  * card's own: one its `allowEdits` names, or, when it lists `paths`, one they cover. A stronger tier may fix those, so
@@ -1427,6 +1438,7 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
   }
   let failure = null;
   let networkRetries = 0;
+  const refused = new Set(); // tiers whose model the provider does not offer (REQ-RUN-100)
   let runCost = 0; // null once any attempt is unpriced (REQ-RUN-16)
   const followUps = []; // found work across all attempts (REQ-RUN-26, -27)
   const approvedEdits = []; // allowEdits the other family approved (REQ-RUN-30)
@@ -1759,6 +1771,14 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
     // A provider out of quota is not retried; any other failure may retry a usable tier below the reserved ones (REQ-PLAN-8).
     if (next === null && w.status !== 'quota') next = retryReserved(config.tiers, Math.max(floor, ruleTier), reserved, log);
     log(`attempt ${attempt} failed (${w.status === 'ok' ? 'gate' : w.status})`);
+    if (w.status === 'model-refused') {
+      refused.add(tier);
+      log(`tier ${tier}: ${w.output}`);
+    }
+    if (next !== null && refused.has(next)) {
+      next = skipRefused(config.tiers, next, Math.max(floor, ruleTier), reserved, refused);
+      if (next === null) return { pass: false, stopped: 'config', branch, worktree: wt, failure, followUps };
+    }
     // Unpriced attempts cannot count; the priced spend still stops the card (REQ-RUN-22).
     if (config.cardBudgetUsd !== null) {
       const spent = runSpent(runId);

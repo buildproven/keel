@@ -12,7 +12,7 @@ const REPO = '/repo/ladder';
 test('REQ-RUN-35 the default ladder starts at Sonnet high: no low-effort Sonnet tier', () => {
   assert.deepEqual(
     DEFAULTS.tiers.map((t) => `${t.provider}:${t.model}:${t.effort}`),
-    ['claude:claude-sonnet-5-5:high', 'claude:claude-opus-5-5:high', 'codex:gpt-5.6-sol:high'],
+    ['claude:claude-sonnet-5-5:high', 'claude:claude-opus-5-5:high', 'codex:gpt-6.2-sol:high'],
   );
   assert.deepEqual(DEFAULTS.startTier, { L: 1, protected: 0 }, 'L still starts at Opus, protected at Sonnet high');
   const { dir } = fixtureRepo();
