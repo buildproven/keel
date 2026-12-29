@@ -267,11 +267,18 @@ export function judgeCard(repo, base, card) {
     ...scripts.map((p) => `${p} is locked (scripts or runner); add it to allowEdits if the card must change it`),
     ...missing.map(
       (p) =>
-        `${p} is not on base ${at}; if the card creates it, mark it \`${p} (new)\` in paths; else merge its dependency first or fix the path`,
+        `${p} is not on base ${at}; if the card creates it, mark it \`${asWritten(card, p)} (new)\` in paths; else merge its dependency first or fix the path`,
     ),
   ];
   return { sha, missing, traceability, lockedTests, testOnly, ids, lockedWithoutAllow: [...unallowed, ...scripts], messages };
 }
+
+/**
+ * Missing path `p` as the hint names it (REQ-CARD-7): with its trailing `/` when a `paths` item names it as a folder, so
+ * the `(new)` mark the hint gives still reads as a folder (BUI-2651, games BUI-2649: `shared (new)` failed scope).
+ */
+const asWritten = (card, p) =>
+  card.paths.some((item) => item.endsWith('/') && item.replace(/^(?:\.\/)+/, '').replace(/\/+$/, '') === p) ? `${p}/` : p;
 
 /** A path without its last extension (`src/add.js` → `src/add`); a dot that starts the name is not one. */
 const stem = (p) => p.replace(/(?<=[^/])\.[^./]*$/, '');
