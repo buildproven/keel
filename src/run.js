@@ -14,6 +14,7 @@ import {
   heldOutTestCommand,
   inconclusive,
   installProblem,
+  lastLines,
   linkShared,
   listFiles,
   loadFlakyNote,
@@ -28,6 +29,8 @@ import { mergeReadiness } from './doctor.js';
 import { recordSelfMerge } from './merge.js';
 import { GATE_CONTEXT, postGateStatus } from './status.js';
 import { appendAttempt, readLedger, stateDir } from './ledger.js';
+import { linearKey } from './env.js';
+import { linearHttpClient } from './linear-http.js';
 import { approveEdits, judgeHeldOut, reviewerFor } from './review.js';
 import { spendFile } from './window.js';
 import { matchesAny, outOfCardScope } from './scan.js';
@@ -600,7 +603,6 @@ const lowerSubject = (message) => message.replace(/^([^:\n]*: )(\p{Lu})/u, (_, p
 
 /** A rejected commit's summary keeps the end of its output, where a hook names what it rejected (REQ-RUN-65). */
 const COMMIT_TAIL_LINES = 40;
-const lastLines = (text, n) => text.trimEnd().split('\n').slice(-n).join('\n');
 
 /** Statuses that say nothing about the work: the next tier, or the next run, continues it as it is (REQ-RUN-44). */
 const KEEP_DIRTY = new Set(['ok', 'approved', 'auth', 'quota', 'network', 'model-refused']);
@@ -1159,6 +1161,93 @@ export function testOutsideOf(receipt, card) {
   return null;
 }
 
+const FLAKY_TITLE = 'Fix flaky test ';
+const TITLE_MAX = 70;
+const QUARANTINE_DAYS = 14;
+const FLAKY_AGAIN = /^flaky again in \S+ on [\da-f]{7} \(\d+ times\)$/;
+
+/** The title of a flaky file's issue (REQ-RUN-102): the path cut from its left so the title is at most 70 characters. */
+export const flakyTitle = (file) => {
+  const room = TITLE_MAX - FLAKY_TITLE.length;
+  return FLAKY_TITLE + (file.length > room ? `…${file.slice(-(room - 1))}` : file);
+};
+
+/**
+ * The test files that passing stages of `receipt` showed failing on their first run (REQ-RUN-102), each once, as
+ * `{ stage, file, head, tail }`. A stage the REQ-RUN-34 re-gate passed has its first failure in `earlier`, the stage
+ * that failed the gate before, so its files and tail come from there.
+ */
+export function flakyTestsOf(receipt, earlier = null) {
+  const found = [];
+  for (const r of receipt?.results ?? []) {
+    if (!r.pass || !r.flaky) continue;
+    const before = earlier?.name === r.name ? earlier : null;
+    const record = (files, tail) => {
+      for (const file of files) if (!found.some((f) => f.file === file)) found.push({ stage: r.name, file, head: receipt.head, tail });
+    };
+    if (before?.files?.length) record(before.files, before.flakyTail ?? lastLines(before.output ?? '', 40));
+    if (r.flakyFiles) record(r.flakyFiles, r.flakyTail);
+  }
+  return found;
+}
+
+/** The flaky watch's client (REQ-RUN-102): the one given (null for none), else the HTTP client when a Linear key is set. */
+const flakyClient = (linear) => (linear !== undefined ? linear : linearKey(process.env) ? linearHttpClient() : null);
+
+/** A code fence longer than any run of backticks in `text`, so the text cannot close it. */
+const fenceFor = (text) => '`'.repeat(Math.max(3, ...[...text.matchAll(/`+/g)].map((m) => m[0].length + 1)));
+
+/** A flaky file's issue text (REQ-RUN-102); the quarantine line needs the issue's own ID, so it comes once one exists. */
+export function flakyText({ stage, file, head, tail }, card, id, today) {
+  const until = new Date(today.getTime() + QUARANTINE_DAYS * 86400000).toISOString().slice(0, 10);
+  const fence = fenceFor(tail);
+  return [
+    `Found by keel flaky-test watch: \`${file}\` failed in stage \`${stage}\` and passed when run again on the same head (REQ-GATE-18, REQ-RUN-34).`,
+    `Card: ${card.id}\nHead: ${head}`,
+    ...(id ? [`Quarantine while fixing: \`{ "file": "${file}", "card": "${id}", "until": "${until}" }\``] : []),
+    `## First failure (last 40 lines)\n\n${fence}\n${tail}\n${fence}`,
+  ].join('\n\n');
+}
+
+/**
+ * File or count each flaky test file in the repo's Linear project (REQ-RUN-102): a new `Bug` issue per file, or a
+ * comment on the open issue with the same title. It never throws: a Linear error is printed and the run's result stands.
+ */
+export async function watchFlaky({ found, card, project, client, log, today = new Date() }) {
+  let open;
+  try {
+    open = await client.listIssues(project);
+  } catch (e) {
+    // REQ-RUN-102: the watch is a side report; a Linear error is shown and never changes the run's result.
+    log(`flaky watch failed: ${e.message}`);
+    return;
+  }
+  for (const f of found) {
+    const title = flakyTitle(f.file);
+    try {
+      const same = open.find((i) => i.title === title);
+      if (same) {
+        // The filing was the first time, each earlier comment one more, and this one the last.
+        const times = (await client.issueComments(same.id)).filter((b) => FLAKY_AGAIN.test(b)).length + 2;
+        await client.comment(same.id, `flaky again in ${card.id} on ${f.head.slice(0, 7)} (${times} times)`);
+        log(`flaky ${f.file}: commented on ${same.id}`);
+        continue;
+      }
+      const id = await client.createIssue(
+        null,
+        { title, description: flakyText(f, card, null, today), priority: 3, labels: ['Bug'] },
+        project,
+      );
+      open.push({ id, title });
+      await client.setDescription(id, flakyText(f, card, id, today));
+      log(`flaky ${f.file}: filed ${id}`);
+    } catch (e) {
+      // REQ-RUN-102: as above; the next file is still filed.
+      log(`flaky watch failed: ${e.message}`);
+    }
+  }
+}
+
 /** The message `keel run` prints when it stops without a pass (REQ-RUN-13, REQ-RUN-49, REQ-RUN-74). */
 export const describeStop = ({ stopped, failure, worktree }) => {
   const detail =
@@ -1212,7 +1301,17 @@ function writeBuiltCard(repo, card) {
 }
 
 /** Attempt loop: cheapest tier first, escalate on failure, stop on auth, exhausted quota, or a blocked card. */
-export function run({ repo, card, config, base = 'HEAD', pr = false, merge = false, reserved = new Map(), log = () => {} }) {
+export function run({
+  repo,
+  card,
+  config,
+  base = 'HEAD',
+  pr = false,
+  merge = false,
+  reserved = new Map(),
+  log = () => {},
+  linear = undefined, // the flaky watch's Linear client (REQ-RUN-102); null for none, unset for the HTTP one with a key
+}) {
   const baseSha = revParse(base, repo);
   const baseBranch = base === 'HEAD' ? git(['symbolic-ref', '--short', 'HEAD'], repo).trim() : base.replace(/^origin\//, '');
   const branch = `keel/${card.id}`;
@@ -1227,6 +1326,12 @@ export function run({ repo, card, config, base = 'HEAD', pr = false, merge = fal
     rmSync(builtCardFile(repo, card.id), { force: true });
     const result = runLocked({ repo, card, config, base, baseSha, baseBranch, branch, wt, pr: pr || merge, merge, reserved, log });
     if (result.pass) writeBuiltCard(repo, result.card);
+    // An accepted attempt's flaky test files are filed in Linear while the caller goes on (REQ-RUN-102).
+    const client = result.flakyTests && config.linearProject ? flakyClient(linear) : null;
+    if (client) {
+      const flakyWatch = watchFlaky({ found: result.flakyTests, card: result.card, project: config.linearProject, client, log });
+      return { ...result, flakyWatch };
+    }
     // A sign-in or quota stop leaves no worker output to inspect, only a worktree that would block the next run (REQ-RUN-51).
     // Every other stop keeps its worktree for inspection (REQ-RUN-5, -13, -24, -45); the next run frees a clean one.
     if (FREED_STOPS.has(result.stopped) && !result.pendingReview && result.worktree && holdsNoWork({ repo, wt, branch, baseSha })) {
@@ -1477,6 +1582,7 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
     let blocked = null;
     let configFailure = null;
     let baseRed = null; // the base test files red outside the card (REQ-RUN-74)
+    let flakyTests = []; // the test files this attempt's gates showed flaky (REQ-RUN-102)
     let heldOutReplaced = false;
     /** One worker call, continuing the last session when it is the same CLI (REQ-RUN-33). */
     const turn = (text) => {
@@ -1568,7 +1674,11 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
         ) {
           log(`${stage.name} failed on ${receipt.head}; gating the same head again before escalating`);
           row.regated = true;
+          flakyTests = flakyTestsOf(receipt);
           receipt = gateHead([stage.name]);
+          flakyTests.push(...flakyTestsOf(receipt, stage).filter((f) => !flakyTests.some((seen) => seen.file === f.file)));
+        } else {
+          flakyTests = flakyTestsOf(receipt);
         }
         Object.assign(row, { gatePass: Boolean(receipt?.pass), gateMs: Date.now() - gateStart, head: receipt?.head ?? null });
         // Every stage passed but the reviewer was unavailable: keep this head for the next run (REQ-RUN-24).
@@ -1742,7 +1852,10 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
         }
       }
       if (mergeState) log(`auto-merge: ${mergeState.state}${mergeState.reason ? ` (${mergeState.reason})` : ''}`);
+      // A later gate of this attempt (the held-out or the findings re-gate) may show other flaky files (REQ-RUN-102).
+      for (const f of flakyTestsOf(receipt)) if (!flakyTests.some((x) => x.file === f.file)) flakyTests.push(f);
       return {
+        ...(flakyTests.length ? { flakyTests } : {}),
         pass: true,
         tier,
         attempt,
