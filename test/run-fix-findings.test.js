@@ -79,6 +79,7 @@ const setup = (modes, replies, over = {}) => {
   return fixtureConfig({
     review: true,
     learnStart: false,
+    fixLowFindings: true,
     tiers: [
       {
         provider: 'exec',
@@ -164,9 +165,9 @@ test('REQ-RUN-36 chore cards, fixLowFindings false, a review without notes, and 
   }
 });
 
-test('REQ-RUN-36 fixLowFindings is on by default and must be a boolean', () => {
+test('REQ-RUN-36 fixLowFindings is on if a repo sets it true and must be a boolean', () => {
   const { dir: repo } = fixtureRepo();
-  commit(repo, { 'keel.json': JSON.stringify({ checks: { t: 'true' }, testCommand: 'true' }) }, 'cfg');
+  commit(repo, { 'keel.json': JSON.stringify({ checks: { t: 'true' }, testCommand: 'true', fixLowFindings: true }) }, 'cfg');
   assert.equal(loadConfig(repo, 'HEAD').fixLowFindings, true);
   commit(repo, { 'keel.json': JSON.stringify({ checks: { t: 'true' }, testCommand: 'true', fixLowFindings: 'yes' }) }, 'cfg2');
   assert.throws(() => loadConfig(repo, 'HEAD'), /"fixLowFindings" must be true or false/);
