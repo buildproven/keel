@@ -424,11 +424,12 @@ function lacksRecurClass(card, labels = []) {
 
 /**
  * The warnings `keel check-card` prints after its judgment (REQ-CARD-20, REQ-CARD-21, REQ-CARD-23, REQ-CARD-24,
- * REQ-CARD-25, REQ-CARD-27): locked files the card likely needs in `allowEdits`, requirement IDs base already defines,
- * and a Bug card's Prevention that names no recur class. They predict, so they do not change the exit code, and
- * `keel poll` does not defer on them. `labels` are the issue's labels when the card came from one.
+ * REQ-CARD-25, REQ-CARD-27, REQ-CARD-29): locked files the card likely needs in `allowEdits`, requirement IDs base
+ * already defines, a Bug card's Prevention that names no recur class, and a card file that needs held-out tests and
+ * names none. They predict, so they do not change the exit code, and `keel poll` does not defer on them. `labels` are
+ * the issue's labels when the card came from one; `fromFile` is true when the card is a file, not an issue.
  */
-export function cardWarnings(repo, sha, card, judged, labels = []) {
+export function cardWarnings(repo, sha, card, judged, labels = [], fromFile = false) {
   const importing = importingTests(repo, sha, card);
   const reported = [...judged.lockedWithoutAllow, ...importing.map(({ test }) => test)];
   const ids = judged.ids;
@@ -456,8 +457,20 @@ export function cardWarnings(repo, sha, card, judged, labels = []) {
     ...(lacksRecurClass(card, labels)
       ? ['warning: Prevention names no recur class: add "Recur class: <class>" from keel report --recur']
       : []),
+    ...(fromFile && lacksHeldOut(repo, sha, card)
+      ? [
+          `warning: a size ${card.size} ${card.kind} card needs held-out tests (heldOutRequired, REQ-GATE-10) and names no \`heldOut\`; \`keel gate --card\` fails held-out-required: add \`heldOut: <absolute dir>\`, or build it with \`keel run\`, which writes them when heldOutAuthorTier is set`,
+        ]
+      : []),
   ];
 }
+
+/**
+ * Whether a card needs held-out tests by base's `heldOutRequired` (REQ-GATE-10) and names no `heldOut` (REQ-CARD-29):
+ * the gate then fails `held-out-required` in its first stages (REQ-GATE-120).
+ */
+const lacksHeldOut = (repo, sha, card) =>
+  !card.heldOut && ['bug', 'feature'].includes(card.kind) && basePolicy(repo, sha)('heldOutRequired').includes(card.size);
 
 /**
  * `warning: waits for <id>: <open|completed, not merged on base>` for each prerequisite `keel poll` would wait on
@@ -605,7 +618,7 @@ export async function checkCard({ repo, base, target, issues, project = () => nu
   const messages = [...judged.messages, ...shared];
   const waits = found ? await prerequisiteWarnings({ repo, base, issue: found.issue, open: found.open, project, issueState, log }) : [];
   // REQ-CARD-22: with no warning, the output and the exit code are as before.
-  for (const m of [...messages, ...cardWarnings(repo, sha, card, judged, labels), ...waits]) log(`check-card ${card.id}: ${m}`);
+  for (const m of [...messages, ...cardWarnings(repo, sha, card, judged, labels, !found), ...waits]) log(`check-card ${card.id}: ${m}`);
   if (messages.length) return 1;
   log(`check-card ${card.id}: pass (every exact path is on base ${sha.slice(0, 12)} or marked new)`);
   return 0;
