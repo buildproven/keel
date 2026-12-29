@@ -36,7 +36,7 @@ test('REQ-LED-12 the default tiers carry list prices for every model', () => {
   assert.deepEqual(prices, [
     ['claude-sonnet-5-5', 2, 0.1, 10],
     ['claude-opus-5-5', 4, 0.2, 20],
-    ['gpt-5.6-sol', 4, 0.4, 20],
+    ['gpt-6.2-sol', 2, 0.1, 10],
   ]);
 });
 

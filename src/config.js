@@ -37,6 +37,11 @@ export function isProtected(path, config) {
   return config.protected.some((g) => globMatches(path.replace(/\*.*$/, 'x'), g));
 }
 
+/** Models that left the default ladder, at the list price their ledger rows were spent at (REQ-LED-12). */
+export const RETIRED_TIERS = [
+  { provider: 'codex', model: 'gpt-5.6-sol', effort: 'high', priceInPerM: 4, priceCachedPerM: 0.4, priceOutPerM: 20 },
+];
+
 export const DEFAULTS = {
   // No default checks/testCommand (REQ-CFG-1): the gate is language-free (REQ-PROJ-1) and must not
   // guess a project's toolchain. Run `keel init` to propose them, or set them in keel.json yourself.
@@ -180,13 +185,14 @@ export const DEFAULTS = {
   // No low-effort Sonnet tier (REQ-RUN-35): it cost what Sonnet high costs per attempt and passed first less often.
   // List prices in USD per million tokens (REQ-LED-12), read 2026-10-14 from
   // https://platform.claude.com/docs/en/about-claude/pricing (Opus 5.5 $4 in / $0.20 cache hit / $20 out;
-  // Sonnet 5.5 $2 / $0.10 / $10) and https://developers.openai.com/api/docs/pricing (gpt-5.6-sol standard, up to 272K
-  // input: $4 / $0.40 cached / $20; promotional price to at least 2026-11-21). They price usage only where the CLI
-  // reports no cost (Codex); Claude's own total_cost_usd wins.
+  // Sonnet 5.5 $2 / $0.10 / $10) and, read 2026-12-29, https://developers.openai.com/api/docs/pricing (gpt-6.2-sol
+  // standard, up to 272K input: $2 / $0.10 cached / $10). They price usage only where the CLI reports no cost (Codex);
+  // Claude's own total_cost_usd wins. gpt-6.2-sol is what https://learn.chatgpt.com/docs/models names for gpt-5.6-sol,
+  // which Codex stopped serving to ChatGPT sign-ins in December 2026.
   tiers: [
     { provider: 'claude', model: 'claude-sonnet-5-5', effort: 'high', priceInPerM: 2, priceCachedPerM: 0.1, priceOutPerM: 10 },
     { provider: 'claude', model: 'claude-opus-5-5', effort: 'high', priceInPerM: 4, priceCachedPerM: 0.2, priceOutPerM: 20 },
-    { provider: 'codex', model: 'gpt-5.6-sol', effort: 'high', priceInPerM: 4, priceCachedPerM: 0.4, priceOutPerM: 20 },
+    { provider: 'codex', model: 'gpt-6.2-sol', effort: 'high', priceInPerM: 2, priceCachedPerM: 0.1, priceOutPerM: 10 },
   ],
   startTier: { L: 1, protected: 0 },
   maxAttempts: 4,

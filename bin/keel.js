@@ -7,7 +7,7 @@ import { ISSUE_ID, checkCard, gateCardForIssue, issueBranchHint } from '../src/c
 import { expectedBranch, listParkedWorktrees, removeParkedWorktree } from '../src/clean.js';
 import { CardError, loadConfig, readTrustedCard } from '../src/config.js';
 import { BaseError, branchCard, cardBase, defaultBase, findDefaultBase, policyRef } from '../src/defaults.js';
-import { doctor, headlessProbe, keelGateRequired, linearDoctor, mergeReadiness, setupAdvice } from '../src/doctor.js';
+import { codexModelAdvice, doctor, headlessProbe, keelGateRequired, linearDoctor, mergeReadiness, setupAdvice } from '../src/doctor.js';
 import { exec, git } from '../src/git.js';
 import { dora, formatDora } from '../src/dora.js';
 import { escapedDefects, formatEscaped } from '../src/escaped.js';
@@ -392,6 +392,7 @@ if (shipArgs) {
       process.exitCode = rows.every((r) => r.pass || r.kind === 'acceptance') ? 0 : 1;
       const config = loadConfig(repo, base);
       for (const w of setupAdvice(config)) log(`WARN ${w}`); // REQ-CLI-15: never fails the doctor
+      for (const w of codexModelAdvice(config)) log(`WARN ${w}`); // REQ-CLI-25: nor this
       // Merges go to the default branch, so read its protection, not the checked-out branch's (REQ-CLI-4).
       const target = values.base ?? findDefaultBase(repo) ?? 'HEAD';
       const branch = target === 'HEAD' ? git(['symbolic-ref', '--short', 'HEAD'], repo).trim() : target.replace(/^origin\//, '');

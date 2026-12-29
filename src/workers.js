@@ -194,6 +194,16 @@ const AUTH = new RegExp(
   'im',
 );
 
+// Codex, for a model it no longer serves to the sign-in (2026-12-29): the whole message of a JSONL `error` event, so the
+// same words inside a model's text or a test's output do not count (REQ-RUN-100).
+const MODEL_REFUSED = /^The '[^']+' model is not supported when using Codex with .+\.$/;
+const modelRefused = (provider, stdout) =>
+  provider === 'codex' &&
+  stdout
+    .split('\n')
+    .map(parseLine)
+    .some((e) => e?.type === 'error' && MODEL_REFUSED.test(e.message ?? ''));
+
 /** Failure class decides the next step (REQ-RUN-6, REQ-RUN-11): quota → other provider, auth → stop,
  * network → retry the same tier, else escalate. */
 export function classifyFailure(output) {
@@ -229,10 +239,12 @@ export function runWorker(tier, prompt, cwd, config, resume = null, schema = nul
   // REQ-RUN-91: a run that ended only because auto mode could not check an action finished its work; the gate judges
   // it. Its output also holds the model's text, which may name a network error, so this comes before classifyFailure.
   else if (uncheckedResult(tier.provider, r.stdout ?? '')) status = 'unchecked';
+  else if (modelRefused(tier.provider, r.stdout ?? '')) status = 'model-refused';
   else if (r.status !== 0 || parsed.isError) status = classifyFailure(output);
   // REQ-RUN-50: every caller (builder, held-out author, reviewer) reports the sign-in fix with the failure.
   const fix = status === 'auth' ? missingSignIn(tier.provider, process.env) : null;
   if (fix) output = `${output.trimEnd()}\nfix: ${fix}`;
+  if (status === 'model-refused') output = `${tier.provider} does not offer ${tier.model} to this sign-in; name another model in tiers`;
   const text = resultText(tier.provider, r.stdout ?? '').slice(-100000);
   const session = sessionId(tier.provider, r.stdout ?? '');
   const cost = parsed.cost ?? priceUsage(tier, parsed.usage); // REQ-LED-12: Codex prints usage but no cost

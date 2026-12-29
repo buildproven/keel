@@ -145,7 +145,7 @@ Defaults: `src/config.js`.
 
 Optional `priceInPerM` / `priceOutPerM` / `priceCachedPerM` (USD per million tokens; the last for cache reads) on a tier let `keel report --value` show what the same tokens would have cost at the top tier.
 
-Default tiers: Sonnet 5.5 high → Opus 5.5 high → Codex gpt-5.6-sol high. Any CLI works as a tier
+Default tiers: Sonnet 5.5 high → Opus 5.5 high → Codex gpt-6.2-sol high. Any CLI works as a tier
 through the `exec` provider.
 
 ## How it compares
