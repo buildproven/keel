@@ -833,13 +833,55 @@ function prState(cwd, pr) {
   return { state: answer?.state ?? 'OPEN', head: answer?.headRefOid ?? '' };
 }
 
+// The first 100 review threads and the first comment of each [GitHub's GraphQL page limit is 100]; a PR with more threads
+// is not read past them, and ship then waits as before (REQ-SHIP-40).
+const THREADS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) { reviewThreads(first: 100) { nodes {
+    isResolved isOutdated path line originalLine comments(first: 1) { nodes { author { login } body } }
+  } } } }
+}`;
+
+/**
+ * REQ-SHIP-39, REQ-SHIP-40: each unresolved review thread of `pr` that is not outdated, as
+ * `<path>:<line> <author>: <first line of the comment>`, or an `error` when GitHub's answer cannot be read.
+ */
+function openThreads(cwd, pr) {
+  const m = /^https:\/\/([^/]+)\/([^/]+)\/([^/]+)\/pull\/(\d+)$/.exec(pr);
+  if (!m) return { error: `${pr} is not a pull request URL` };
+  const [, host, owner, name, number] = m;
+  // --raw-field sends a string, --field turns `number` into the Int the query needs.
+  const fields = [`query=${THREADS_QUERY}`, `owner=${owner}`, `name=${name}`].flatMap((f) => ['--raw-field', f]);
+  const r = run('gh', ['api', 'graphql', '--hostname', host, ...fields, '--field', `number=${number}`], { cwd, allowFail: true });
+  const first = (text) => text.trim().split('\n')[0];
+  if (r.status !== 0) return { error: `gh api graphql failed (exit ${r.status}): ${first(`${r.stderr}${r.stdout}`)}` };
+  let nodes;
+  try {
+    nodes = JSON.parse(r.stdout).data.repository.pullRequest.reviewThreads.nodes;
+  } catch {
+    // REQ-SHIP-40: only an answer that is not JSON, or JSON without the threads, lands here; ship waits as before.
+    return { error: `gh api graphql did not answer the review threads: ${first(r.stdout)}` };
+  }
+  if (!Array.isArray(nodes)) return { error: 'gh api graphql did not answer a list of review threads' };
+  return {
+    threads: nodes
+      .filter((t) => !t.isResolved && !t.isOutdated)
+      .map((t) => {
+        const comment = t.comments?.nodes?.[0];
+        const line = t.line ?? t.originalLine;
+        return `${t.path}${line === null || line === undefined ? '' : `:${line}`} ${comment?.author?.login ?? 'ghost'}: ${first(comment?.body ?? '')}`;
+      }),
+  };
+}
+
 /**
  * Wait until GitHub can merge the train PR at the gated head `sha`. Returns `'merged'` when GitHub merged it at that
  * head meanwhile (its auto-merge fired, REQ-SHIP-33); a PR closed or merged at another head stops ship (REQ-SHIP-34).
+ * A PR BLOCKED with every check passed and an unresolved review thread stops ship at once (REQ-SHIP-39).
  */
 function waitChecks(cwd, pr, sha) {
   let unregistered = 0;
   let blocked = 0;
+  let threadsUnread = false;
   for (;;) {
     // Watch every check, not only the required ones: a required aggregate check (games' `summary`) registers only after
     // the jobs it waits on finish, so `--required` can report nothing for longer than any fixed wait (REQ-SHIP-5).
@@ -867,6 +909,17 @@ function waitChecks(cwd, pr, sha) {
       throw new ShipError(
         `required checks failed on ${pr} (merge state ${state}); the train PR stays open:\n${out.trim().split('\n').slice(-10).join('\n')}`,
       );
+    }
+    // Branch protection's conversation rule blocks a PR with an unresolved thread, and no check names it (REQ-SHIP-39).
+    // Asked at each poll: a review bot can post one while ship waits.
+    if (state === 'BLOCKED') {
+      const read = openThreads(cwd, pr);
+      if (read.error && !threadsUnread) log(`could not read the review threads of ${pr}: ${read.error}`);
+      threadsUnread ||= Boolean(read.error);
+      if (read.threads?.length)
+        throw new ShipError(
+          `${pr} is BLOCKED by ${read.threads.length} unresolved review thread(s); resolve them, then run ship again; the train PR stays open:\n${read.threads.join('\n')}`,
+        );
     }
     if (++blocked > BLOCKED_POLLS) {
       throw new ShipError(`${pr} is still ${state} after every reported check passed and ${BLOCKED_POLLS} polls; the train PR stays open`);
