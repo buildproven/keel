@@ -69,6 +69,12 @@ const LIST_ISSUES = `
 
 const COMMENT = `mutation ($issueId: String!, $body: String!) { commentCreate(input: { issueId: $issueId, body: $body }) { success } }`;
 
+const ISSUE_COMMENTS = `
+  query ($id: String!, $after: String) {
+    issue(id: $id) { comments(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { body } } }
+  }
+`;
+
 const TEAM_STATES = `
   query ($id: String!) {
     issue(id: $id) { team { states { nodes { id name type } } } }
@@ -275,6 +281,18 @@ export function linearHttpClient() {
     async comment(issueId, body) {
       const apiKey = key();
       await gql(apiKey, COMMENT, { issueId, body });
+    },
+    /** The bodies of every comment on the issue, every page (REQ-RUN-102: the flaky watch counts its repeats). */
+    async issueComments(issueId) {
+      const apiKey = key();
+      const bodies = [];
+      let after = null;
+      do {
+        const page = (await gql(apiKey, ISSUE_COMMENTS, { id: issueId, ...(after ? { after } : {}) })).issue.comments;
+        bodies.push(...page.nodes.map((n) => n.body));
+        after = page.pageInfo?.hasNextPage ? page.pageInfo.endCursor : null;
+      } while (after);
+      return bodies;
     },
     /** The issue's current state type, read fresh (REQ-LINEAR-16): it may have closed while Keel ran. */
     async stateType(issueId) {
