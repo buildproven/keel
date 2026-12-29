@@ -47,6 +47,7 @@ test('REQ-RUN-37 a failed restoration records that the findings turn was not acc
   const config = fixtureConfig({
     review: true,
     learnStart: false,
+    fixLowFindings: true,
     tiers: [
       { provider: 'exec', family: 'claude', model: 'builder', effort: 'high', command: ['node', builder, counter] },
       { provider: 'exec', family: 'codex', model: 'reviewer', effort: 'high', command: ['node', reviewer] },

@@ -92,6 +92,7 @@ test('REQ-LED-23 the fix-findings row of a prevention card carries prevents too'
   const config = fixtureConfig({
     review: true,
     learnStart: false,
+    fixLowFindings: true,
     tiers: [
       {
         provider: 'exec',

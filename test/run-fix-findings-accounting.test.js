@@ -54,6 +54,7 @@ test('REQ-RUN-38 a findings re-gate that throws after review records its time, r
   const config = fixtureConfig({
     review: true,
     learnStart: false,
+    fixLowFindings: true,
     tiers: [
       {
         provider: 'exec',

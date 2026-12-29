@@ -6,8 +6,9 @@ import { exec, git, mainWorktree, mergedCommit, revParse, showFile } from './git
 import { stateDir } from './ledger.js';
 import { gateCommands, runnerFiles } from './gate.js';
 import { fold, locksAny, matchesAny } from './scan.js';
-import { GLOB_CHAR, cardFromIssue, exactPaths, markedNew } from './linear.js';
+import { GLOB_CHAR, cardFromIssue, exactPaths, markedNew, prerequisiteWaits } from './linear.js';
 import { LinearKeyError } from './linear-http.js';
+import { networkFailure } from './network.js';
 import { UsageError } from './usage.js';
 
 /** An argument that looks like a Linear issue ID (REQ-CLI-8, REQ-CARD-7). */
@@ -267,11 +268,18 @@ export function judgeCard(repo, base, card) {
     ...scripts.map((p) => `${p} is locked (scripts or runner); add it to allowEdits if the card must change it`),
     ...missing.map(
       (p) =>
-        `${p} is not on base ${at}; if the card creates it, mark it \`${p} (new)\` in paths; else merge its dependency first or fix the path`,
+        `${p} is not on base ${at}; if the card creates it, mark it \`${asWritten(card, p)} (new)\` in paths; else merge its dependency first or fix the path`,
     ),
   ];
   return { sha, missing, traceability, lockedTests, testOnly, ids, lockedWithoutAllow: [...unallowed, ...scripts], messages };
 }
+
+/**
+ * Missing path `p` as the hint names it (REQ-CARD-7): with its trailing `/` when a `paths` item names it as a folder, so
+ * the `(new)` mark the hint gives still reads as a folder (BUI-2651, games BUI-2649: `shared (new)` failed scope).
+ */
+const asWritten = (card, p) =>
+  card.paths.some((item) => item.endsWith('/') && item.replace(/^(?:\.\/)+/, '').replace(/\/+$/, '') === p) ? `${p}/` : p;
 
 /** A path without its last extension (`src/add.js` → `src/add`); a dot that starts the name is not one. */
 const stem = (p) => p.replace(/(?<=[^/])\.[^./]*$/, '');
@@ -451,6 +459,34 @@ export function cardWarnings(repo, sha, card, judged, labels = []) {
   ];
 }
 
+/**
+ * `warning: waits for <id>: <open|completed, not merged on base>` for each prerequisite `keel poll` would wait on
+ * (REQ-CARD-28): the poll's own rule, `prerequisiteWaits` (REQ-LINEAR-20, -26, -65), with base's commits as the merged
+ * test (REQ-LINEAR-64). A state Linear cannot read is logged as the poll logs it and not waited on; with no
+ * `issueState`, a named prerequisite outside the open issues is not read.
+ */
+async function prerequisiteWarnings({ repo, base, issue, open, project, issueState, log }) {
+  const readState = async (id) => {
+    if (!issueState) return { error: 'no Linear client to read it' };
+    try {
+      return await issueState(id);
+    } catch (e) {
+      // REQ-LINEAR-26: a prerequisite Linear cannot read is not waited on; a missing key (REQ-CLI-19) or no network
+      // (REQ-LINEAR-40) stops check-card.
+      if (e instanceof LinearKeyError || networkFailure(e)) throw e;
+      return { error: e.message };
+    }
+  };
+  const waits = await prerequisiteWaits(issue, {
+    openIds: new Set(open.map((i) => i.id)),
+    project: project(),
+    readState,
+    isMerged: (id) => mergedCommit(repo, base, id) !== null,
+    log: (m) => log(`check-card ${issue.id}: ${m}`),
+  });
+  return waits.map(({ id, why }) => `warning: waits for ${id}: ${why}`);
+}
+
 /** Text with every run of whitespace (line breaks too) as one space, trimmed (REQ-CARD-26). */
 const squash = (text) => text.replace(/\s+/g, ' ').trim();
 
@@ -477,12 +513,16 @@ async function issueCard(id, issues, command = 'check-card') {
   return (await issueAndCard(id, issues, command)).card;
 }
 
-/** The open issue `id` and its card (`issueCard`); check-card reads the issue's labels too (REQ-CARD-27). */
+/**
+ * The open issue `id`, its card (`issueCard`), and the project's open issues; check-card reads the issue's labels too
+ * (REQ-CARD-27), and the open issues for its prerequisites (REQ-CARD-28).
+ */
 async function issueAndCard(id, issues, command = 'check-card') {
-  const issue = (await issues()).find((i) => i.id === id);
+  const open = await issues();
+  const issue = open.find((i) => i.id === id);
   if (!issue) throw new UsageError(`${command}: ${id} is not an open issue of the project`);
   try {
-    return { issue, card: cardFromIssue(issue) };
+    return { issue, open, card: cardFromIssue(issue) };
   } catch (e) {
     if (e instanceof CardError) throw e;
     // REQ-CARD-9, REQ-LINEAR-3: cardFromIssue throws a plain Error for an issue it cannot map (no description, an
@@ -528,16 +568,19 @@ export function issueBranchHint(repo) {
 /**
  * `keel check-card <ISSUE-ID | card.md>` (REQ-CARD-7..10): parse the card as `keel poll` would and list each exactly
  * named path that is not on `base` and not marked new, and, for an issue, each `[shared]` requirement of its parent
- * that the card drops (REQ-CARD-26). `issues` returns the project's open issues; it is called only
+ * that the card drops (REQ-CARD-26) and, as warnings, each prerequisite the poll waits on (REQ-CARD-28). `issues`
+ * returns the project's open issues and `project()` its name; `issueState(id)` reads another issue's
+ * `{ state, project }` (without it, a named prerequisite outside the open issues is not read). They are called only
  * for an issue ID. Returns the exit code: 0 when the card would build, 1 when it would be skipped or deferred.
  */
-export async function checkCard({ repo, base, target, issues, log, isFile = () => false }) {
+export async function checkCard({ repo, base, target, issues, project = () => null, issueState = null, log, isFile = () => false }) {
   let card;
   let labels = [];
   let shared = [];
+  let found = null;
   try {
     if (ISSUE_ID.test(target) && !isFile(target)) {
-      const found = await issueAndCard(target, issues);
+      found = await issueAndCard(target, issues);
       card = found.card;
       labels = found.issue.labels ?? [];
       shared = missingShared(found.issue).map((line) => `shared requirement missing from parent ${found.issue.parent.id}: ${line}`);
@@ -560,8 +603,9 @@ export async function checkCard({ repo, base, target, issues, log, isFile = () =
   const { sha } = judged;
   // REQ-CARD-26: a dropped shared requirement fails check-card only; `keel poll` does not judge it (not in judgeCard).
   const messages = [...judged.messages, ...shared];
+  const waits = found ? await prerequisiteWarnings({ repo, base, issue: found.issue, open: found.open, project, issueState, log }) : [];
   // REQ-CARD-22: with no warning, the output and the exit code are as before.
-  for (const m of [...messages, ...cardWarnings(repo, sha, card, judged, labels)]) log(`check-card ${card.id}: ${m}`);
+  for (const m of [...messages, ...cardWarnings(repo, sha, card, judged, labels), ...waits]) log(`check-card ${card.id}: ${m}`);
   if (messages.length) return 1;
   log(`check-card ${card.id}: pass (every exact path is on base ${sha.slice(0, 12)} or marked new)`);
   return 0;
