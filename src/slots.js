@@ -67,13 +67,37 @@ export function memoryLow(os = platform(), run = (cmd, args) => spawnSync(cmd, a
 
 /**
  * Slots the machine has room for now (REQ-SLOT-1): the gates running plus one per 2 idle cores, at most half the cores.
- * Under 20 % idle CPU, or short of memory, no new slot opens (the running count, at least 1). The running gates' own
- * load is already outside the idle share, so it is never counted twice.
+ * Under 20 % idle CPU, or short of memory, no new slot opens (the running count, at least 1). The free cores are the
+ * idle cores, at most the cores the held slots have not reserved (`reserved`, REQ-SLOT-7): a gate between browser suites
+ * reads idle for a moment, but it keeps its declared cores (BUI-2914).
  */
-export function idleSlots({ idle, running, cpus, memLow, coresPerGate = CORES_PER_GATE }) {
+export function idleSlots({ idle, running, cpus, memLow, coresPerGate = CORES_PER_GATE, reserved = 0 }) {
   const cap = Math.max(1, Math.floor(cpus / 2));
   if (memLow || idle < MIN_IDLE) return Math.max(1, Math.min(cap, running));
-  return Math.min(cap, Math.max(1, running + Math.floor((idle * cpus) / coresPerGate)));
+  const free = Math.max(0, Math.min(idle * cpus, cpus - reserved));
+  return Math.min(cap, Math.max(1, running + Math.floor(free / coresPerGate)));
+}
+
+/**
+ * Cores the held slots reserve (REQ-SLOT-7): the sum of their `weight` files. A slot with no weight file (from a Keel
+ * before REQ-SLOT-7, or one whose weight is not yet written) counts as CORES_PER_GATE.
+ */
+export function heldCores(dir) {
+  if (!existsSync(dir)) return 0;
+  let sum = 0;
+  for (const s of readdirSync(dir).filter((f) => /^slot-\d+$/.test(f))) {
+    const slot = join(dir, s);
+    if (slotState(slot) !== 'held') continue;
+    let weight = CORES_PER_GATE;
+    try {
+      const n = Number(readFileSync(join(slot, 'weight'), 'utf8'));
+      if (Number.isInteger(n) && n >= 1) weight = n; // an empty file is one being written: the default until it is
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e; // no weight file, or released while read
+    }
+    sum += weight;
+  }
+  return sum;
 }
 
 /**
@@ -161,7 +185,7 @@ export function reclaim(slot) {
 }
 
 /** Take a free slot: mkdir is atomic, so two gates never get the same one. A slot whose holder is gone is freed. */
-function take(dir, size, first = false) {
+function take(dir, size, first = false, weight = CORES_PER_GATE) {
   for (let i = 0; i < size; i++) {
     const slot = join(dir, `slot-${i}`);
     try {
@@ -173,6 +197,7 @@ function take(dir, size, first = false) {
       i--; // the slot is free now: try it again
       continue;
     }
+    writeFileSync(join(slot, 'weight'), String(weight)); // before the pid: the cores it reserves (REQ-SLOT-7)
     writeFileSync(join(slot, 'pid'), String(process.pid));
     if (first) writeFileSync(join(slot, 'first'), ''); // this slot adds load (REQ-SLOT-4)
     return slot;
@@ -242,9 +267,9 @@ export function withGateSlot(
           ? 1
           : fresh
             ? running
-            : idleSlots({ idle: idle(), running, cpus, memLow: memLow(), coresPerGate });
+            : idleSlots({ idle: idle(), running, cpus, memLow: memLow(), coresPerGate, reserved: heldCores(dir) });
       const n = size ?? (cap ? Math.min(cap, measured) : measured);
-      if (before < n - running) slot = take(dir, n, first && holdMs > 0);
+      if (before < n - running) slot = take(dir, n, first && holdMs > 0, coresPerGate);
       if (slot) break;
       const line = short
         ? 'waiting for memory: under 15 % available or the kernel reports pressure'
