@@ -958,11 +958,17 @@ function candidateStages(ctx) {
  */
 function headSteps(ctx, dir, results, failed, resume = null) {
   const { head, card, config } = ctx;
-  /** The test step's result; on failure it names the test files the output shows failing (REQ-GATE-77). */
+  const failing = (out) => testFilesAt(ctx, head).filter((p) => failsIn(out, p, dir));
+  /**
+   * The test step's result; on failure it names the test files the output shows failing (REQ-GATE-77), and on a pass
+   * only on the retry, the files its first run showed failing (REQ-RUN-102).
+   */
   const testStep = (name, r, rule) => {
     const result = testStepResult(name, r, ctx, rule);
-    if (r.code === 0) return result;
-    const step = { ...result, files: testFilesAt(ctx, head).filter((p) => failsIn(r.out, p, dir)) };
+    if (r.code === 0) return r.flaky ? { ...result, ...flakyNamed(failing(r.out), r.out) } : result;
+    const files = failing(r.out);
+    // A same-head re-gate needs the full 40 lines even when the receipt's output is clipped to 2000 characters.
+    const step = { ...result, files, ...(files.length ? { flakyTail: lastLines(r.out, 40) } : {}) };
     if (!inconclusive(r)) failed.test = step;
     return step;
   };
@@ -1046,6 +1052,16 @@ function retryLoadFlaky(ctx, results, test) {
   });
   return retried ?? results;
 }
+
+/** The last `n` lines of `s`, its trailing white space left out. */
+export const lastLines = (s, n) => s.trimEnd().split('\n').slice(-n).join('\n');
+
+/**
+ * What a test step that passed only on the REQ-GATE-18 retry records of its first run (REQ-RUN-102): `flakyFiles`, the
+ * test files that run's output shows failing (the REQ-GATE-77 rule), and `flakyTail`, its last 40 lines. Nothing when no
+ * file is named, so such a receipt keeps the shape it had.
+ */
+const flakyNamed = (files, out) => (files.length ? { flakyFiles: files, flakyTail: lastLines(out, 40) } : {});
 
 /** The test files (`testGlobs`) at `ref`. */
 const testFilesAt = ({ repo, config }, ref) =>
