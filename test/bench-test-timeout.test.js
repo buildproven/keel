@@ -11,7 +11,8 @@ import { tmp, write } from './helpers.js';
 const script = fileURLToPath(new URL('../bench/swebench/test.sh', import.meta.url));
 
 // `run` records its args and its pid, then either exits 0 or sleeps FAKE_RUN_SECONDS; `kill`/`stop`/`rm`
-// record the call and end the recorded `run` process, as the real daemon ends a killed container's client.
+// record the call and end the recorded `run` process, as the real daemon ends a killed container's client. Its sleep holds
+// no output: a kill before the trap is set leaves it behind, and it then kept test.sh's stdout open past the time limit.
 const FAKE_DOCKER = `#!/bin/sh
 log="$FAKE_DOCKER_LOG"
 printf '%s\\n' "$*" >> "$log"
@@ -19,7 +20,7 @@ case "$1" in
   run)
     echo $$ > "$log.run.pid"
     [ -n "\${FAKE_RUN_SECONDS:-}" ] || exit 0
-    sleep "$FAKE_RUN_SECONDS" &
+    sleep "$FAKE_RUN_SECONDS" >/dev/null 2>&1 &
     child=$!
     trap 'kill $child 2>/dev/null; exit 137' TERM
     wait $child
