@@ -1,7 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { DEFAULTS } from './config.js';
+import { DEFAULTS, RETIRED_TIERS } from './config.js';
 import { priceUsage } from './workers.js';
 
 export const stateDir = () => process.env.KEEL_STATE_DIR ?? join(process.env.XDG_STATE_HOME ?? join(homedir(), '.local', 'state'), 'keel');
@@ -162,7 +162,7 @@ const median = (xs) => {
   return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 };
 
-const tierOf = (provider, model) => DEFAULTS.tiers.find((t) => t.provider === provider && t.model === model);
+const tierOf = (provider, model) => [...DEFAULTS.tiers, ...RETIRED_TIERS].find((t) => t.provider === provider && t.model === model);
 const tokensOf = (u) => (u ? u.in + (u.cacheWrite ?? 0) + u.out : 0);
 
 /** An attempt's builder cost: recorded, else its usage at the default list price of its model (REQ-LED-12), else null. */
