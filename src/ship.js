@@ -909,11 +909,25 @@ function deliver(ctx, wt, members, id, branch) {
 }
 
 /**
- * Merge the train PR at its gated head, close each member PR, drop the members from the queue, fast-forward (REQ-SHIP-5).
- * `alreadyMerged`: GitHub merged it at that head on its own, so there is nothing to merge (REQ-SHIP-33).
+ * `gh pr merge` at the gated head. True when it merged; false when it failed because GitHub's auto-merge merged that same
+ * head after the last look at the PR (REQ-SHIP-36). Any other failure stops ship with gh's answer.
  */
-function finish(ctx, id, members, url, sha, alreadyMerged = false) {
-  if (!alreadyMerged) run('gh', ['pr', 'merge', url, '--squash', '--match-head-commit', sha], { cwd: ctx.primary });
+function mergePr(cwd, url, sha) {
+  const r = run('gh', ['pr', 'merge', url, '--squash', '--match-head-commit', sha], { cwd, allowFail: true });
+  if (r.status === 0) return true;
+  const failure = `gh pr merge ${url} --squash --match-head-commit ${sha} failed (exit ${r.status}):\n${(r.stderr || r.stdout).trim()}`;
+  log(failure); // shown even when the question below fails too
+  const now = prState(cwd, url);
+  if (now.state === 'MERGED' && now.head === sha) return false;
+  throw new ShipError(failure);
+}
+
+/**
+ * Merge the train PR at its gated head, close each member PR, drop the members from the queue, fast-forward (REQ-SHIP-5).
+ * `merged`: GitHub merged it at that head on its own, so there is nothing to merge (REQ-SHIP-33).
+ */
+function finish(ctx, id, members, url, sha, merged = false) {
+  const alreadyMerged = merged || !mergePr(ctx.primary, url, sha);
   dropState(ctx);
   log(alreadyMerged ? `${url} was already merged at ${sha}` : `merged ${url} at ${sha}`);
   for (const m of members) {

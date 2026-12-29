@@ -1,4 +1,5 @@
-// REQ-SHIP-33, REQ-SHIP-34: a train PR GitHub merged (auto-merge) or closed while `keel ship` waits for its checks (BUI-2786).
+// REQ-SHIP-33, REQ-SHIP-34, REQ-SHIP-36: a train PR GitHub merged (auto-merge) or closed while `keel ship` waits for its
+// checks (BUI-2786), or in the moment before ship's own merge.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -12,11 +13,11 @@ const KEEL = join(ROOT, 'bin', 'keel.js');
 
 /**
  * A repo with a bare origin, a queued branch `feat/a` with member PR #11, and fake `keel` (passes) and `gh` on PATH.
- * `gh pr view --json mergeStateStatus` answers UNKNOWN; `gh pr view --json state,headRefOid` answers `prState` at the
+ * `gh pr view --json mergeStateStatus` answers `mergeState`; `gh pr merge` always fails, as for a PR that is not open; `gh pr view --json state,headRefOid` answers `prState` at the
  * gated head (`head: 'gated'`) or another one, and a MERGED answer at the gated head puts that head on main first, as
  * GitHub's auto-merge did.
  */
-function world({ prState, head }) {
+function world({ prState, head, mergeState = 'UNKNOWN' }) {
   const dir = tmp('ship-merged-');
   const bin = join(dir, 'bin');
   mkdirSync(bin);
@@ -88,7 +89,7 @@ if (a[0] === 'pr' && a[1] === 'create') {
   state.prs.push({ number, url, headRefName: opt('--head'), base: opt('--base'), title: opt('--title'), body: '', state: 'OPEN' });
   save(); console.log(url); process.exit(0);
 }
-if (a[0] === 'pr' && a[1] === 'view' && opt('--json') === 'mergeStateStatus') { console.log('UNKNOWN'); process.exit(0); }
+if (a[0] === 'pr' && a[1] === 'view' && opt('--json') === 'mergeStateStatus') { console.log(${JSON.stringify(mergeState)}); process.exit(0); }
 if (a[0] === 'pr' && a[1] === 'view') {
   const pr = find(a[2]);
   const gated = execFileSync('git', ['rev-parse', 'refs/remotes/origin/' + pr.headRefName], { encoding: 'utf8' }).trim();
@@ -98,7 +99,7 @@ if (a[0] === 'pr' && a[1] === 'view') {
   console.log(JSON.stringify({ state: pr.state, headRefOid })); process.exit(0);
 }
 if (a[0] === 'pr' && a[1] === 'checks') process.exit(0);
-if (a[0] === 'pr' && a[1] === 'merge') { console.error('merge must not be called'); process.exit(1); }
+if (a[0] === 'pr' && a[1] === 'merge') { console.error('GraphQL: Pull Request is not mergeable (mergePullRequest)'); process.exit(1); }
 if (a[0] === 'pr' && a[1] === 'close') { const pr = find(a[2]); pr.state = 'CLOSED'; save(); process.exit(0); }
 process.exit(1);`,
   );
@@ -167,6 +168,32 @@ for (const [prState, head] of [
     assert.equal(merges(w), 0, 'no gh pr merge call');
     assert.match(w.ship('status', w.primary).stdout, /^ {2}queue: feat\/a$/m, 'the member stays queued');
     assert.equal(w.gh().prs.find((p) => p.number === 11).state, 'OPEN', 'the member PR stays open');
+    assert.equal(w.results().at(-1).outcome, 'not merged');
+  });
+}
+
+test('REQ-SHIP-36 a train PR GitHub merged at the gated head just before gh pr merge finishes the train', () => {
+  const w = world({ prState: 'MERGED', head: 'gated', mergeState: 'CLEAN' });
+  const r = w.ship(w.primary);
+  assert.equal(r.status, 0, out(r));
+  assert.equal(merges(w), 1, 'ship tried its own merge once');
+  assert.match(r.stdout, /^ship: https:\/\/github\.com\/o\/app\/pull\/\d+ was already merged at [0-9a-f]{40}$/m);
+  assert.equal(w.gh().prs.find((p) => p.number === 11).state, 'CLOSED', 'the member PR is closed');
+  assert.match(w.ship('status', w.primary).stdout, /^ {2}queue: empty$/m, 'the member left the queue');
+  assert.equal(w.results().at(-1).outcome, 'merged');
+});
+
+for (const [prState, head] of [
+  ['OPEN', 'gated'],
+  ['CLOSED', 'gated'],
+  ['MERGED', 'other'],
+]) {
+  test(`REQ-SHIP-36 a failed gh pr merge still fails the train when the PR is ${prState} at the ${head} head`, () => {
+    const w = world({ prState, head, mergeState: 'CLEAN' });
+    const r = w.ship(w.primary);
+    assert.equal(r.status, 1, out(r));
+    assert.match(out(r), /gh pr merge .* failed \(exit 1\):\nGraphQL: Pull Request is not mergeable/);
+    assert.match(w.ship('status', w.primary).stdout, /^ {2}queue: feat\/a$/m, 'the member stays queued');
     assert.equal(w.results().at(-1).outcome, 'not merged');
   });
 }
