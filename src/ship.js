@@ -864,7 +864,8 @@ function openThreads(cwd, pr) {
   if (!Array.isArray(nodes)) return { error: 'gh api graphql did not answer a list of review threads' };
   return {
     threads: nodes
-      .filter((t) => !t.isResolved && !t.isOutdated)
+      // GraphQL types `nodes` as `[PullRequestReviewThread]`: an element is null for a thread the token cannot see.
+      .filter((t) => t && !t.isResolved && !t.isOutdated)
       .map((t) => {
         const comment = t.comments?.nodes?.[0];
         const line = t.line ?? t.originalLine;

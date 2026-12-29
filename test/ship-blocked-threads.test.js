@@ -154,6 +154,15 @@ test('REQ-SHIP-39 a thread with no line keeps its original line, and a deleted a
   assert.match(out(r), /test\/fixtures\.test\.js:7 ghost: Nit\./);
 });
 
+test('REQ-SHIP-39 a null thread (one the token cannot see) is skipped and an unresolved one is still named', () => {
+  const w = world([null, thread({})]);
+  const r = w.ship(w.primary);
+  assert.equal(r.status, 1, out(r));
+  assert.match(out(r), /BLOCKED by 1 unresolved review thread\(s\)/);
+  assert.match(out(r), /test\/fixtures\.test\.js:42 chatgpt-codex-connector: Fixture uses a real date\./);
+  assert.equal(views(w), 1);
+});
+
 test('REQ-SHIP-39 a resolved or outdated thread does not stop ship: it waits every poll and reports as before', () => {
   const w = world([thread({ isResolved: true }), thread({ isOutdated: true })]);
   const r = w.ship(w.primary);
@@ -179,6 +188,7 @@ for (const [why, threads] of [
   ['answers no JSON', 'not json'],
   ['names no thread', []],
   ['answers no list of threads', {}],
+  ['answers only a null thread (one the token cannot see)', [null]],
 ]) {
   test(`REQ-SHIP-40 when gh api graphql ${why}, ship waits every poll and reports as before`, () => {
     const w = world(threads);
