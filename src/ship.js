@@ -27,7 +27,9 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { recurClass } from './config.js';
 import { checkEnv } from './env.js';
+import { stateDir as keelStateDir } from './ledger.js';
 import { builtCardFile } from './run.js';
+import { OPEN_HOLD_MS, fixedSlots, withGateSlot } from './slots.js';
 
 const STATE = process.env.SHIP_STATE_DIR ?? join(homedir(), '.local', 'state', 'keel', 'ship');
 const POLL_MS = Number(process.env.SHIP_POLL_MS ?? 15000);
@@ -694,6 +696,23 @@ function mergeAll(wt, members, id, policy) {
   return { merged, conflicts };
 }
 
+/**
+ * Push the train tip (REQ-SHIP-4). A repo's `pre-push` hook often runs its whole suite, so while git would run one here
+ * the push holds a machine-wide gate slot, as `keel test` does (REQ-SLOT-2). A refused push keeps its whole output in a
+ * file: the last lines alone name no failing test (REQ-SHIP-37).
+ */
+function pushTrain(ctx, wt, id, branch) {
+  const push = () => run('git', ['push', '-q', 'origin', `HEAD:refs/heads/${branch}`], { cwd: wt, allowFail: true });
+  const hook = resolve(wt, git(wt, 'rev-parse', '--git-path', 'hooks/pre-push'));
+  const slot = { dir: join(keelStateDir(), 'locks'), cap: fixedSlots(), log, holdMs: OPEN_HOLD_MS };
+  const r = existsSync(hook) ? withGateSlot(slot, push) : push();
+  if (r.status === 0) return;
+  const out = `${r.stderr}${r.stdout}`.trim();
+  const file = join(stateDir(ctx.name), `push-${id}.log`);
+  writeFileSync(file, `${out}\n`);
+  throw new ShipError(`git push of ${branch} failed (exit ${r.status}); whole output in ${file}:\n${out.split('\n').slice(-8).join('\n')}`);
+}
+
 /** One `keel gate` on the train tip with the combined card; the failing stage comes from keel's `keel: FAIL <stage>` lines (REQ-SHIP-14). */
 function gate(ctx, wt, members, id, status) {
   const dir = mkdtempSync(join(ctx.scratch, 'card-'));
@@ -909,11 +928,25 @@ function deliver(ctx, wt, members, id, branch) {
 }
 
 /**
- * Merge the train PR at its gated head, close each member PR, drop the members from the queue, fast-forward (REQ-SHIP-5).
- * `alreadyMerged`: GitHub merged it at that head on its own, so there is nothing to merge (REQ-SHIP-33).
+ * `gh pr merge` at the gated head. True when it merged; false when it failed because GitHub's auto-merge merged that same
+ * head after the last look at the PR (REQ-SHIP-36). Any other failure stops ship with gh's answer.
  */
-function finish(ctx, id, members, url, sha, alreadyMerged = false) {
-  if (!alreadyMerged) run('gh', ['pr', 'merge', url, '--squash', '--match-head-commit', sha], { cwd: ctx.primary });
+function mergePr(cwd, url, sha) {
+  const r = run('gh', ['pr', 'merge', url, '--squash', '--match-head-commit', sha], { cwd, allowFail: true });
+  if (r.status === 0) return true;
+  const failure = `gh pr merge ${url} --squash --match-head-commit ${sha} failed (exit ${r.status}):\n${(r.stderr || r.stdout).trim()}`;
+  log(failure); // shown even when the question below fails too
+  const now = prState(cwd, url);
+  if (now.state === 'MERGED' && now.head === sha) return false;
+  throw new ShipError(failure);
+}
+
+/**
+ * Merge the train PR at its gated head, close each member PR, drop the members from the queue, fast-forward (REQ-SHIP-5).
+ * `merged`: GitHub merged it at that head on its own, so there is nothing to merge (REQ-SHIP-33).
+ */
+function finish(ctx, id, members, url, sha, merged = false) {
+  const alreadyMerged = merged || !mergePr(ctx.primary, url, sha);
   dropState(ctx);
   log(alreadyMerged ? `${url} was already merged at ${sha}` : `merged ${url} at ${sha}`);
   for (const m of members) {
@@ -1017,7 +1050,7 @@ function ship(repoDir, named) {
           break;
         }
         writeState(ctx, { train: id, branch, members: merged.map((m) => m.branch), step: 'gate' });
-        git(wt, 'push', '-q', 'origin', `HEAD:refs/heads/${branch}`);
+        pushTrain(ctx, wt, id, branch);
         const g = gate(ctx, wt, merged, id, true);
         if (g.pass) {
           let done;
