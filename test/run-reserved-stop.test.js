@@ -28,6 +28,8 @@ const config = (over = {}) =>
     learnStart: false,
     protected: ['src/**'],
     startTier: { L: 1, protected: 2 },
+    // No held-out tests: the gate would fail `held-out-required` before the `test` check this file is about (REQ-GATE-120).
+    heldOutRequired: [],
     ...over,
   });
 let logFile;
