@@ -1,4 +1,4 @@
-// REQ-SHIP-30, REQ-SHIP-31: a file that keel.json `generated` builds is rebuilt on the train, not a reason to skip (BUI-2624).
+// REQ-SHIP-30, REQ-SHIP-31, REQ-SHIP-35: a file that keel.json `generated` builds is rebuilt on the train, not a reason to skip (BUI-2624).
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -18,7 +18,7 @@ fs.writeFileSync('out.txt', parts.map((p) => fs.readFileSync('parts/' + p, 'utf8
 `;
 
 /** A repo with a bare origin whose keel.json is a full valid config with `generated`; fake `keel` (passes) and `gh` on PATH. */
-function world(generated, extraEnv = {}) {
+function world(generated, extraEnv = {}, install) {
   const dir = tmp('ship-gen-');
   const bin = join(dir, 'bin');
   mkdirSync(bin);
@@ -41,7 +41,8 @@ function world(generated, extraEnv = {}) {
   execFileSync('git', ['init', '-q', '--bare', '-b', 'main', remote], { env });
   mkdirSync(join(dir, 'work'));
   execFileSync('git', ['clone', '-q', remote, primary], { env });
-  const keelJson = { checks: { test: 'node --test' }, testCommand: 'node --test', generated };
+  const keelJson = { checks: { test: 'node --test' }, testCommand: 'node --test', generated, install };
+  writeFileSync(join(primary, '.gitignore'), 'node_modules\n');
   writeFileSync(join(primary, 'keel.json'), `${JSON.stringify(keelJson, null, 2)}\n`);
   writeFileSync(join(primary, 'gen.js'), GEN);
   // Writes what it sees of DEMO_ACCESS_KEY into out.txt, to show the rebuild runs without secret-looking variables.
@@ -241,4 +242,39 @@ test('REQ-SHIP-30 the generated command runs without secret-looking environment 
   const r = w.ship();
   assert.equal(r.status, 0, out(r));
   assert.equal(w.result().merged, 'unset', 'the command did not see DEMO_ACCESS_KEY');
+});
+
+// The generator lives in node_modules, as esbuild and tsx do: only `install` puts it in the train worktree.
+const INSTALL = 'mkdir -p node_modules && cp gen.js node_modules/gen.js';
+
+test('REQ-SHIP-35 the install command runs in the train worktree before a generated command that needs a package', () => {
+  const w = world({ 'out.txt': 'node node_modules/gen.js' }, {}, INSTALL);
+  w.branch('feat/a', 1, 'a');
+  w.branch('feat/b', 2, 'b');
+  const r = w.ship();
+  assert.equal(r.status, 0, out(r));
+  assert.match(out(r), /feat\/b: installing with `mkdir -p node_modules/);
+  const { merged, clone } = w.result();
+  assert.equal(merged, 'a\nb\n');
+  assert.equal(w.g(clone, 'ls-files', 'node_modules'), '', 'no package is committed');
+});
+
+test('REQ-SHIP-35 when the install command fails, the branch is skipped and the generated command does not run', () => {
+  const w = world({ 'out.txt': 'node gen.js' }, {}, 'echo no registry >&2; exit 1');
+  w.branch('feat/a', 1, 'a');
+  w.branch('feat/b', 2, 'b');
+  const r = w.ship();
+  assert.equal(r.status, 1, out(r));
+  assert.match(out(r), /no registry/);
+  assert.doesNotMatch(out(r), /rebuilding out\.txt/);
+  assert.match(out(r), /skip feat\/b: conflicts with the train in out\.txt/);
+  assert.match(out(r), /MERGED feat\/a\b/);
+});
+
+test('REQ-SHIP-35 a train without a generated conflict does not install', () => {
+  const w = world({ 'out.txt': 'node gen.js' }, {}, 'exit 1');
+  w.branch('feat/a', 1, 'a');
+  const r = w.ship();
+  assert.equal(r.status, 0, out(r));
+  assert.doesNotMatch(out(r), /installing/);
 });

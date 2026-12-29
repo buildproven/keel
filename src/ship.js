@@ -620,15 +620,16 @@ function rebuildPolicy(config) {
   const envAllow = config.workerEnvAllow ?? [];
   if (!Array.isArray(envAllow) || !envAllow.every((v) => typeof v === 'string'))
     throw new ShipError('keel.json: "workerEnvAllow" must be an array of strings');
-  return { generated, envAllow };
+  return { generated, envAllow, install: config.install };
 }
 
 /**
  * REQ-SHIP-30: the merge stopped on conflicts in `files`, every one a key of `generated`: take the train's copy of each,
  * run its command in the train worktree, stage the result and finish the merge. False (the caller aborts the merge) when
- * a copy cannot be taken, a command exits non-zero, or a commit hook refuses the merge (REQ-SHIP-31).
+ * a copy cannot be taken, a command exits non-zero, or a commit hook refuses the merge (REQ-SHIP-31). The train worktree
+ * of a repo with an `install` command has no packages, so that command runs first (REQ-SHIP-35).
  */
-function rebuildGenerated(wt, branch, files, generated, envAllow) {
+function rebuildGenerated(wt, branch, files, { generated, envAllow, install }) {
   for (const f of files) {
     const ours = run('git', ['checkout', '--ours', '--', f], { cwd: wt, allowFail: true });
     if (ours.status !== 0) {
@@ -636,8 +637,10 @@ function rebuildGenerated(wt, branch, files, generated, envAllow) {
       return false;
     }
   }
-  for (const cmd of new Set(files.map((f) => generated[f]))) {
-    log(`${branch}: rebuilding ${files.filter((f) => generated[f] === cmd).join(', ')} with \`${cmd}\``);
+  const commands = [...new Set(files.map((f) => generated[f]))];
+  for (const cmd of install ? [install, ...commands] : commands) {
+    const built = files.filter((f) => generated[f] === cmd).join(', ');
+    log(`${branch}: ${built ? `rebuilding ${built} with` : 'installing with'} \`${cmd}\``);
     // Branch code runs here (`npm run bundle` reads the merged package.json): no secrets, as for keel's checks (REQ-RUN-12).
     const r = run('sh', ['-c', cmd], { cwd: wt, allowFail: true, env: checkEnv(process.env, envAllow) });
     if (r.status !== 0) {
@@ -662,7 +665,7 @@ function rebuildGenerated(wt, branch, files, generated, envAllow) {
  * Merge each member in turn; a member that conflicts is aborted and returned with its conflicting files (REQ-SHIP-3),
  * unless every conflicting file is a `generated` one that its command rebuilt (REQ-SHIP-30, REQ-SHIP-31).
  */
-function mergeAll(wt, members, id, { generated, envAllow }) {
+function mergeAll(wt, members, id, policy) {
   const merged = [];
   const conflicts = [];
   for (const m of members) {
@@ -678,8 +681,8 @@ function mergeAll(wt, members, id, { generated, envAllow }) {
       .stdout.trim()
       .split('\n')
       .filter(Boolean);
-    const rebuild = files.length > 0 && files.every((f) => Object.hasOwn(generated, f));
-    if (rebuild && rebuildGenerated(wt, m.branch, files, generated, envAllow)) {
+    const rebuild = files.length > 0 && files.every((f) => Object.hasOwn(policy.generated, f));
+    if (rebuild && rebuildGenerated(wt, m.branch, files, policy)) {
       merged.push(m);
       continue;
     }
