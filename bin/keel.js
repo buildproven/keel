@@ -366,11 +366,15 @@ if (shipArgs) {
       const base = values.base ?? cardBase(repo); // REQ-BASE-2: the base run and poll build on
       // An issue's project comes from keel.json in git, so check for a work tree only then: a card file that does not
       // parse is still reported without git (REQ-CARD-9, REQ-CLI-18).
-      const issues = () => {
+      const client = linearHttpClient();
+      const project = () => {
         needWorkTree(command, repo);
-        return linearHttpClient().listIssues(resolveProject(values.project, loadConfig(repo, base), repo, command));
+        return resolveProject(values.project, loadConfig(repo, base), repo, command);
       };
-      process.exitCode = await checkCard({ repo, base, target: arg, issues, log, isFile: existsSync });
+      const issues = () => client.listIssues(project());
+      // Prerequisite states and projects, read as the poll reads them (REQ-CARD-28, REQ-LINEAR-65).
+      const issueState = (id) => client.issueState(id);
+      process.exitCode = await checkCard({ repo, base, target: arg, issues, project, issueState, log, isFile: existsSync });
     } else if (command === 'doctor') {
       const notice = ledgerNotice(); // REQ-REPORT-1..3: first, so old data on a second Mac is never read as current
       if (notice) log(notice);

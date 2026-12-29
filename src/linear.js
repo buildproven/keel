@@ -252,6 +252,38 @@ export function textPrerequisites(issue) {
   return [...new Set(ids)];
 }
 
+/** Why a completed prerequisite still holds an issue (REQ-LINEAR-65): no commit of base names it. */
+export const UNMERGED = 'completed, not merged on base';
+
+const CLOSED = new Set(['completed', 'canceled']);
+
+/**
+ * The prerequisites issue waits on, in order and once each, as `[{ id, why }]` with `why` `open` or UNMERGED
+ * (REQ-LINEAR-20, REQ-LINEAR-26, REQ-LINEAR-65): each open `blocks` blocker (`blockedBy`); each prerequisite its text
+ * names that is in `openIds` (the project's open issues), or whose `readState(id)` (`{ state, project }`, or `{ error }`)
+ * is not completed or canceled; and each completed `blocks` blocker (`completedBlockers`) or completed named
+ * prerequisite of `project` for which `isMerged(id)` is false. A canceled prerequisite, one of another project or of
+ * none, does not wait. A state that cannot be read is logged as `prerequisite <id> of <issue> not read: <reason>` and
+ * not waited on (REQ-LINEAR-26).
+ */
+export async function prerequisiteWaits(issue, { openIds, project, readState, isMerged, log = () => {} }) {
+  const waits = new Map((issue.blockedBy ?? []).map((id) => [id, 'open']));
+  const completed = [...(issue.completedBlockers ?? [])];
+  for (const id of textPrerequisites(issue)) {
+    if (waits.has(id)) continue;
+    if (openIds.has(id)) {
+      waits.set(id, 'open');
+      continue;
+    }
+    const s = await readState(id);
+    if (s.error) log(`prerequisite ${id} of ${issue.id} not read: ${s.error}`);
+    else if (!CLOSED.has(s.state)) waits.set(id, 'open');
+    else if (s.state === 'completed') completed.push({ id, project: s.project ?? null });
+  }
+  for (const c of completed) if (!waits.has(c.id) && c.project && c.project === project && !isMerged(c.id)) waits.set(c.id, UNMERGED);
+  return [...waits].map(([id, why]) => ({ id, why }));
+}
+
 /** The owner's opt-out for tracking and decision issues (REQ-LINEAR-11): never picked, commented on, or recorded. */
 const optedOut = (issue) => (issue.labels ?? []).some((l) => l.toLowerCase() === 'no-keel');
 
@@ -273,8 +305,10 @@ export function pickIssue(issues, attemptedIds, onSkip = () => {}, onWait = () =
       onNotKeel(issue.id, human);
       continue;
     }
-    if (issue.blockedBy?.length) {
-      onWait(issue.id, issue.blockedBy);
+    // A completed prerequisite not merged on base holds the issue like an open one, named with why (REQ-LINEAR-65).
+    const waits = [...(issue.blockedBy ?? []), ...(issue.unmergedPrereqs ?? []).map((id) => `${id} (${UNMERGED})`)];
+    if (waits.length) {
+      onWait(issue.id, waits);
       continue;
     }
     try {
