@@ -1,6 +1,7 @@
+import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnAwake } from './awake.js';
 import { LINEAR_ISSUE_LIMIT, LINEAR_WARN_AT } from './config.js';
@@ -285,6 +286,65 @@ export function codexModelAdvice(config, file = join(process.env.CODEX_HOME ?? j
   return config.tiers
     .filter((t) => t.provider === 'codex' && !models.some((m) => m.slug === t.model))
     .map((t) => `codex does not list tier model ${t.model}, so every attempt on it fails; it lists ${listed.join(', ')}`);
+}
+
+/** A host name as a comparable first label: `user@Pollers.local` and `pollers` are the same Mac. */
+const hostLabel = (name) => name.trim().replace(/^.*@/, '').split('.')[0].toLowerCase();
+
+/** `pmset -g custom` of this Mac, or null when it cannot be read. */
+function readPmset() {
+  try {
+    return execFileSync('pmset', ['-g', 'custom'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
+  } catch {
+    return null; // REQ-CLI-26: an unreadable power setting is said by nothing, never a failure
+  }
+}
+
+/** The names this Mac answers to: its host name and, on macOS, its LocalHostName. */
+function localNames() {
+  const names = [hostname()];
+  try {
+    names.push(
+      execFileSync('scutil', ['--get', 'LocalHostName'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }),
+    );
+  } catch {
+    // REQ-CLI-26: without scutil the host name alone decides
+  }
+  return names;
+}
+
+/**
+ * A `WARN` when this Mac, the one that runs the nightly pollers, sleeps on AC power (REQ-CLI-26). The pollers host is
+ * `KEEL_POLLERS_HOST`, or this Mac when that is unset. Another platform or host, an unreadable `pmset`, or no `sleep`
+ * line in its AC Power section gives nothing. `doctor()` never calls this: the command prints it (BUI-2750).
+ */
+export function acSleepAdvice({
+  platform = process.platform,
+  pollersHost = process.env.KEEL_POLLERS_HOST,
+  names = localNames,
+  pmset = readPmset,
+} = {}) {
+  if (platform !== 'darwin') return [];
+  if (pollersHost?.trim()) {
+    const want = hostLabel(pollersHost);
+    if (want !== 'localhost' && !names().some((n) => hostLabel(n) === want)) return [];
+  }
+  const out = pmset();
+  if (typeof out !== 'string') return [];
+  let inAc = false;
+  for (const line of out.split('\n')) {
+    if (/^\S.*:\s*$/.test(line)) inAc = /^AC Power:/.test(line);
+    else if (inAc) {
+      const m = /^\s*sleep\s+(\d+)\b/.exec(line);
+      if (m) {
+        if (Number(m[1]) === 0) return [];
+        return [
+          `this Mac sleeps on AC power after ${m[1]} minutes (pmset sleep ${m[1]}), so the nightly pollers stop while it is idle; fix: sudo pmset -c sleep 0`,
+        ];
+      }
+    }
+  }
+  return [];
 }
 
 /**
