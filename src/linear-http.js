@@ -60,7 +60,7 @@ const LIST_ISSUES = `
       pageInfo { hasNextPage endCursor }
       nodes {
         identifier title description priority createdAt estimate labels(first: 10) { nodes { name } }
-        inverseRelations(first: 20) { nodes { type issue { identifier state { type } } } }
+        inverseRelations(first: 20) { nodes { type issue { identifier state { type } project { name } } } }
         parent { identifier description }
       }
     }
@@ -77,11 +77,24 @@ const TEAM_STATES = `
 
 const STATE_TYPE = `query ($id: String!) { issue(id: $id) { state { type } } }`;
 
+const ISSUE_STATE = `query ($id: String!) { issue(id: $id) { state { type } project { name } } }`;
+
 const ISSUE_HOME = `query ($id: String!) { issue(id: $id) { team { id } project { id } } }`;
 
 const PROJECT_HOME = `query ($name: String!) { projects(filter: { name: { eq: $name } }, first: 2) { nodes { id teams(first: 1) { nodes { id } } } } }`;
 
 const CREATE_ISSUE = `mutation ($input: IssueCreateInput!) { issueCreate(input: $input) { success issue { identifier } } }`;
+
+/**
+ * The completed `blocks` blockers of a listed issue as `{ completedBlockers: [{ id, project }] }` (project null when the
+ * blocker is in no project), or `{}` when it has none (REQ-LINEAR-65). A canceled blocker is in neither list.
+ */
+function completedBlockers(node) {
+  const done = (node.inverseRelations?.nodes ?? [])
+    .filter((r) => r.type === 'blocks' && r.issue.state.type === 'completed')
+    .map((r) => ({ id: r.issue.identifier, project: r.issue.project?.name ?? null }));
+  return done.length ? { completedBlockers: done } : {};
+}
 
 const LABELS = `query ($name: String!) { issueLabels(filter: { name: { eqIgnoreCase: $name } }, first: 50) { nodes { id name team { id } } } }`;
 
@@ -183,6 +196,9 @@ export function linearHttpClient() {
         blockedBy: (n.inverseRelations?.nodes ?? [])
           .filter((r) => r.type === 'blocks' && !['completed', 'canceled'].includes(r.issue.state.type))
           .map((r) => r.issue.identifier),
+        // Completed blockers with their project, so the poll holds the issue until base has the work (REQ-LINEAR-65);
+        // an issue with none keeps the shape it had.
+        ...completedBlockers(n),
         // The parent issue whose `[shared]` requirements this card must keep (REQ-CARD-26); a top-level issue has none.
         ...(n.parent ? { parent: { id: n.parent.identifier, description: n.parent.description } } : {}),
       }));
@@ -264,6 +280,14 @@ export function linearHttpClient() {
     async stateType(issueId) {
       const data = await gql(key(), STATE_TYPE, { id: issueId });
       return data.issue.state.type;
+    },
+    /**
+     * The issue's state type and project name (null in no project), read fresh (REQ-LINEAR-65): a completed prerequisite
+     * holds a card only when it is of the card's project.
+     */
+    async issueState(issueId) {
+      const { issue } = await gql(key(), ISSUE_STATE, { id: issueId });
+      return { state: issue.state.type, project: issue.project?.name ?? null };
     },
     /**
      * File found work in the source issue's team and project (REQ-LINEAR-22); returns the new identifier. Each

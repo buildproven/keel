@@ -14,10 +14,12 @@ import {
   notKeelReason,
   pendingFollowUps,
   pickIssue,
+  prerequisiteWaits,
   recordPollAttempt,
   skippedIssueIds,
   textPrerequisites,
   titleKey,
+  UNMERGED,
 } from './linear.js';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
@@ -1536,36 +1538,47 @@ async function pollOne({ repo, project, client, config, base, pr, merge, log, ru
   return [outcome, ...filingFailed(await fileFollowUps({ repo, project, config, client, log, base, capacityFn, keelRoot }))];
 }
 
-const CLOSED = new Set(['completed', 'canceled']);
-
 /**
- * Each issue with the open prerequisites its text names added to `blockedBy` (REQ-LINEAR-26), so it waits like a
- * `blocks` relation (REQ-LINEAR-20). An open issue in the list is open; any other is read once per poll. An identifier
- * Linear cannot read is logged and not waited on: the catch is REQ-LINEAR-26's, so a typo cannot hold an issue forever.
+ * Each issue with the prerequisites it waits on (`prerequisiteWaits`): the open ones its text names added to `blockedBy`
+ * (REQ-LINEAR-26), so it waits like a `blocks` relation (REQ-LINEAR-20), and the completed ones of this project that
+ * no commit of base names in `unmergedPrereqs` (REQ-LINEAR-65). An open issue in the list is open; any other is read
+ * once per poll (`states`), and whether base names a prerequisite once per poll too (`merged`). An identifier Linear
+ * cannot read is logged and not waited on: the catch is REQ-LINEAR-26's, so a typo cannot hold an issue forever.
  */
-async function withTextPrerequisites(issues, { client, log, states }) {
-  const open = new Set(issues.map((i) => i.id));
+async function withPrerequisites(issues, { client, log, states, merged, repo, base, project }) {
+  const openIds = new Set(issues.map((i) => i.id));
+  // The HTTP client reads a state with its project; an in-memory client with `stateType` only gives no project, so a
+  // completed prerequisite of it holds nothing, as before REQ-LINEAR-65.
+  const read = client.issueState ? (id) => client.issueState(id) : async (id) => ({ state: await client.stateType(id) });
+  const readState = async (id) => {
+    if (!states.has(id)) {
+      try {
+        states.set(id, await read(id));
+      } catch (e) {
+        if (networkFailure(e)) throw e; // no network is no typo: stop the poll (REQ-LINEAR-40)
+        states.set(id, { error: e.message });
+      }
+    }
+    return states.get(id);
+  };
+  const isMerged = (id) => {
+    if (!merged.has(id)) merged.set(id, mergedCommit(repo, base, id) !== null);
+    return merged.get(id);
+  };
   const out = [];
   for (const issue of issues) {
-    const waits = [];
-    for (const id of textPrerequisites(issue)) {
-      if (open.has(id)) {
-        waits.push(id);
-        continue;
-      }
-      if (!states.has(id)) {
-        try {
-          states.set(id, { state: await client.stateType(id) });
-        } catch (e) {
-          if (networkFailure(e)) throw e; // no network is no typo: stop the poll (REQ-LINEAR-40)
-          states.set(id, { error: e.message });
-        }
-      }
-      const s = states.get(id);
-      if (s.error) log(`prerequisite ${id} of ${issue.id} not read: ${s.error}`);
-      else if (!CLOSED.has(s.state)) waits.push(id);
-    }
-    out.push(waits.length ? { ...issue, blockedBy: [...new Set([...(issue.blockedBy ?? []), ...waits])] } : issue);
+    const waits = await prerequisiteWaits(issue, { openIds, project, readState, isMerged, log });
+    const open = waits.filter((w) => w.why !== UNMERGED).map((w) => w.id);
+    const unmerged = waits.filter((w) => w.why === UNMERGED).map((w) => w.id);
+    out.push(
+      waits.length
+        ? {
+            ...issue,
+            blockedBy: [...new Set([...(issue.blockedBy ?? []), ...open])],
+            ...(unmerged.length ? { unmergedPrereqs: unmerged } : {}),
+          }
+        : issue,
+    );
   }
   return out;
 }
@@ -1639,6 +1652,7 @@ export async function poll({
     return [...archived, ...filingFailed(await fileFollowUps({ repo, project, config, client, log, base, capacityFn, keelRoot }))];
   const results = [...archived];
   const prereqStates = new Map(); // prerequisite states read this poll (REQ-LINEAR-26)
+  const prereqMerged = new Map(); // whether base names a completed prerequisite, read this poll (REQ-LINEAR-65)
   const deferredNow = new Set(); // issues this poll deferred (REQ-LINEAR-19)
   const leasedNow = new Set(); // issues whose paths an open branch holds (REQ-LEASE-3)
   // Self-merges whose checks were pending at an earlier poll go first; none waits on CI here (REQ-MERGE-2).
@@ -1681,7 +1695,15 @@ export async function poll({
       results.push(stop);
       break;
     }
-    const issues = await withTextPrerequisites(await client.listIssues(project), { client, log, states: prereqStates });
+    const issues = await withPrerequisites(await client.listIssues(project), {
+      client,
+      log,
+      states: prereqStates,
+      merged: prereqMerged,
+      repo,
+      base,
+      project,
+    });
     const attempted = attemptedIssueIds(repo);
     // A notKeel issue that no longer reads as human work, as when a keel block was added, is picked again (REQ-LINEAR-25).
     const triaged = notKeelIssueIds(repo);
