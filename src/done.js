@@ -47,9 +47,16 @@ export function verifyDone({ repo, base, config, reason }) {
   }
   if (!evidence.length) return { ok: false, why: prNotes.join('; ') };
   // The same run as `keel doctor` (REQ-CLI-3): install and every check and the test command on a clean checkout of base.
-  const rows = doctor({ repo, base: baseSha, config }).filter((r) => r.kind !== 'acceptance');
-  const red = rows.find((r) => !r.pass);
-  if (red) return { ok: false, why: `${red.kind} ${red.name} failed on base ${short(baseSha)}` };
+  // A red run is run once more: one flaky test must not keep a finished issue open for good (REQ-LINEAR-66).
+  const checkBase = () => doctor({ repo, base: baseSha, config }).filter((r) => r.kind !== 'acceptance');
+  let rows = checkBase();
+  const first = rows.find((r) => !r.pass);
+  if (first) {
+    rows = checkBase();
+    const red = rows.find((r) => !r.pass);
+    if (red) return { ok: false, why: `${red.kind} ${red.name} failed on base ${short(baseSha)}` };
+    evidence.push(`${first.name} failed once on base and passed on the rerun`);
+  }
   const names = rows.map((r) => r.name);
   return { ok: true, evidence, checks: names, baseSha };
 }

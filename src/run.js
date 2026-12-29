@@ -715,13 +715,25 @@ function addFollowUps(list, found) {
   }
 }
 
+// Where an `allowEdits:` line's reason starts: a spaced dash or `(`, or a colon and a space (REQ-RUN-99). A path holds none
+// of these, so `app/(shop)/a.test.ts` and `test/a-b.test.js` stay whole.
+const REASON_START = /\s+(?:[—–]|-{1,2}(?=\s)|\()|:\s/;
+
+/** The paths a blocked reason's `allowEdits: <path>[, <path>] [— <reason>]` lines name, without the reasons (REQ-RUN-99). */
+export function requestedEdits(reason) {
+  return [...reason.matchAll(/^\s*(?:[-*]\s+)?allowEdits:\s*(.+)$/gim)]
+    .flatMap((m) => m[1].split(REASON_START)[0].split(/[\s,]+/))
+    .map((p) => p.replaceAll('`', ''))
+    .filter(Boolean);
+}
+
 /**
  * The existing test files a blocked worker asks to edit (`allowEdits: <path>` lines, REQ-RUN-30). Every path must be a
  * test file that exists at base, is not a verification file (keel.json, runner configs), and is not allowed yet;
  * otherwise nothing is asked, so policy files never reach approval.
  */
 function editRequest(reason, card, config, baseSha, wt) {
-  const paths = [...reason.matchAll(/^allowEdits:\s*(.+)$/gim)].flatMap((m) => m[1].split(/[\s,]+/)).filter(Boolean);
+  const paths = requestedEdits(reason);
   const ok = (p) =>
     exec('git', ['cat-file', '-e', `${baseSha}:${p}`], wt).status === 0 &&
     matchesAny(p, config.testGlobs) &&
