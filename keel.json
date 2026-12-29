@@ -6,6 +6,8 @@
     "test": "npm test"
   },
   "testCommand": "npm test",
+  "gateCores": 4,
+  "testTimeoutSec": 1800,
   "testFilesCommand": "PATH=\"$PWD/test/bin:$PATH\" node --test --test-concurrency=4 {files}",
   "bypassAllow": ["src/scan.js", "test/**", "bench/swebench/results/**", "bench/swebench/tamper.py"],
   "linearProject": "keel"

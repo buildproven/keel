@@ -10,7 +10,9 @@ const repo = () => fixtureRepo({ ...BUGGY, 'keel.json': KEEL_JSON }).dir;
 const BIN = new URL('../bin/keel.js', import.meta.url).pathname;
 
 function keel(args, state) {
-  return spawnSync(process.execPath, [BIN, ...args], { encoding: 'utf8', env: { ...process.env, KEEL_STATE_DIR: state } });
+  // A private TMPDIR: `keel run` clears dead gate checkouts there first, and one stopped gate on this machine added a line.
+  const env = { ...process.env, KEEL_STATE_DIR: state, TMPDIR: state };
+  return spawnSync(process.execPath, [BIN, ...args], { encoding: 'utf8', env });
 }
 
 /** A card file outside the repo, so it is read as given (REQ-CARD-3). */
