@@ -46,7 +46,7 @@ test('REQ-RUN-100 the refusal of a model is its own failure class, with the fix 
   stubCodex(REFUSED, 1);
   const w = runWorker(CODEX, 'p', tmp('keel-w-'), DEFAULTS);
   assert.equal(w.status, 'model-refused');
-  assert.equal(w.output, 'codex does not offer gone-1 to this sign-in; name another model in `tiers`');
+  assert.equal(w.output, 'codex does not offer gone-1 to this sign-in; name another model in tiers');
 });
 
 test('REQ-RUN-100 the same words in the text of a model do not count', () => {

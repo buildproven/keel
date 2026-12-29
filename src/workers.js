@@ -244,7 +244,7 @@ export function runWorker(tier, prompt, cwd, config, resume = null, schema = nul
   // REQ-RUN-50: every caller (builder, held-out author, reviewer) reports the sign-in fix with the failure.
   const fix = status === 'auth' ? missingSignIn(tier.provider, process.env) : null;
   if (fix) output = `${output.trimEnd()}\nfix: ${fix}`;
-  if (status === 'model-refused') output = `${tier.provider} does not offer ${tier.model} to this sign-in; name another model in \`tiers\``;
+  if (status === 'model-refused') output = `${tier.provider} does not offer ${tier.model} to this sign-in; name another model in tiers`;
   const text = resultText(tier.provider, r.stdout ?? '').slice(-100000);
   const session = sessionId(tier.provider, r.stdout ?? '');
   const cost = parsed.cost ?? priceUsage(tier, parsed.usage); // REQ-LED-12: Codex prints usage but no cost
