@@ -56,6 +56,7 @@ const setup = (modes, replies) =>
   fixtureConfig({
     review: true,
     learnStart: false,
+    fixLowFindings: true,
     tiers: [
       {
         provider: 'exec',

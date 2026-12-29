@@ -4,9 +4,10 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { beforeEach, test } from 'node:test';
 import { checkCard, missingOnBase } from '../src/check-card.js';
-import { DEFAULTS } from '../src/config.js';
+import { DEFAULTS, parseCard } from '../src/config.js';
 import { cardFromIssue } from '../src/linear.js';
 import { poll } from '../src/poll.js';
+import { outOfCardScope } from '../src/scan.js';
 import { UsageError } from '../src/usage.js';
 import { REGRESSION_TEST, commit, fixtureRepo, tmp } from './helpers.js';
 
@@ -49,6 +50,18 @@ test('REQ-CARD-7 check-card lists every unmarked missing path, one line each', (
   assert.equal(r.status, 1, r.stderr);
   assert.ok(r.stderr.includes('mark it `lib/a.js (new)`'), r.stderr);
   assert.ok(r.stderr.includes('mark it `lib/b.js (new)`'), r.stderr);
+});
+
+test('REQ-CARD-7 check-card keeps the trailing slash of a new folder in its hint, and following the hint passes scope (BUI-2651)', () => {
+  const { dir } = fixtureRepo();
+  const r = keel(['check-card', cardFile(card('src/add.js, shared/')), '--repo', dir, '--base', 'HEAD']);
+  assert.equal(r.status, 1, r.stderr);
+  const hint = /mark it `([^`]+)`/.exec(r.stderr);
+  assert.equal(hint?.[1], 'shared/ (new)', r.stderr);
+  const fixed = parseCard(card(`src/add.js, ${hint[1]}`));
+  assert.deepEqual(outOfCardScope(['shared/test-waits.mjs'], fixed), []);
+  const again = keel(['check-card', cardFile(card(`src/add.js, ${hint[1]}`)), '--repo', dir, '--base', 'HEAD']);
+  assert.equal(again.status, 0, again.stderr);
 });
 
 test('REQ-CARD-8 check-card prints one passing line and exits 0 when every exact path is on base or marked new', () => {
@@ -174,9 +187,10 @@ test('REQ-CARD-10 check-card and keel poll report the same missing paths for the
   const lines = [];
   assert.equal(await checkCard({ repo: dir, base: 'HEAD', target: 'BUI-5', issues: async () => [one], log: (m) => lines.push(m) }), 1);
   assert.deepEqual(polled.detail.missing, ['lib/gone.js', 'docs/gone.md']);
-  for (const p of polled.detail.missing)
+  // A folder item keeps its trailing slash in the hint (BUI-2651), so the mark it gives still names a folder.
+  for (const hint of ['lib/gone.js (new)', 'docs/gone.md/ (new)'])
     assert.ok(
-      lines.some((l) => l.includes(`mark it \`${p} (new)\``)),
+      lines.some((l) => l.includes(`mark it \`${hint}\``)),
       lines.join('\n'),
     );
   assert.equal(lines.length, polled.detail.missing.length);

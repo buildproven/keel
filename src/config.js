@@ -131,8 +131,9 @@ export const DEFAULTS = {
   // Lowest finding severity that blocks (REQ-GATE-21).
   reviewBlock: 'medium',
   reviewFallback: true,
-  // One corrective turn on non-blocking review notes before a bug or feature card is accepted (REQ-RUN-36).
-  fixLowFindings: true,
+  // One corrective turn on non-blocking review notes before a bug or feature card is accepted (REQ-RUN-36); off by
+  // default, a repo turns it on (REQ-RUN-101).
+  fixLowFindings: false,
   approveAllowEdits: true, // the other family may approve a builder's allowEdits request on test files (REQ-RUN-30) // another family reviews when the reviewer is out (REQ-GATE-22)
   // Token budget per provider family and window length in hours; a nearly used window goes to the fallback (REQ-GATE-24).
   reviewWindows: {},

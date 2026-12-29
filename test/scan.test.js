@@ -48,6 +48,12 @@ test('REQ-GATE-9 reports paths outside the allowed globs, none when no globs', (
   assert.deepEqual(outOfScope(['anything.js'], []), []);
 });
 
+test('REQ-GATE-94 a new folder in paths covers the files under it, with or without its trailing slash (BUI-2651)', () => {
+  assert.deepEqual(outOfScope(['shared/a.mjs'], ['shared']), []);
+  assert.deepEqual(outOfScope(['shared/a.mjs'], ['shared/']), []);
+  assert.deepEqual(outOfScope(['sharedx/a.mjs'], ['shared']), ['sharedx/a.mjs']);
+});
+
 test('REQ-GATE-4 detects package.json script changes, ignores other fields', () => {
   const pkg = (scripts, extra = {}) => JSON.stringify({ name: 'x', ...extra, scripts });
   assert.equal(scriptsChanged(pkg({ test: 'vitest' }), pkg({ test: 'vitest' }, { dependencies: { a: '1' } })), false);
