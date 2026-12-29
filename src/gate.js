@@ -1260,30 +1260,68 @@ function redProof(ctx) {
 }
 
 /**
+ * The test files that prove an edit to the test-glob file `p` (REQ-GATE-116, REQ-GATE-114): `p` itself when it has a
+ * runnable name (REQ-GATE-64) or when no head test file has one (cargo's `tests/*.rs`), else the runnable head test files
+ * that import it by a relative path, or `{ why }` when none does.
+ */
+function editRunFiles({ repo, head, config }, p) {
+  if (RUNNABLE_TEST.test(p)) return { run: [p] };
+  const all = git(['ls-tree', '-r', '-z', '--name-only', head], repo).split('\0').filter(Boolean);
+  const tests = new Set(all.filter((f) => RUNNABLE_TEST.test(f) && matchesAny(f, config.testGlobs)));
+  if (!tests.size) return { run: [p] };
+  // Only a file whose text names the helper's stem (`support`, or the dir of an `index` file) can import it.
+  const stem = basename(p, extname(p)) === 'index' ? basename(dirname(p)) : basename(p, extname(p));
+  const grep = exec('git', ['grep', '-l', '-z', '-F', '-e', stem, head, '--'], repo);
+  if (grep.status > 1) throw new Error(`git grep failed in ${repo}: ${grep.stderr.trim()}`);
+  const files = new Set(all);
+  const run = grep.stdout
+    .split('\0')
+    .map((s) => s.slice(head.length + 1))
+    .filter((t) => tests.has(t))
+    .filter((t) => [...(showFile(head, t, repo) ?? '').matchAll(RELATIVE_IMPORT)].some((m) => resolveImport(t, m[2], files) === p))
+    .sort();
+  return run.length ? { run } : { why: `${p} is a test helper no test file imports` };
+}
+
+/**
  * Each edited existing test (REQ-GATE-44) by itself: it passes alone on head, and, overlaid alone on base (the other
  * edited files as on base), fails with a real test failure, so the edit is needed by the change, as REQ-GATE-3 proves
- * for a new test.
+ * for a new test. An edited helper is run through the test files that import it (REQ-GATE-116).
  */
 function testEditProof(ctx) {
-  const { repo, head, config } = ctx;
+  const { repo, base, head, config } = ctx;
   const files = ctx.testEdits ?? [];
   if (!files.length) return null;
   const locked = (path, why, output) => ({
     ...fail('test-edit-proof', 'existing-test-changed', { path, why }),
     ...(output ? { output: tail(output) } : {}),
   });
+  const runs = new Map();
+  for (const p of files) {
+    const { run, why } = editRunFiles(ctx, p);
+    if (why) return locked(p, why);
+    runs.set(p, run);
+  }
+  // How a helper's run is named in a why: through the test files that import it.
+  const via = (p) => (runs.get(p)[0] === p ? 'alone' : `through ${runs.get(p).join(', ')}`);
   // Each file gets its own use of the shared checkouts, which resets them first (REQ-GATE-58, -62): an untracked file or
   // other change that one file's run made must not decide another file's result.
   for (const p of files) {
     const onHead = ctx.onHead((dir, { installed }) => {
       if (installed) return installFailed('test-edit-proof', installed);
-      const r = shell(filesCommand(config, [p]), dir, config, {}, { test: true });
-      return r.code !== 0 ? locked(p, 'fails alone on head with testFilesCommand', r.out) : null;
+      const r = shell(filesCommand(config, runs.get(p)), dir, config, {}, { test: true });
+      return r.code !== 0 ? locked(p, `fails ${via(p)} on head with testFilesCommand`, r.out) : null;
     });
     if (onHead) return onHead;
   }
   const passesOnBase = []; // edited tests that pass on base: needed only if their base version fails on head
   for (const p of files) {
+    // An importer the change adds has no base version to run; with none on base, the helper cannot fail there.
+    const onBase = runs.get(p).filter((t) => t === p || fileMode(base, t, repo));
+    if (!onBase.length) {
+      passesOnBase.push({ p, out: '' });
+      continue;
+    }
     // The shared base checkout, reset to base before each file: none of the files overlaid before is left (REQ-GATE-61, -62).
     const baseRun = ctx.onBase((dir, { installed }) => {
       if (installed) return installFailed('test-edit-proof', installed);
@@ -1294,7 +1332,7 @@ function testEditProof(ctx) {
         chmodSync(t, blob.mode === '100755' ? 0o755 : 0o644);
       });
       if (err) return fail('test-edit-proof', 'unsafe-path', { detail: err });
-      const r = shell(filesCommand(config, [p]), dir, config, {}, { test: true });
+      const r = shell(filesCommand(config, onBase), dir, config, {}, { test: true });
       if (inconclusive(r)) return { ...fail('test-edit-proof', 'inconclusive', { path: p, code: r.code }), output: tail(r.out) };
       if (r.code === 0) passesOnBase.push({ p, out: r.out });
       return null;
@@ -1303,17 +1341,18 @@ function testEditProof(ctx) {
   }
   // Outside the base callback, so the two shared checkouts are never held together.
   for (const { p, out } of passesOnBase) {
-    if (!oldTestFailsOnHead(ctx, p)) return locked(p, 'passes alone on base, so the change does not need the edit', out);
+    if (!oldTestFailsOnHead(ctx, p, runs.get(p))) return locked(p, `passes ${via(p)} on base, so the change does not need the edit`, out);
   }
   return { name: 'test-edit-proof', pass: true, problems: [], files };
 }
 
 /**
  * The other proof that an edit is needed (REQ-GATE-44): for an edit that only adds lines, the base version of the test,
- * overlaid alone on head, fails with a real test failure. An edit that only widens an allowlist passes on base (the new entry is harmless there) but
+ * overlaid alone on head, fails with a real test failure when `run` runs (the test itself, or a helper's importers,
+ * REQ-GATE-116). An edit that only widens an allowlist passes on base (the new entry is harmless there) but
  * breaks the old test once the change adds the file the allowlist must name.
  */
-function oldTestFailsOnHead(ctx, p) {
+function oldTestFailsOnHead(ctx, p, run) {
   const { repo, base, config } = ctx;
   if (!fileMode(base, p, repo)) return false;
   // Only an edit that deletes nothing. Whether an added line weakens the test (a `return;` before the broken assertion,
@@ -1331,7 +1370,7 @@ function oldTestFailsOnHead(ctx, p) {
       chmodSync(t, blob.mode === '100755' ? 0o755 : 0o644);
     });
     if (err) return false;
-    const r = shell(filesCommand(config, [p]), dir, config, {}, { test: true });
+    const r = shell(filesCommand(config, run), dir, config, {}, { test: true });
     writeInside(dir, p, (t) => {
       if (saved) {
         writeFileSync(t, saved.data);
