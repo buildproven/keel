@@ -690,6 +690,10 @@ const gone = (pid) => {
     throw e;
   }
 };
+// Under a nested gate its own watchdog waits less (REQ-GATE-113): twice the wait that watchdog gives a watchdog below it
+// is above that one and below its own, and never more than graceMs.
+const nested = Number(process.env.KEEL_NESTED_STOP_GRACE_MS);
+const grace = nested > 0 ? Math.min(Number(graceMs), 2 * nested) : Number(graceMs);
 let orphaned = false;
 const out = openSync(outPath, 'w');
 const err = openSync(errPath, 'w');
@@ -706,7 +710,7 @@ const group = (signal) => {
 };
 let killer = null;
 const stop = (signal) => {
-  if (group(signal)) killer ??= setTimeout(() => group('SIGKILL'), Number(graceMs));
+  if (group(signal)) killer ??= setTimeout(() => group('SIGKILL'), grace);
 };
 const FORWARD = ['SIGTERM', 'SIGINT', 'SIGHUP'];
 for (const s of FORWARD) process.on(s, () => stop(s));
@@ -727,7 +731,7 @@ child.on('exit', (code, signal) => {
     process.exit(signal ? 128 + constants.signals[signal] : code); // a signal Node ignores (SIGPIPE) exits as a shell reports it
   };
   stop('SIGTERM');
-  const until = Date.now() + Number(graceMs) + 200;
+  const until = Date.now() + grace + 200;
   const wait = () => (group(0) && Date.now() < until ? setTimeout(wait, 20) : done());
   wait();
 });
