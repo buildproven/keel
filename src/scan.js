@@ -121,6 +121,13 @@ export const coversAny = (path, items) => items.some((item) => covers(path, item
 /** Changed paths that no allowed item covers (REQ-GATE-9, REQ-GATE-94). */
 export const outOfScope = (paths, allowed) => (allowed.length ? paths.filter((p) => !coversAny(p, allowed)) : []);
 
+/**
+ * Changed paths outside a card: its `paths` and `allowEdits` (REQ-GATE-50; allowEdits alone never turns scope on), and
+ * each file keel.json `generated` builds, which follows its source and so is always in scope (REQ-GATE-119).
+ */
+export const outOfCardScope = (paths, card, generated = {}) =>
+  card.paths.length ? outOfScope(paths, [...card.paths, ...card.allowEdits]).filter((p) => !Object.hasOwn(generated, p)) : [];
+
 // A file an interpreter runs (`node x.mjs`, `sh ./x.sh`, `python -u x.py`) or a script executed directly (`./x.sh`).
 const FILE_TOKEN =
   /(?:\b(?:node|sh|bash|zsh|python3?|tsx|ts-node|bun|deno\s+run)\s+(?:-[\w-]+\s+)*|(?:^|[;&|(]\s*))\.?\/?((?:[\w@.-]+\/)*[\w@.-]+\.(?:c?m?js|ts|sh|py))\b/g;

@@ -30,7 +30,7 @@ import { GATE_CONTEXT, postGateStatus } from './status.js';
 import { appendAttempt, readLedger, stateDir } from './ledger.js';
 import { approveEdits, judgeHeldOut, reviewerFor } from './review.js';
 import { spendFile } from './window.js';
-import { matchesAny, outOfScope } from './scan.js';
+import { matchesAny, outOfCardScope } from './scan.js';
 import { addUsage, runWorker } from './workers.js';
 import { acquireRunLock, runLockHeld } from './run-lock.js';
 
@@ -147,10 +147,17 @@ const KIND_RULES = {
 
 export function buildPrompt(card, config, failure, commits = '', carried = '') {
   const scope = card.paths.length ? `Change only files matching: ${card.paths.join(', ')}.` : 'Change only files the card needs.';
+  const generated = Object.entries(config.generated ?? {}).map(([path, command]) => `${path} (\`${command}\`)`);
   return [
     `You are the builder for card ${card.id} in this git worktree. Work autonomously; do not ask questions.`,
     KIND_RULES[card.kind],
     scope,
+    // Three nightstack cards blocked because their fix made the committed bundle stale (REQ-GATE-119).
+    ...(generated.length
+      ? [
+          `These files are generated: ${generated.join(', ')}. They are always in scope: when your change makes one stale, run its command and keep the result; never edit one by hand, and never ask for it.`,
+        ]
+      : []),
     // One allowEdits round per file stalled BUI-2095 three times and shipped nothing (REQ-RUN-72). A request of only
     // existing test files goes to another model (REQ-RUN-30); any other file makes it a human's, so ask once for the set.
     `First list every file you expect to change before you edit any: code, tests, docs, and config such as \`package.json\` scripts. If any of them is locked or outside the card's paths (locked: an existing test or a verification file the card's allowEdits does not name), write all of those files (never one the card already allows) in one ${BLOCKED_FILE}, one \`allowEdits: <path>\` line each, with the reason, and stop; do not ask for them one round at a time. When every one is an existing test file, another model may approve them and you continue; when any is not (\`package.json\`, a verification file, a source file outside the paths), a human must grant the set, so still list all of them at once.`,
@@ -666,10 +673,10 @@ const changedSinceBase = (wt, baseSha) =>
  * when the attempt added it) and logged, so the next tier never sees it (REQ-RUN-70). Returns the failed commit (null
  * when the branch was already at the base) and the dropped paths, or null when there was nothing to do.
  */
-function restartFromBase(wt, branch, baseSha, card, attempt, log) {
+function restartFromBase(wt, branch, baseSha, card, generated, attempt, log) {
   if (!onBranch(wt, branch)) return null;
   const was = uncommit(wt, branch, baseSha);
-  const dropped = outOfScope(changedSinceBase(wt, baseSha), card.paths.length ? [...card.paths, ...card.allowEdits] : []);
+  const dropped = outOfCardScope(changedSinceBase(wt, baseSha), card, generated);
   if (!was && !dropped.length) return null;
   for (const path of dropped) {
     if (exec('git', ['cat-file', '-e', `${baseSha}:${path}`], wt).status === 0) git(['checkout', '-q', baseSha, '--', path], wt);
@@ -1763,7 +1770,8 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
     if (heldOutReplaced) {
       // The tests were the defect, not the build: the same tier builds again against the new set (REQ-RUN-46).
       failure = HELD_OUT_REPLACED;
-      if (attempt < config.maxAttempts) restartedFrom = restartFromBase(wt, branch, baseSha, card, attempt, log)?.from ?? null;
+      if (attempt < config.maxAttempts)
+        restartedFrom = restartFromBase(wt, branch, baseSha, card, config.generated, attempt, log)?.from ?? null;
       if (restartedFrom) carriedFrom.push(restartedFrom);
       log(`attempt ${attempt + 1} stays on tier ${tier} with new held-out tests`);
       continue;
@@ -1785,7 +1793,8 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
     }
     networkRetries = next === tier && w.status === 'network' ? networkRetries + 1 : 0;
     // The last attempt keeps its commit: the parked worktree must stay clean (REQ-RUN-44).
-    if (attempt < config.maxAttempts) restartedFrom = restartFromBase(wt, branch, baseSha, card, attempt, log)?.from ?? null;
+    if (attempt < config.maxAttempts)
+      restartedFrom = restartFromBase(wt, branch, baseSha, card, config.generated, attempt, log)?.from ?? null;
     if (restartedFrom) carriedFrom.push(restartedFrom);
     tier = next;
   }
