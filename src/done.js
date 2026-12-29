@@ -54,7 +54,7 @@ export function verifyDone({ repo, base, config, reason }) {
   if (first) {
     rows = checkBase();
     const red = rows.find((r) => !r.pass);
-    if (red) return { ok: false, why: `${red.kind} ${red.name} failed on base ${short(baseSha)}, twice` };
+    if (red) return { ok: false, why: `${red.kind} ${red.name} failed on base ${short(baseSha)}` };
     evidence.push(`${first.name} failed once on base and passed on the rerun`);
   }
   const names = rows.map((r) => r.name);

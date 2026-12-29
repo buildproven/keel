@@ -33,5 +33,5 @@ test('REQ-LINEAR-66 a base check that fails once and passes on the rerun holds t
 test('REQ-LINEAR-66 a base check that fails twice keeps the issue open', () => {
   const r = verify(flaky(2));
   assert.equal(r.ok, false);
-  assert.match(r.why, /check test failed on base [0-9a-f]{12}, twice/);
+  assert.match(r.why, /check test failed on base [0-9a-f]{12}$/);
 });
