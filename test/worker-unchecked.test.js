@@ -169,7 +169,12 @@ console.log(all[Math.min(n, all.length - 1)]);
     { provider: 'exec', family: 'codex', model: 'r', effort: 'high', command: ['node', reviewer, replies] },
   ];
   const lines = [];
-  const r = run({ repo: dir, card: card(), config: fixtureConfig({ review: true, learnStart: false, tiers }), log: (l) => lines.push(l) });
+  const r = run({
+    repo: dir,
+    card: card(),
+    config: fixtureConfig({ review: true, learnStart: false, fixLowFindings: true, tiers }),
+    log: (l) => lines.push(l),
+  });
   assert.equal(r.pass, true, `${r.failure ?? ''}\n${lines.join('\n')}`);
   const [row] = readLedger().filter((x) => x.role === 'fix-findings');
   assert.equal(row.unchecked, true, lines.join('\n'));
