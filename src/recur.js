@@ -1,6 +1,9 @@
 import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { escapedDefects } from './escaped.js';
 import { readReceipt } from './gate.js';
+import { exec } from './git.js';
+import { readJsonl } from './ledger.js';
 
 const DAY = 86400000;
 /** A class recurs when it failed this many gates of at least two cards (REQ-LED-20). */
@@ -111,4 +114,106 @@ export function formatRecurring(rows, days) {
     ),
     'Prevent the top class at its source: file a Bug card with its Root cause and Prevention sections (cards skill) in the tool that owns it, then watch its count fall here.',
   ].join('\n');
+}
+
+/** Every train row `keel ship` wrote under `<dir>/ship/<repo>/results.jsonl` (REQ-LED-23): this state dir's trains only (REQ-REPORT-12). */
+export function readTrains(dir) {
+  const ship = join(dir, 'ship');
+  if (!existsSync(ship)) return [];
+  return readdirSync(ship, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .flatMap((d) => readJsonl(join(ship, d.name, 'results.jsonl')));
+}
+
+const isGitRepo = (repo) => typeof repo === 'string' && existsSync(repo) && exec('git', ['rev-parse', '--git-dir'], repo).status === 0;
+
+/**
+ * The merge `keel report --escaped` finds on the default branch for each card of `rows` (REQ-LED-6), as card -> ISO
+ * time (REQ-REPORT-12). A repo that is gone or is not a git repository gives no merge, never an error. Window 0: only
+ * the merge is wanted, not the later fixes. The skipped-receipts line goes to stderr, so `--json` stays JSON.
+ */
+export function gitMerges(rows) {
+  const { merged } = escapedDefects(
+    rows.filter((r) => isGitRepo(r.repo)),
+    { windowDays: 0, out: process.stderr },
+  );
+  const out = new Map();
+  for (const m of merged) if (!out.has(m.card)) out.set(m.card, m.mergedAt);
+  return out;
+}
+
+/** An ISO time, or null for a value that is not a date. */
+const iso = (v) => {
+  const t = typeof v === 'string' ? Date.parse(v) : NaN;
+  return Number.isNaN(t) ? null : new Date(t).toISOString();
+};
+const earliest = (times) => times.filter(Boolean).sort()[0] ?? null;
+
+/** Gates of `cls` (as `recurring` classes them) with a time in (from, to]. */
+function countClass(receipts, cls, from, to) {
+  let count = 0;
+  for (const r of receipts) {
+    const at = Date.parse(r.at);
+    if (at > from && at <= to && classes(r).has(cls)) count++;
+  }
+  return count;
+}
+
+/**
+ * Did each prevention cut its class (REQ-REPORT-12)? One entry per class and card that has `prevents` (ledger rows,
+ * REQ-LED-23, and members of merged trains) and a merge: the card's own `merge.at`, else its `done` outcome, else the
+ * merged train that names it, else the merge git finds (`gitMerges`, asked only for the cards still undated). `before`
+ * and `after` are the class's gates in the 14 days before and after the merge. Oldest merge first.
+ */
+export function preventions({ rows, receipts, trains = [], now = new Date(), gitMerges: fromGit = gitMerges }) {
+  const byKey = new Map();
+  const entry = (cls, card) => {
+    const key = `${cls}\0${card}`;
+    if (!byKey.has(key)) byKey.set(key, { cls, card, rows: [], train: null });
+    return byKey.get(key);
+  };
+  for (const r of rows)
+    if (typeof r?.prevents === 'string' && r.prevents && typeof r.card === 'string' && r.card) entry(r.prevents, r.card).rows.push(r);
+  for (const t of trains) {
+    if (t?.outcome !== 'merged' || !Array.isArray(t.members) || !iso(t.at)) continue;
+    for (const m of t.members) {
+      if (typeof m?.prevents !== 'string' || !m.prevents || typeof m.branch !== 'string') continue;
+      const e = entry(m.prevents, /^keel\/(.+)$/.exec(m.branch)?.[1] ?? m.branch);
+      e.train = earliest([e.train, iso(t.at)]);
+    }
+  }
+  const done = new Map(); // card -> earliest `done` outcome
+  for (const r of rows) if (r?.outcome === 'done' && r.card) done.set(r.card, earliest([done.get(r.card), iso(r.at)]));
+  const entries = [...byKey.values()];
+  for (const e of entries) e.merged = earliest(e.rows.map((r) => iso(r.merge?.at))) ?? done.get(e.card) ?? e.train;
+  const undated = entries.filter((e) => !e.merged).flatMap((e) => e.rows);
+  const git = undated.length ? fromGit(undated) : new Map();
+  for (const e of entries) e.merged ??= iso(git.get(e.card));
+  const end = now.getTime();
+  const span = RECUR_DAYS * DAY;
+  return entries
+    .filter((e) => e.merged)
+    .sort((a, b) => a.merged.localeCompare(b.merged) || a.cls.localeCompare(b.cls) || a.card.localeCompare(b.card))
+    .map((e) => {
+      const at = Date.parse(e.merged);
+      const before = countClass(receipts, e.cls, at - span, at);
+      const after = countClass(receipts, e.cls, at, at + span);
+      const age = end - at;
+      const verdict =
+        age < span
+          ? `too new (${Math.max(0, Math.floor(age / DAY))} days)`
+          : after < before
+            ? 'worked'
+            : before === 0 && after === 0
+              ? 'no data'
+              : 'did not work';
+      return { class: e.cls, card: e.card, merged: e.merged.slice(0, 10), before, after, verdict };
+    });
+}
+
+export function formatPreventions(list) {
+  if (!list.length) return 'Preventions: none recorded';
+  return ['Preventions:', ...list.map((p) => `  ${p.class}: ${p.card} merged ${p.merged}: ${p.before} -> ${p.after} ${p.verdict}`)].join(
+    '\n',
+  );
 }

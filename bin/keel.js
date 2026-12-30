@@ -41,7 +41,7 @@ import { describeStop, issueStopNote, run } from '../src/run.js';
 import { shipCli } from '../src/ship.js';
 import { sizeWarning, stackWarnings } from '../src/stack.js';
 import { UsageError } from '../src/usage.js';
-import { RECUR_DAYS, formatRecurring, readReceipts, recurring } from '../src/recur.js';
+import { RECUR_DAYS, formatPreventions, formatRecurring, preventions, readReceipts, readTrains, recurring } from '../src/recur.js';
 import { formatValue, inWindow, value } from '../src/value.js';
 
 const USAGE = `keel — quality gate that picks the model
@@ -98,13 +98,15 @@ const USAGE = `keel — quality gate that picks the model
   keel doctor [--repo <dir>] [--base <ref>] [--headless]     run the configured checks on a clean checkout of base; find red ones before a card does;
                                                                --headless also starts one claude -p as a worker does and fails
                                                                when it skips CLAUDE.md (bare mode) or cannot sign in
-  keel report [--escaped] [--dora] [--value [--days N]] [--recur]
+  keel report [--escaped] [--dora] [--value [--days N]] [--recur [--json]]
                                                                ledger summary; --escaped lists fix: commits on files of merged
                                                                Keel changes; --dora prints DORA metrics per repo (30 days);
                                                                --value: finished cards, human touch rate, cost, later fixes,
                                                                all over the last N days (default 30); --recur: failure
                                                                classes that recur across gates in the last 14 days, to
-                                                               prevent at their source
+                                                               prevent at their source, then Preventions: whether each
+                                                               prevention card's class fell in the 14 days after its
+                                                               merge; --json prints those two lists as JSON
   keel audit [--limit N] [--base <ref>] [--repo <dir>]       review PRs merged in the last 30 days (up to N, default
                                                                500) that only a fallback reviewer saw, with the reviewer
                                                                that was out; findings join the found-work queue under the
@@ -477,25 +479,40 @@ if (shipArgs) {
         log(`removed: ${w.path}`);
       }
     } else if (command === 'report') {
+      if (values.json && !values.recur) throw new UsageError('report --json needs --recur');
+      if (values.json && (values.escaped || values.dora || values.value))
+        throw new UsageError('report --json prints only the --recur lists: leave out --escaped, --dora and --value');
       const notice = ledgerNotice(); // REQ-REPORT-1..3: before any view, so a stale ledger is never read as current
-      if (notice) process.stdout.write(`keel: ${notice}\n`);
+      // REQ-REPORT-12: with --json, stdout is one JSON object, so the notice goes to stderr.
+      if (notice) (values.json ? process.stderr : process.stdout).write(`keel: ${notice}\n`);
       // With --value every line uses one window, --days N or 30 (REQ-LED-19); without it the summary is all-time.
       const windowDays = values.days === undefined ? 30 : Number(values.days);
       if (values.days !== undefined && !/^[1-9][0-9]*$/.test(values.days)) throw new UsageError('--days must be a positive integer');
       const now = new Date();
       const windowed = (rows) => (values.value ? inWindow(rows, windowDays, now) : rows);
-      if (values.value)
-        process.stdout.write(
-          `Window: last ${windowDays} days (since ${new Date(now.getTime() - windowDays * 86400000).toISOString().slice(0, 10)})\n`,
-        );
-      process.stdout.write(`${formatReport(report(windowed(readLedger())))}\n`);
-      process.stdout.write(`${formatSlowest(slowestChecks(windowed(readJsonl(join(stateDir(), 'gate-times.jsonl')))))}\n`); // REQ-LED-18
-      if (values.escaped) process.stdout.write(`${formatEscaped(escapedDefects(readLedger()))}\n`);
-      if (values.dora) process.stdout.write(`${formatDora(dora(readLedger()))}\n`);
-      if (values.value) process.stdout.write(`${formatValue(value(readLedger(), { windowDays, now }))}\n`);
-      if (values.recur) {
-        const rows = recurring(readReceipts(join(stateDir(), 'receipts')), { days: RECUR_DAYS, now }); // REQ-LED-20
-        process.stdout.write(`${formatRecurring(rows, RECUR_DAYS)}\n`);
+      const recurLists = () => {
+        const receipts = readReceipts(join(stateDir(), 'receipts'));
+        const recur = recurring(receipts, { days: RECUR_DAYS, now }); // REQ-LED-20
+        // REQ-REPORT-12: only this state dir's ledger rows and trains, never another's.
+        return { recur, kept: preventions({ rows: readLedger(), receipts, trains: readTrains(stateDir()), now }) };
+      };
+      if (values.json) {
+        const { recur, kept } = recurLists();
+        process.stdout.write(`${JSON.stringify({ recurring: recur, preventions: kept }, null, 2)}\n`);
+      } else {
+        if (values.value)
+          process.stdout.write(
+            `Window: last ${windowDays} days (since ${new Date(now.getTime() - windowDays * 86400000).toISOString().slice(0, 10)})\n`,
+          );
+        process.stdout.write(`${formatReport(report(windowed(readLedger())))}\n`);
+        process.stdout.write(`${formatSlowest(slowestChecks(windowed(readJsonl(join(stateDir(), 'gate-times.jsonl')))))}\n`); // REQ-LED-18
+        if (values.escaped) process.stdout.write(`${formatEscaped(escapedDefects(readLedger()))}\n`);
+        if (values.dora) process.stdout.write(`${formatDora(dora(readLedger()))}\n`);
+        if (values.value) process.stdout.write(`${formatValue(value(readLedger(), { windowDays, now }))}\n`);
+        if (values.recur) {
+          const { recur, kept } = recurLists();
+          process.stdout.write(`${formatRecurring(recur, RECUR_DAYS)}\n${formatPreventions(kept)}\n`);
+        }
       }
     } else if (command === 'ship') {
       // REQ-SHIP-24: ship reads its own arguments, so it must come first; an option before it is keel's, not ship's.
