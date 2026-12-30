@@ -934,7 +934,7 @@ export const loadFlakyNote = (r) =>
 
 /** One `keel gate` output line per stage. */
 export const stageLine = (r) =>
-  `${r.pass ? 'PASS' : 'FAIL'} ${r.name}${r.note ? ` (note: ${r.note.rule}: ${r.note.detail})` : ''}${r.flaky ? ' (flaky: failed once, passed on retry)' : ''}${r.flakyRetry ? ` (${loadFlakyNote(r)})` : ''}${r.baseRedFixed ? ` (base-red-fixed: ${r.baseRedFixed.join(', ')})` : ''}${r.fallback ? ` (fallback reviewer ${r.reviewer}; ${r.fallback.from} ${r.fallback.status})` : ''}${r.effort ? ` (re-review of a small doc change: effort ${r.effort})` : ''}${r.unavailable?.length ? ` (out: ${r.unavailable.map(outLine).join('; ')})` : ''}${r.unparsed?.length ? ` (unparsed: ${r.unparsed.join('; ')})` : ''}${r.problems.length ? ` ${JSON.stringify(r.problems)}` : ''}`;
+  `${r.pass ? 'PASS' : 'FAIL'} ${r.name}${r.note ? ` (note: ${r.note.rule}: ${r.note.detail})` : ''}${r.flaky ? ' (flaky: failed once, passed on retry)' : ''}${r.flakyRetry ? ` (${loadFlakyNote(r)})` : ''}${r.quarantined ? ` (${quarantineNote(r)})` : ''}${r.baseRedFixed ? ` (base-red-fixed: ${r.baseRedFixed.join(', ')})` : ''}${r.fallback ? ` (fallback reviewer ${r.reviewer}; ${r.fallback.from} ${r.fallback.status})` : ''}${r.effort ? ` (re-review of a small doc change: effort ${r.effort})` : ''}${r.unavailable?.length ? ` (out: ${r.unavailable.map(outLine).join('; ')})` : ''}${r.unparsed?.length ? ` (unparsed: ${r.unparsed.join('; ')})` : ''}${r.problems.length ? ` ${JSON.stringify(r.problems)}` : ''}`;
 
 /** Checks and the regression tests run on a fresh checkout of head, never on worker leftovers (REQ-GATE-1, -3, -13, -14). */
 function candidateStages(ctx) {
@@ -971,6 +971,8 @@ function headSteps(ctx, dir, results, failed, resume = null) {
     const result = testStepResult(name, r, ctx, rule);
     if (r.code === 0) return r.flaky ? { ...result, ...flakyNamed(failing(r.out), r.out) } : result;
     const files = failing(r.out);
+    const held = quarantined(ctx, r, files, failing);
+    if (held) return { ...result, pass: true, problems: [], quarantined: held };
     // A same-head re-gate needs the full 40 lines even when the receipt's output is clipped to 2000 characters.
     const step = { ...result, files, ...(files.length ? { flakyTail: lastLines(r.out, 40) } : {}) };
     if (!inconclusive(r)) failed.test = step;
@@ -988,7 +990,7 @@ function headSteps(ctx, dir, results, failed, resume = null) {
     const r = runHead(command, dir, ctx, { load: isTest });
     if (isTest) suiteOut = r.out;
     results.push(isTest ? testStep(name, r) : headResult(name, r));
-    if (r.code !== 0) break;
+    if (!results.at(-1).pass) break; // a quarantined test step passes, so the checks after it run (REQ-GATE-115)
   }
   const testedByChecks = Object.values(config.checks).includes(config.testCommand);
   if (!skip && results.every((r) => r.pass) && needsProof(card) && !testedByChecks) {
@@ -1065,6 +1067,25 @@ function retryLoadFlaky(ctx, results, test) {
   });
   return retried ?? results;
 }
+
+/** The UTC day of `now()`, `YYYY-MM-DD`, that a quarantine entry's `until` is read against (REQ-GATE-115). */
+export const utcDay = (date) => date.toISOString().slice(0, 10);
+
+/**
+ * The quarantine entries that let a failed head test step pass (REQ-GATE-115), or null. Only a real test failure on the
+ * first run and on the REQ-GATE-18 retry counts, never a timeout or a missing command; the test files both runs' output
+ * shows failing (the REQ-GATE-77 rule) must not be empty, and each must have an entry of base keel.json whose `until`
+ * is today or later. One file outside the list, or one past its day, and the step fails as before.
+ */
+function quarantined({ config, now }, r, files, failing) {
+  if (!config.quarantine?.length || !r.retry || inconclusive(r) || inconclusive(r.retry)) return null;
+  const named = [...new Set([...files, ...failing(r.retry.out)])];
+  if (!named.length) return null;
+  const today = utcDay(now());
+  const entries = named.map((file) => config.quarantine.find((e) => e.file === file && e.until >= today));
+  return entries.every(Boolean) ? entries.map(({ file, card, until }) => ({ file, card, until })) : null;
+}
+const quarantineNote = (r) => `quarantined: ${r.quarantined.map((e) => `${e.file} ${e.card} until ${e.until}`).join(', ')}`;
 
 /** The last `n` lines of `s`, its trailing white space left out. */
 export const lastLines = (s, n) => s.trimEnd().split('\n').slice(-n).join('\n');
@@ -1708,7 +1729,7 @@ function gateHeld({
   spendFile = null,
   waitReviewHours = 0,
   sleep = sleepMs,
-  now = () => new Date(), // the clock a reviewer's reset time is read against (REQ-GATE-28); a test sets its own
+  now = () => new Date(), // the clock a reviewer's reset time (REQ-GATE-28) and a quarantine's day (REQ-GATE-115) are read against; a test sets its own
   clock = awakeNow, // the clock stage times are read on: awake time, not wall time (REQ-GATE-69); a test sets its own
   log = () => {},
   slotDir = null,
@@ -1742,6 +1763,7 @@ function gateHeld({
     reviewer,
     spendFile,
     clock,
+    now,
     sampleLoad,
     receiptDir,
     previous: previousReview(receiptDir, card, head, repo, continues),

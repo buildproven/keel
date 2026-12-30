@@ -15,13 +15,14 @@ import {
   keelGateRequired,
   linearDoctor,
   mergeReadiness,
+  quarantineLines,
   setupAdvice,
   testScopeLine,
 } from '../src/doctor.js';
 import { exec, git } from '../src/git.js';
 import { dora, formatDora } from '../src/dora.js';
 import { escapedDefects, formatEscaped } from '../src/escaped.js';
-import { gate, stageLine } from '../src/gate.js';
+import { gate, stageLine, utcDay } from '../src/gate.js';
 import { fmtMs, formatSlowest, slowestChecks } from '../src/timing.js';
 import { audit } from '../src/audit.js';
 import { bench, benchCardsFile, benchOptions, readBenchCards } from '../src/bench.js';
@@ -411,6 +412,11 @@ if (shipArgs) {
       log(`INFO ${testScopeLine({ repo, base, config })}`); // REQ-CLI-28: nor this; a full scope is said, not failed
       for (const w of codexModelAdvice(config)) log(`WARN ${w}`); // REQ-CLI-25: nor this
       for (const w of acSleepAdvice()) log(`WARN ${w}`); // REQ-CLI-26: nor this; the command reads the Mac, doctor() never does
+      // REQ-CLI-27: an expired quarantine entry fails the doctor, as a red check does.
+      for (const q of quarantineLines(config, utcDay(new Date()))) {
+        log(`${q.level} ${q.text}`);
+        if (q.level === 'FAIL') process.exitCode = 1;
+      }
       // Merges go to the default branch, so read its protection, not the checked-out branch's (REQ-CLI-4).
       const target = values.base ?? findDefaultBase(repo) ?? 'HEAD';
       const branch = target === 'HEAD' ? git(['symbolic-ref', '--short', 'HEAD'], repo).trim() : target.replace(/^origin\//, '');
