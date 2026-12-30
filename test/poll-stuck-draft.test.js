@@ -205,3 +205,48 @@ else if (a[0] === 'pr' && a[1] === 'comment') { console.error('HTTP 403'); proce
   assert.ok(lines.includes('T-10: PR #31 comment failed: HTTP 403; the next poll flags it again'), lines.join('\n'));
   assert.ok(lines.includes('waiting on review: T-10 PR #31 (3 days)'), lines.join('\n'));
 });
+
+test('REQ-POLL-5 an issue Linear refuses is logged, the PR is still marked once, and the poll goes on', async () => {
+  for (const [refused, what] of [
+    ['comment', 'comment'],
+    ['setPriority', 'priority'],
+  ]) {
+    const { dir } = fixtureRepo();
+    g(dir, 'remote', 'add', 'origin', tmp('keel-remote-'));
+    const gh = fakeGh([draft(41, 'keel/KEEL-1', 3), draft(42, 'keel/T-11', 3)], {});
+    const client = memoryClient();
+    const accept = client[refused];
+    client[refused] = async (id, value) => {
+      if (id === 'KEEL-1') throw new Error('Entity not found: Issue');
+      return accept(id, value);
+    };
+    const lines = [];
+    const results = await pollWith(dir, gh, client, lines);
+    assert.ok(lines.includes(`KEEL-1: PR #41 not flagged on the issue (${what}): Entity not found: Issue`), lines.join('\n'));
+    assert.deepEqual(results.at(-1), { outcome: 'none' }, 'the poll goes on');
+    assert.deepEqual(client.priorities.at(-1), { id: 'T-11', priority: 1 }, 'the next draft is still flagged');
+    const marked = () =>
+      gh
+        .calls()
+        .filter((a) => a[0] === 'pr' && a[1] === 'comment')
+        .map((a) => a[2]);
+    assert.deepEqual(marked(), ['41', '42']);
+
+    const comments = client.comments.length;
+    await pollWith(dir, gh, client, []);
+    assert.deepEqual(marked(), ['41', '42'], 'a second poll flags neither again');
+    assert.equal(client.comments.length, comments);
+  }
+});
+
+test('REQ-POLL-5 an unreachable network in the draft check stops the poll', async () => {
+  const { dir } = fixtureRepo();
+  g(dir, 'remote', 'add', 'origin', tmp('keel-remote-'));
+  const gh = fakeGh([draft(51, 'keel/T-12', 3)], {});
+  const client = memoryClient();
+  client.comment = async () => {
+    throw new TypeError('fetch failed', { cause: Object.assign(new Error('down'), { code: 'ENOTFOUND', hostname: 'api.linear.app' }) });
+  };
+  await assert.rejects(pollWith(dir, gh, client, []), /fetch failed/);
+  assert.equal(gh.calls().filter((a) => a[0] === 'pr' && a[1] === 'comment').length, 0);
+});

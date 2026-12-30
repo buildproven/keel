@@ -944,7 +944,7 @@ function prComments(repo, number) {
  * success (REQ-POLL-5): `keel run` opens a risky PR as a draft, a draft never merges, and its path lease holds every
  * card on the same files. Each is flagged once: a comment and priority 1 on the issue, the same comment on the PR, and a
  * `waiting on review` log line. A PR that already has the comment is left alone. It never marks a PR ready or merges it.
- * Without an origin remote, nothing is checked; a gh failure is logged and the poll goes on.
+ * Without an origin remote, nothing is checked; a gh or Linear failure is logged and the poll goes on.
  */
 async function flagStuckDrafts({ repo, client, log, base, now = Date.now() }) {
   if (exec('git', ['remote', 'get-url', 'origin'], repo).status !== 0) return;
@@ -982,8 +982,19 @@ async function flagStuckDrafts({ repo, client, log, base, now = Date.now() }) {
     const files = leasedFiles(open.get(pr.headRefName) ?? open.get(`PR #${pr.number} (${pr.headRefName})`) ?? []);
     const days = Math.floor(age / DAY_MS);
     const text = `${flag} with green checks for ${days} days and holds the path lease on ${files.length ? files.join(', ') : 'no code paths'}; review it and mark it ready, or close it to free the queue`;
-    await client.comment(id, text);
-    await client.setPriority(id, 1);
+    // Linear may refuse the issue: a card file's ID is no issue, or it is deleted. The PR comment below still marks the
+    // draft, so one bad draft never stops this poll or a later one.
+    for (const [what, call] of [
+      ['comment', () => client.comment(id, text)],
+      ['priority', () => client.setPriority(id, 1)],
+    ]) {
+      try {
+        await call();
+      } catch (e) {
+        if (networkFailure(e)) throw e; // REQ-LINEAR-40
+        log(`${id}: PR #${pr.number} not flagged on the issue (${what}): ${e.message}`);
+      }
+    }
     const posted = exec('gh', ['pr', 'comment', String(pr.number), '--body', text], repo);
     if (posted.status !== 0) log(`${id}: PR #${pr.number} comment failed: ${outText(posted)}; the next poll flags it again`);
     log(`waiting on review: ${id} PR #${pr.number} (${days} days)`);
