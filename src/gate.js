@@ -473,11 +473,12 @@ const leakProblems = (report) =>
 /**
  * The secret scan a repo's push hook or CI runs (REQ-GATE-72): `gitleaks detect` over `from..head` (the candidate's own
  * commits), with the config the base holds, so a candidate cannot loosen it. A secret-shaped value then fails the gate,
- * where the builder can fix it, not the push. A repo that never mentions gitleaks has no such stage.
+ * where the builder can fix it, not the push. A repo that never mentions gitleaks gets the same scan with gitleaks'
+ * default rules (REQ-GATE-118); where gitleaks is not installed, it passes with a visible note (REQ-GATE-117).
  */
 function secretsStage(ctx) {
   const { repo, base, from, head } = ctx;
-  if (!runsGitleaks(base, repo) && showFile(head, '.gitleaks.toml', repo) === null) return null;
+  const named = runsGitleaks(base, repo) || showFile(head, '.gitleaks.toml', repo) !== null;
   const dir = mkdtempSync(join(tmpdir(), 'keel-secrets-'));
   try {
     const configRef = showFile(base, '.gitleaks.toml', repo) !== null ? base : head;
@@ -498,10 +499,20 @@ function secretsStage(ctx) {
       reportPath,
     ];
     const r = exec('gitleaks', args, repo);
-    if (r.error?.code === 'ENOENT')
+    if (r.error?.code === 'ENOENT' && named)
       return fail('secrets', 'gitleaks-unavailable', {
         detail: 'this repo runs gitleaks, but it is not installed here: install it (brew install gitleaks)',
       });
+    if (r.error?.code === 'ENOENT')
+      return {
+        name: 'secrets',
+        pass: true,
+        problems: [],
+        note: {
+          rule: 'gitleaks-unavailable',
+          detail: 'gitleaks is not installed here, so no secret scan ran: install it (brew install gitleaks)',
+        },
+      };
     if (r.status === 0) return { name: 'secrets', pass: true, problems: [] };
     const found = existsSync(reportPath) ? JSON.parse(readFileSync(reportPath, 'utf8')) : [];
     if (r.status === 1 && found.length) return { name: 'secrets', pass: false, problems: leakProblems(found) };
@@ -923,7 +934,7 @@ export const loadFlakyNote = (r) =>
 
 /** One `keel gate` output line per stage. */
 export const stageLine = (r) =>
-  `${r.pass ? 'PASS' : 'FAIL'} ${r.name}${r.flaky ? ' (flaky: failed once, passed on retry)' : ''}${r.flakyRetry ? ` (${loadFlakyNote(r)})` : ''}${r.baseRedFixed ? ` (base-red-fixed: ${r.baseRedFixed.join(', ')})` : ''}${r.fallback ? ` (fallback reviewer ${r.reviewer}; ${r.fallback.from} ${r.fallback.status})` : ''}${r.effort ? ` (re-review of a small doc change: effort ${r.effort})` : ''}${r.unavailable?.length ? ` (out: ${r.unavailable.map(outLine).join('; ')})` : ''}${r.unparsed?.length ? ` (unparsed: ${r.unparsed.join('; ')})` : ''}${r.problems.length ? ` ${JSON.stringify(r.problems)}` : ''}`;
+  `${r.pass ? 'PASS' : 'FAIL'} ${r.name}${r.note ? ` (note: ${r.note.rule}: ${r.note.detail})` : ''}${r.flaky ? ' (flaky: failed once, passed on retry)' : ''}${r.flakyRetry ? ` (${loadFlakyNote(r)})` : ''}${r.baseRedFixed ? ` (base-red-fixed: ${r.baseRedFixed.join(', ')})` : ''}${r.fallback ? ` (fallback reviewer ${r.reviewer}; ${r.fallback.from} ${r.fallback.status})` : ''}${r.effort ? ` (re-review of a small doc change: effort ${r.effort})` : ''}${r.unavailable?.length ? ` (out: ${r.unavailable.map(outLine).join('; ')})` : ''}${r.unparsed?.length ? ` (unparsed: ${r.unparsed.join('; ')})` : ''}${r.problems.length ? ` ${JSON.stringify(r.problems)}` : ''}`;
 
 /** Checks and the regression tests run on a fresh checkout of head, never on worker leftovers (REQ-GATE-1, -3, -13, -14). */
 function candidateStages(ctx) {

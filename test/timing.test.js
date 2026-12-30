@@ -21,7 +21,7 @@ test('REQ-GATE-45 each command stage records its wall time and the gate prints o
   const lint = r.results.find((x) => x.name === 'lint');
   assert.ok(lint.ms >= 200, `lint ms ${lint.ms}`);
   assert.equal(typeof r.results.find((x) => x.name === 'red-proof').ms, 'number');
-  assert.match(r.timing, /^timing lint \d+s · test \d+s · red-proof \d+s · total \d+s$/);
+  assert.match(r.timing, /^timing secrets \d+s · lint \d+s · test \d+s · red-proof \d+s · total \d+s$/);
 });
 
 test('REQ-GATE-45 durations read as seconds under 90 s and minutes with seconds above', () => {
@@ -40,7 +40,7 @@ test('REQ-GATE-46 a gate with receipts appends its stage times per repository be
   assert.equal(rows[0].repo, repoIdOf(dir));
   assert.equal(rows[0].card, 'T-1');
   assert.equal(rows[0].pass, true);
-  assert.deepEqual(Object.keys(rows[0].checks), ['test', 'red-proof']);
+  assert.deepEqual(Object.keys(rows[0].checks), ['secrets', 'test', 'red-proof']);
 });
 
 test('REQ-GATE-46 IMPROVE names a stage over its absolute limit with a concrete fix', () => {
