@@ -16,6 +16,7 @@ import {
   linearDoctor,
   mergeReadiness,
   setupAdvice,
+  testScopeLine,
 } from '../src/doctor.js';
 import { exec, git } from '../src/git.js';
 import { dora, formatDora } from '../src/dora.js';
@@ -407,6 +408,7 @@ if (shipArgs) {
       process.exitCode = rows.every((r) => r.pass || r.kind === 'acceptance') ? 0 : 1;
       const config = loadConfig(repo, base);
       for (const w of setupAdvice(config)) log(`WARN ${w}`); // REQ-CLI-15: never fails the doctor
+      log(`INFO ${testScopeLine({ repo, base, config })}`); // REQ-CLI-28: nor this; a full scope is said, not failed
       for (const w of codexModelAdvice(config)) log(`WARN ${w}`); // REQ-CLI-25: nor this
       for (const w of acSleepAdvice()) log(`WARN ${w}`); // REQ-CLI-26: nor this; the command reads the Mac, doctor() never does
       // Merges go to the default branch, so read its protection, not the checked-out branch's (REQ-CLI-4).

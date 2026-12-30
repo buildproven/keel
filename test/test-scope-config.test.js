@@ -89,8 +89,9 @@ test('REQ-CFG-3 the train card has testScope: full when any member card has it, 
   assert.match(full, /^testScope: full$/m);
   assert.equal(parseCard(full, 'train.md').testScope, 'full');
   assert.equal(shipParseCard(full, 'train.md').testScope, 'full');
+  // A train of two members runs the full suite whatever its members ask (REQ-SHIP-41, owner decision 2026-12-21).
   const plain = combinedCard('t2', [member('a', 'paths: src/a.js'), member('c', 'paths: src/c.js')], `${dir}/h2`, []);
-  assert.doesNotMatch(plain, /testScope/);
+  assert.match(plain, /^testScope: full$/m);
 });
 
 test('REQ-CFG-3 a keel run card record with testScope: full keeps it in the card ship rebuilds from it', () => {

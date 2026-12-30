@@ -10,6 +10,7 @@ import { linearKey, signInFix, testWorkers, workerEnv } from './env.js';
 import { DRIVER_MARK, prepareCheckout, shell } from './gate.js';
 import { exec, git, revParse, withTempWorktree } from './git.js';
 import { duplicateWork, expandCommand, fmtMs, serialReason } from './timing.js';
+import { repoScope } from './test-scope.js';
 import { runWorker } from './workers.js';
 
 const tail = (s, n = 1500) => (s.length > n ? `…${s.slice(-n)}` : s);
@@ -267,6 +268,26 @@ export function setupAdvice(config) {
       `dailyBudgetUsd ${config.dailyBudgetUsd} counts list-price estimates, not what a Claude or Codex subscription charges, and stops the poll early; planLimits (${config.planLimits ? `5h ${config.planLimits.fiveHour}%, week ${config.planLimits.week}%` : 'off'}) guards the plan windows: remove dailyBudgetUsd unless the tiers bill an API key`,
     );
   return advice;
+}
+
+// The longest chained command text the test scope line shows (REQ-CLI-28).
+const SCOPE_COMMAND_MAX = 80;
+
+/**
+ * The `test scope: <mode> (<why>)` line for the repo's `keel.json` on `base` (REQ-CLI-28), from the same decision the
+ * gate makes before it reads a change (`repoScope`, REQ-GATE-103). Said, never a failure: a full suite is a valid scope.
+ */
+export function testScopeLine({ repo, base, config }) {
+  const scope = repoScope({ repo, base, config });
+  if (scope.trigger === 'config') return 'test scope: full (keel.json testScope)';
+  if (scope.trigger === 'no-files-command') return 'test scope: full (no testFilesCommand)';
+  if (scope.trigger === 'chained-test-command') {
+    const text = scope.command.replace(/\s+/g, ' ').trim();
+    const shown = text.length > SCOPE_COMMAND_MAX ? `${text.slice(0, SCOPE_COMMAND_MAX - 1)}…` : text;
+    return `test scope: full (testCommand chains commands: ${shown}): move build steps to checks to run affected tests`;
+  }
+  if (scope.mode === 'runner') return 'test scope: runner (keel.json testScope: the test command scopes itself by KEEL_CHANGED_PATHS)';
+  return `test scope: affected (changed tests, the tests that reach a changed path, and ${config.regressionTests.length} regressionTests globs; full suite on the triggers in DESIGN §6.7)`;
 }
 
 /**
