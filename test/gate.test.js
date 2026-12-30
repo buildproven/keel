@@ -22,7 +22,7 @@ test('REQ-GATE-3 passes a bug fix whose new test fails on a green base and passe
   assert.equal(r.pass, true, JSON.stringify(r.results, null, 2));
   assert.deepEqual(
     r.results.map((x) => x.name),
-    ['locked', 'skip-markers', 'bypass', 'scope', 'test', 'red-proof'],
+    ['locked', 'skip-markers', 'bypass', 'scope', 'secrets', 'test', 'red-proof'],
   );
 });
 
@@ -626,7 +626,7 @@ test('REQ-GATE-72 a head that adds a secret-shaped value fails the secrets stage
   assert.equal(glStage(r, 'candidate'), undefined, 'a failed secrets stage stops the gate before the checks run');
 });
 
-test('REQ-GATE-72 a clean head passes the secrets stage, and a repo with no gitleaks has no such stage', () => {
+test('REQ-GATE-72 a clean head passes the secrets stage, and a repo with no gitleaks is scanned too (REQ-GATE-118)', () => {
   glFake();
   const withScan = fixtureRepo({ '.gitleaks.toml': GL_RULE, 'src/a.js': 'export {};\n' });
   commit(withScan.dir, { 'src/b.js': 'export const b = 1;\n' });
@@ -636,8 +636,8 @@ test('REQ-GATE-72 a clean head passes the secrets stage, and a repo with no gitl
   const without = fixtureRepo();
   commit(without.dir, GL_TOKEN);
   const r = gate({ repo: without.dir, base: without.base, card: scanCard, config: fixtureConfig() });
-  assert.equal(glStage(r, 'secrets'), undefined);
-  assert.equal(r.pass, true, JSON.stringify(r.results));
+  assert.equal(glStage(r, 'secrets')?.pass, false, JSON.stringify(r.results));
+  assert.equal(r.pass, false);
 });
 
 test('REQ-GATE-72 a pre-push hook, a workflow, or a script that names gitleaks turns the stage on', () => {
