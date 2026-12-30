@@ -731,7 +731,10 @@ function pushTrain(ctx, wt, id, branch) {
   throw new ShipError(`git push of ${branch} failed (exit ${r.status}); whole output in ${file}:\n${out.split('\n').slice(-8).join('\n')}`);
 }
 
-/** One `keel gate` on the train tip with the combined card; the failing stage comes from keel's `keel: FAIL <stage>` lines (REQ-SHIP-14). */
+/**
+ * One `keel gate` on the train tip with the combined card; the failing stage comes from keel's `keel: FAIL <stage>` lines
+ * (REQ-SHIP-14). `timeout`: that line names the rule `command-timeout`, so the stage ran out of time (REQ-SHIP-38).
+ */
 function gate(ctx, wt, members, id, status) {
   const dir = mkdtempSync(join(ctx.scratch, 'card-'));
   const heldOut = join(dir, 'heldout');
@@ -743,8 +746,9 @@ function gate(ctx, wt, members, id, status) {
   const out = `${r.stdout}${r.stderr}`;
   process.stdout.write(out.endsWith('\n') || !out ? out : `${out}\n`);
   rmSync(dir, { recursive: true, force: true }); // the exact mkdtemp directory made for this card
-  const stage = /^(?:keel: )?FAIL (\S+)/m.exec(out)?.[1] ?? (r.status === 0 ? null : `exit ${r.status}`);
-  return { pass: r.status === 0, stage };
+  const line = /^(?:keel: )?FAIL (\S+)(.*)$/m.exec(out);
+  const stage = line?.[1] ?? (r.status === 0 ? null : `exit ${r.status}`);
+  return { pass: r.status === 0, stage, timeout: r.status !== 0 && /"rule":"command-timeout"/.test(line?.[2] ?? '') };
 }
 
 /** A train of the first `members` on a fresh worktree; returns the gate result (a sub-train of a train that merged cleanly). */
@@ -1123,7 +1127,20 @@ function ship(repoDir, named) {
         }
         writeState(ctx, { train: id, branch, members: merged.map((m) => m.branch), step: 'gate' });
         pushTrain(ctx, wt, id, branch);
-        const g = gate(ctx, wt, merged, id, true);
+        let g = gate(ctx, wt, merged, id, true);
+        // REQ-SHIP-38: a stage that ran out of time is not a test failure, so it blames no branch; gate the same train once more.
+        if (g.timeout) {
+          log(`gate ${id}: stage ${g.stage} ran out of time (command-timeout), not a test failure; gating the train again`);
+          g = gate(ctx, wt, merged, id, true);
+          if (g.timeout) {
+            git(wt, 'push', '-q', 'origin', '--delete', branch); // only the train branch this run pushed
+            const why = `train ${id}: stage ${g.stage} ran out of time twice (command-timeout): the machine is likely loaded (run keel doctor); nobody is blamed and every member stays queued`;
+            log(`gate ${why}`);
+            report.blocked = why;
+            record(ctx, { train: id, outcome: 'blocked', members: memberList(merged), stage: g.stage, skipped: conflicts });
+            break;
+          }
+        }
         if (g.pass) {
           let done;
           try {
