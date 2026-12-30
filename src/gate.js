@@ -159,7 +159,8 @@ export function writeInside(root, rel, write) {
 }
 
 const needsProof = (card) => ['bug', 'feature'].includes(card.kind);
-const WORKFLOW = /^\.github\/workflows\/[^/]+\.ya?ml$/;
+/** A GitHub Actions workflow file; `keel check-card` reads the same pattern (REQ-GATE-71, REQ-CARD-30). */
+export const WORKFLOW = /^\.github\/workflows\/[^/]+\.ya?ml$/;
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** The card names `path` as a place to change (REQ-GATE-43): its paths cover it (REQ-GATE-94), or its text names the path or file name. */
