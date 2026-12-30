@@ -17,6 +17,15 @@ const UNSUPPORTED = /[?*+@!]\(|\{[^{},]*\.\.[^{},]*\}/;
 const SEGMENT = '(?!\\.)[^/]*';
 /** A `paths` item with a glob character names no one file or directory (REQ-LINEAR-44, REQ-GATE-94). */
 export const GLOB_CHAR = /[*?[\]{}]/;
+/**
+ * A file a runner picks up by its name (REQ-GATE-64): `*.test.*`, `*.spec.*`, `test_*.py`, `*_test.py`, `*_test.go`, `*_spec.rb`,
+ * `*Test(s).java`, `*Test.kt`, `*Test.cs`, `*Test.php`, Node's `*-test.js`, `test-*.js`, and `test.js` (and the `.mjs`/`.cjs`
+ * forms), or a JS/TS source file in a `__tests__` directory. Fixtures, snapshots, and helpers such as conftest.py are not,
+ * nor is a bare file in a `test/` directory: Node runs those too, but a held-out helper lives there (REQ-GATE-66). For the
+ * same reason a `test-*.js` named for a helper (`test-utils.js`, `test-helpers.js`, `test-setup.js`, …) is not runnable.
+ */
+export const RUNNABLE_TEST =
+  /\.(?:test|spec)\.[^./]+$|(?:^|\/)test_[^/]+\.py$|_test\.(?:go|py)$|_spec\.rb$|Tests?\.java$|Test\.(?:kt|cs|php)$|[-_]test\.[cm]?js$|(?:^|\/)test(?:-(?!(?:utils?|helpers?|setup|support|common|shared|fixtures?|mocks?|data|lib)\.)[^/]+)?\.[cm]?js$|(?:^|\/)__tests__\/(?:[^/]+\/)*[^/]+\.[mc]?[jt]sx?$/;
 const cache = new Map();
 
 export function globMatches(path, glob) {

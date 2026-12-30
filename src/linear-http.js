@@ -123,6 +123,8 @@ const ISSUE_ID = `query ($id: String!) { issue(id: $id) { id } }`;
 
 const SET_DESCRIPTION = `mutation ($id: String!, $description: String!) { issueUpdate(id: $id, input: { description: $description }) { success } }`;
 
+const SET_PRIORITY = `mutation ($id: String!, $priority: Int!) { issueUpdate(id: $id, input: { priority: $priority }) { success } }`;
+
 const CAPACITY = `
   query ($after: String) {
     issues(first: 250, after: $after) { pageInfo { hasNextPage endCursor } nodes { id } }
@@ -349,6 +351,11 @@ export function linearHttpClient() {
     async setDescription(issueId, description) {
       const data = await gql(key(), SET_DESCRIPTION, { id: issueId, description });
       if (!data.issueUpdate.success) throw new Error(`Linear did not update the description of ${issueId}`);
+    },
+    /** Set an issue's priority (1 urgent … 4 low): a draft PR that holds the queue is urgent (REQ-POLL-5). */
+    async setPriority(issueId, priority) {
+      const data = await gql(key(), SET_PRIORITY, { id: issueId, priority });
+      if (!data.issueUpdate.success) throw new Error(`Linear did not set the priority of ${issueId}`);
     },
     /** Move an issue proven already done (REQ-LINEAR-30) to its team's first completed-type state. */
     async done(issueId) {

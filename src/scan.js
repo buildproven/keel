@@ -146,9 +146,10 @@ export function scriptPaths(pkgText, commands) {
 
 /**
  * The commands and the package.json scripts they run, with their pre/post hooks, followed through scripts that run
- * scripts (a cycle ends at the first repeat): `names` of the scripts and `texts` of the commands and scripts.
+ * scripts (a cycle ends at the first repeat): `names` of the scripts and `texts` of the commands and scripts. The test
+ * scope reads the texts for a chained test command (REQ-GATE-103).
  */
-function scriptWalk(scripts, commands) {
+export function scriptWalk(scripts, commands) {
   const texts = [...commands];
   const names = new Set();
   for (let i = 0; i < texts.length; i++)

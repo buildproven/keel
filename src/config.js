@@ -6,7 +6,9 @@ import { UsageError } from './usage.js';
 
 export const KINDS = ['bug', 'feature', 'refactor', 'ui', 'infra', 'chore'];
 const SIZES = ['S', 'M', 'L'];
-const FIELDS = ['kind', 'size', 'paths', 'heldOut', 'allowEdits', 'approvedEdits', 'acceptance'];
+const FIELDS = ['kind', 'size', 'paths', 'heldOut', 'allowEdits', 'approvedEdits', 'acceptance', 'testScope'];
+// The test scopes keel.json may set (REQ-CFG-3); a card may only widen the scope to `full` (REQ-GATE-103).
+const TEST_SCOPES = ['affected', 'runner', 'full'];
 const NAME = /^[A-Za-z0-9_-]+$/;
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 const table = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -50,6 +52,33 @@ export const DEFAULTS = {
   // The test command for given files, `{files}` standing for them (REQ-GATE-33); null runs the whole suite.
   testFilesCommand: null,
   heldOutCommand: null,
+  // Which tests a gate runs (REQ-CFG-3, REQ-GATE-103): null or "affected" runs the tests the change reaches, "runner"
+  // leaves the choice to the repo's runner, "full" runs the whole suite every time.
+  testScope: null,
+  // Test files every affected run adds, read on head (REQ-CFG-3, REQ-GATE-104).
+  regressionTests: [],
+  // A change to one of these runs the full suite (REQ-CFG-3, REQ-GATE-103): dependency manifests, lockfiles, and runtime
+  // pins. Unlike verificationPaths they are not locked; they only widen the test scope.
+  fullSuitePaths: [
+    '**/package.json',
+    '**/package-lock.json',
+    '**/npm-shrinkwrap.json',
+    '**/pnpm-lock.yaml',
+    '**/pnpm-workspace.yaml',
+    '**/yarn.lock',
+    '**/bun.lockb',
+    '**/bun.lock',
+    '**/pyproject.toml',
+    '**/uv.lock',
+    '**/poetry.lock',
+    '**/requirements*.txt',
+    '**/Pipfile.lock',
+    '.nvmrc',
+    '.node-version',
+    '.tool-versions',
+  ],
+  // More changed paths than this runs the full suite (REQ-CFG-3, REQ-GATE-103); [no standard]: no source gives a number.
+  fullSuiteOverFiles: 50,
   // Test-file globs across common languages (REQ-PROJ-3): JS/TS, Python, Go, Rust, Ruby, Java/Kotlin, C#, PHP.
   testGlobs: [
     'test/**',
@@ -243,7 +272,10 @@ function validate(c) {
   if (extraStart.length) bad(`startTier: unknown keys: ${extraStart.join(', ')}`);
   for (const [k, v] of Object.entries(c.startTier))
     if (!Number.isInteger(v) || v < 0 || v >= c.tiers.length) bad(`startTier.${k} is not a tier index`);
-  for (const k of ['testGlobs', 'verificationPaths', 'heldOutRequired', 'protected', 'bypassAllow', 'shareDirs', 'workerEnvAllow'])
+  if (c.testScope !== null && !TEST_SCOPES.includes(c.testScope)) bad(`"testScope" must be null or one of ${TEST_SCOPES.join(', ')}`);
+  if (!Number.isInteger(c.fullSuiteOverFiles) || c.fullSuiteOverFiles < 1) bad('"fullSuiteOverFiles" must be an integer ≥ 1');
+  const lists = ['testGlobs', 'verificationPaths', 'heldOutRequired', 'protected', 'bypassAllow', 'shareDirs', 'workerEnvAllow'];
+  for (const k of [...lists, 'regressionTests', 'fullSuitePaths'])
     if (!Array.isArray(c[k]) || !c[k].every((v) => typeof v === 'string')) bad(`"${k}" must be an array of strings`);
   if (!c.heldOutRequired.every((v) => SIZES.includes(v))) bad('"heldOutRequired" entries must be S, M, or L');
   if (!Number.isInteger(c.workerTimeoutSec) || c.workerTimeoutSec < 1) bad('"workerTimeoutSec" must be an integer ≥ 1');
@@ -506,6 +538,9 @@ export function parseCard(text, file) {
   for (const a of acceptance) if (!NAME.test(a)) throw new CardError(`${where}: acceptance name "${a}" must match [A-Za-z0-9_-]+`);
   const { paths, newPaths } = markedPaths(where, fields.paths);
   const allowEdits = allowEditsList(where, fields.allowEdits);
+  // REQ-CFG-3: a card can only widen the test scope (REQ-GATE-103), so `full` is its one value.
+  if (own(fields, 'testScope') && fields.testScope !== 'full')
+    throw new CardError(`${where}: testScope "${fields.testScope}" is not allowed; the only card value is full`);
   return {
     id,
     title,
@@ -518,6 +553,8 @@ export function parseCard(text, file) {
     ...(own(fields, 'approvedEdits') ? { approvedEdits: approvedEditsList(where, fields.approvedEdits, allowEdits) } : {}),
     acceptance,
     heldOut: fields.heldOut || null,
+    // Only a card that gives the field gets the key, as for approvedEdits (REQ-RUN-17).
+    ...(own(fields, 'testScope') ? { testScope: 'full' } : {}),
     text,
   };
 }
