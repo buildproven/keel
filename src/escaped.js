@@ -206,13 +206,16 @@ export function laterFailures(commits, index, repo, windowDays = 30) {
 const hasCommit = (sha, repo) => exec('git', ['cat-file', '-e', `${sha}^{commit}`], repo).status === 0;
 
 const reported = new Set();
-/** The skipped-receipts line, printed once per distinct count so `--dora --value` does not repeat it (REQ-LED-7, REQ-LED-8). */
-function reportUnreadable(count) {
+/**
+ * The skipped-receipts line, printed once per distinct count so `--dora --value` does not repeat it (REQ-LED-7,
+ * REQ-LED-8), to `out` (stdout unless the caller gives a sink, REQ-REPORT-12).
+ */
+function reportUnreadable(count, out) {
   if (!count) return;
   const line = `skipped ${count} receipts whose commits git no longer has`;
   if (reported.has(line)) return;
   reported.add(line);
-  process.stdout.write(`${line}\n`);
+  out.write(`${line}\n`);
 }
 
 /**
@@ -220,9 +223,9 @@ function reportUnreadable(count) {
  * the default branch has the same patch identity as base..head (a clean squash) or, for a Linear-style card ID,
  * names the ID in its subject. A candidate is a later `fix:` commit within `windowDays` of the merge that modifies or
  * deletes lines the merge wrote (REQ-LED-10); a revert that names the merge always counts. Each merge commit counts
- * once, for the earliest accepted run that landed in it.
+ * once, for the earliest accepted run that landed in it. `out` takes the skipped-receipts line (REQ-REPORT-12).
  */
-export function escapedDefects(rows, { windowDays = 30 } = {}) {
+export function escapedDefects(rows, { windowDays = 30, out = process.stdout } = {}) {
   const runs = new Map();
   // A run counts at its last passing row: a findings turn moves the accepted head past the attempt's (REQ-RUN-38).
   const accepted = new Map();
@@ -306,7 +309,7 @@ export function escapedDefects(rows, { windowDays = 30 } = {}) {
       });
     }
   }
-  reportUnreadable(unreadable);
+  reportUnreadable(unreadable, out);
   return { merged, notFound, unreadable };
 }
 
