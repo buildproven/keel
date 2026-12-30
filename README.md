@@ -135,7 +135,8 @@ test: `docs/DESIGN.md`.
 
 ## Config (`keel.json`)
 
-Keys: `checks`, `testCommand`, `testFilesCommand`, `heldOutCommand`, `testGlobs`, `protected`, `verificationPaths`, `bypassAllow`,
+Keys: `checks`, `testCommand`, `testFilesCommand`, `heldOutCommand`, `testScope`, `regressionTests`, `fullSuitePaths`,
+`fullSuiteOverFiles`, `testGlobs`, `protected`, `verificationPaths`, `bypassAllow`,
 `heldOutRequired`, `heldOutAuthorTier`, `shareDirs`, `workerEnvAllow`, `linearProject`, `dailyBudgetUsd`, `planLimits`,
 `cardBudgetUsd`, `learnStart`, `acceptance`, `install`, `generated`, `mutation`, `review`, `reviewBlock`, `reviewFallback`, `approveAllowEdits`, `fixLowFindings`, `reviewWindows`, `lightReview`, `smoke`, `tiers`, `startTier`,
 `maxAttempts`, `workerTimeoutSec`, `failureTailChars`, `claudePermissionMode`, `workerArgs`. Unknown keys are errors.
@@ -144,6 +145,8 @@ Defaults: `src/config.js`.
 | Key              | Default | Effect                                                                                                                       |
 | ---------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | `fixLowFindings` | `false` | `true` gives a passing `bug` or `feature` attempt one corrective turn on its non-blocking review notes before it is accepted |
+
+`testScope`, `regressionTests`, `fullSuitePaths` and `fullSuiteOverFiles` set which tests a change needs: the full suite on a trigger (a changed lockfile, more than 50 changed paths, …), else the tests the change reaches (DESIGN §6.7). No gate uses them yet.
 
 `generated` maps a committed build output to the command that builds it (`{"dist/mcp.mjs": "npm run bundle"}`): when it is the only file two branches conflict in, `keel ship` rebuilds it on the train instead of skipping the branch.
 
