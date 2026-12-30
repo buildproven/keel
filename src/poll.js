@@ -28,7 +28,7 @@ import { fileURLToPath } from 'node:url';
 import { builderText, loadConfig } from './config.js';
 import { branchCard } from './defaults.js';
 import { keelGateRequired } from './doctor.js';
-import { cardLease, describeConflicts } from './lease.js';
+import { cardLease, describeConflicts, leasedFiles, openBranchFiles } from './lease.js';
 import { readLedger, spentToday, stateDir } from './ledger.js';
 import { finishSelfMerges, pendingSelfMerges, recordSelfMerge } from './merge.js';
 import { REFINED_HEADING, refineIssue, refineReason } from './refine.js';
@@ -914,6 +914,93 @@ async function rebuildConflicts({ repo, client, log, project = null, config = {}
   }
 }
 
+const STUCK_DRAFT_MS = 2 * DAY_MS; // a draft green for longer waits on a human review (REQ-POLL-5)
+const GREEN_CHECKS = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
+
+/** A rollup entry's result: a check run's conclusion (empty while it runs), or a commit status's state. */
+const checkResult = (c) => String((c.__typename === 'StatusContext' ? c.state : (c.conclusion ?? c.state)) ?? '').toUpperCase();
+
+/** Every check passed, and `keel/gate` among them (REQ-POLL-5): a draft with a failed or pending one is not flagged. */
+const allGreen = (rollup) =>
+  Array.isArray(rollup) &&
+  rollup.every((c) => GREEN_CHECKS.has(checkResult(c))) &&
+  rollup.some((c) => c.__typename !== 'CheckRun' && c.context === GATE_CONTEXT && checkResult(c) === 'SUCCESS');
+
+/** The PR comment bodies, or `{ error }` when gh could not read them. */
+function prComments(repo, number) {
+  const r = exec('gh', ['pr', 'view', String(number), '--json', 'comments'], repo);
+  if (r.status !== 0) return { error: outText(r) || `gh exited ${r.status ?? r.signal}` };
+  try {
+    return { bodies: (JSON.parse(r.stdout).comments ?? []).map((c) => c.body ?? '') };
+  } catch (e) {
+    // REQ-POLL-5: output gh did not write as JSON is a gh failure; the PR is not flagged this poll, never twice.
+    if (!(e instanceof SyntaxError)) throw e;
+    return { error: `gh pr view printed no JSON: ${r.stdout.trim().slice(0, 300)}` };
+  }
+}
+
+/**
+ * Keel's own open draft PRs (`keel/<ID>` branches) created over 48 hours ago with every check green and `keel/gate`
+ * success (REQ-POLL-5): `keel run` opens a risky PR as a draft, a draft never merges, and its path lease holds every
+ * card on the same files. Each is flagged once: a comment and priority 1 on the issue, the same comment on the PR, and a
+ * `waiting on review` log line. A PR that already has the comment is left alone. It never marks a PR ready or merges it.
+ * Without an origin remote, nothing is checked; a gh or Linear failure is logged and the poll goes on.
+ */
+async function flagStuckDrafts({ repo, client, log, base, now = Date.now() }) {
+  if (exec('git', ['remote', 'get-url', 'origin'], repo).status !== 0) return;
+  const r = exec(
+    'gh',
+    ['pr', 'list', '--state', 'open', '--draft', '--limit', '100', '--json', 'number,headRefName,createdAt,statusCheckRollup,url'],
+    repo,
+  );
+  if (r.status !== 0) {
+    log(`draft check skipped: gh pr list failed: ${outText(r)}`);
+    return;
+  }
+  let prs;
+  try {
+    prs = r.stdout.trim() ? JSON.parse(r.stdout) : [];
+  } catch (e) {
+    // REQ-POLL-5: output gh did not write as JSON is a gh failure; it is logged and never stops the poll.
+    if (!(e instanceof SyntaxError)) throw e;
+    log(`draft check skipped: gh pr list printed no JSON: ${r.stdout.trim().slice(0, 300)}`);
+    return;
+  }
+  let open = null; // every open branch's files, read once and only when a draft is stuck
+  for (const pr of Array.isArray(prs) ? prs : []) {
+    const id = /^keel\/([A-Z]+-\d+)$/.exec(pr.headRefName ?? '')?.[1];
+    const age = now - Date.parse(pr.createdAt);
+    if (!id || !(age > STUCK_DRAFT_MS) || !allGreen(pr.statusCheckRollup)) continue;
+    const flag = `keel: PR #${pr.number} is a draft`;
+    const read = prComments(repo, pr.number);
+    if (read.error) {
+      log(`${id}: PR #${pr.number} comments not read: ${read.error}; draft not flagged this poll`);
+      continue;
+    }
+    if (read.bodies.some((b) => b.startsWith(flag))) continue;
+    open ??= openBranchFiles(repo, base, { own: null, log });
+    const files = leasedFiles(open.get(pr.headRefName) ?? open.get(`PR #${pr.number} (${pr.headRefName})`) ?? []);
+    const days = Math.floor(age / DAY_MS);
+    const text = `${flag} with green checks for ${days} days and holds the path lease on ${files.length ? files.join(', ') : 'no code paths'}; review it and mark it ready, or close it to free the queue`;
+    // Linear may refuse the issue: a card file's ID is no issue, or it is deleted. The PR comment below still marks the
+    // draft, so one bad draft never stops this poll or a later one.
+    for (const [what, call] of [
+      ['comment', () => client.comment(id, text)],
+      ['priority', () => client.setPriority(id, 1)],
+    ]) {
+      try {
+        await call();
+      } catch (e) {
+        if (networkFailure(e)) throw e; // REQ-LINEAR-40
+        log(`${id}: PR #${pr.number} not flagged on the issue (${what}): ${e.message}`);
+      }
+    }
+    const posted = exec('gh', ['pr', 'comment', String(pr.number), '--body', text], repo);
+    if (posted.status !== 0) log(`${id}: PR #${pr.number} comment failed: ${outText(posted)}; the next poll flags it again`);
+    log(`waiting on review: ${id} PR #${pr.number} (${days} days)`);
+  }
+}
+
 /** The first `n` chars of a command's output, for a comment or log line. */
 const outText = (r, n = 300) => `${r.stdout ?? ''}${r.stderr ?? ''}${r.error?.message ?? ''}`.trim().slice(-n);
 
@@ -1659,6 +1746,8 @@ export async function poll({
   if (merge) results.push(...(await finishSelfMerges({ repo, config, client, log })));
   results.push(...filingFailed(await fileFollowUps({ repo, project, config, client, log, base, capacityFn, keelRoot }))); // what an earlier poll could not file
   await rebuildConflicts({ repo, client, log, project, config, base, gateFn });
+  // A keel draft that sits green holds its path lease with no owner action in sight: name it (REQ-POLL-5).
+  await flagStuckDrafts({ repo, client, log, base });
   // Dependabot PRs where keel/gate is required get it, so their auto-merge can go through (REQ-LINEAR-53).
   results.push(...gateDependabot({ repo, config, log, gateFn }));
   if (only) {

@@ -70,9 +70,10 @@ const diffNames = (repo, range) => git(['diff', '--name-only', '--no-renames', '
  * nearly every change touches README or DESIGN, and a prose conflict is a quick rebase, not a re-gate of code.
  */
 export const leaseConflicts = (open, wanted) =>
-  [...open]
-    .map(([branch, files]) => ({ branch, files: files.filter((f) => !PROSE.has(extname(f)) && wanted(f)) }))
-    .filter((c) => c.files.length);
+  [...open].map(([branch, files]) => ({ branch, files: leasedFiles(files).filter(wanted) })).filter((c) => c.files.length);
+
+/** The files of an open branch that its lease holds (REQ-LEASE-1, REQ-POLL-5): every changed file but prose. */
+export const leasedFiles = (files) => files.filter((f) => !PROSE.has(extname(f)));
 
 /** `keel/A (src/x.js), PR #7 (feat/z) (src/z.js)`: each conflicting branch with up to three of its files. */
 export const describeConflicts = (conflicts) =>
