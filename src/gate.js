@@ -998,26 +998,35 @@ function headSteps(ctx, dir, results, failed, resume = null) {
   }
   // The red proof runs only the new files on base (REQ-GATE-33) when two things hold on head: testCommand (and CI)
   // really runs each new file, because the whole suite's output names it or a `node --test` glob of testCommand or the
-  // package.json scripts it runs matches it; and the files command passes, so a runner that cannot take these files
-  // fails here, not as a false "fails on base". Otherwise the red proof runs the whole suite.
+  // package.json scripts it runs matches it; and the files command passes, on its first run or on one more after a
+  // real test failure (REQ-GATE-121), so a runner that cannot take these files fails here, not as a false "fails on
+  // base". Otherwise the red proof runs the whole suite.
   if (results.every((r) => r.pass) && needsProof(card) && config.testFilesCommand) {
     const proof = proofFiles(ctx);
     const pkg = join(dir, 'package.json');
     const globs = commandTestGlobs(existsSync(pkg) ? readFileSync(pkg, 'utf8') : null, [config.testCommand]);
     const unseen = proof.filter((p) => !namesPath(suiteOut, p, dir) && !matchesAny(p, globs));
-    const r = proof.length && !unseen.length ? shell(filesCommand(config, proof), dir, config, {}, { test: true }) : null; // no retry: a flaky files command is not trusted on base
+    const run = () => shell(filesCommand(config, proof), dir, config, {}, { test: true });
+    const first = proof.length && !unseen.length ? run() : null;
+    // REQ-GATE-121: a real test failure gets one more run on head. A runner that cannot take the files fails twice; a
+    // load flake does not. A timeout or exit 126/127 is no test failure, so it gets no second run.
+    const again = first && first.code !== 0 && !inconclusive(first) ? run() : null;
+    const r = again ?? first;
     // REQ-GATE-78: a runner that names the files it runs, but not every proof file, filtered some out (vitest's include).
     const named = r?.code === 0 ? proof.filter((p) => namesPath(r.out, p, dir)) : [];
     const skipped = named.length ? proof.filter((p) => !named.includes(p)) : [];
     ctx.targeted = r?.code === 0 && !skipped.length;
+    // A targeted red proof after a second run on head must fail two times in a row on base (REQ-GATE-121).
+    ctx.targetedFlaky = ctx.targeted && Boolean(again);
     results.push({
       name: 'targeted-on-head',
       pass: true,
       problems: [],
       targeted: ctx.targeted,
+      ...(ctx.targetedFlaky ? { flaky: true } : {}),
       ...(unseen.length ? { unseen } : {}),
       ...(skipped.length ? { skipped } : {}),
-      ...(r?.code ? { output: tail(r.out) } : {}),
+      ...(first?.code ? { output: tail(first.out) } : {}),
     });
   }
   for (const name of results.every((r) => r.pass) ? card.acceptance : []) {
@@ -1203,7 +1212,7 @@ function baseRed(ctx, dir, proof, onBase, baseline) {
  * (REQ-GATE-64); only the proof files run when the overlay is targeted.
  */
 function overlayProof(ctx, dir, writes, proof) {
-  const { repo, head, config } = ctx;
+  const { repo, head } = ctx;
   for (const p of writes) {
     const err = writeInside(dir, p, (t) => {
       const blob = showBlob(head, p, repo);
@@ -1212,9 +1221,20 @@ function overlayProof(ctx, dir, writes, proof) {
     });
     if (err) return fail('red-proof', 'unsafe-path', { detail: err });
   }
+  // After a second files run on head (REQ-GATE-121), the overlay must fail two times in a row, so a flake is not read as red.
+  const runs = ctx.targetedFlaky ? 2 : 1;
+  let result = null;
+  for (let i = 0; i < runs && !result?.problems.length; i++) result = overlayRun(ctx, dir, proof, i > 0);
+  return result;
+}
+
+/** One overlay run of the proof files on base (REQ-GATE-3); `again` marks the second run of REQ-GATE-121. */
+function overlayRun(ctx, dir, proof, again) {
+  const { config } = ctx;
   const r = shell(ctx.targeted ? filesCommand(config, proof) : config.testCommand, dir, config, {}, { test: true });
   const output = tail(r.out);
-  if (inconclusive(r)) return { ...fail('red-proof', 'inconclusive', { code: r.code }), output };
+  const flaky = again ? { flaky: true } : {};
+  if (inconclusive(r)) return { ...fail('red-proof', 'inconclusive', { code: r.code, ...flaky }), output };
   if (r.code === 0) {
     // A runner that lists its test files by name never runs a new file; say so instead of "passes on base" alone. A
     // targeted run was given the files by name, so they ran.
@@ -1224,10 +1244,11 @@ function overlayProof(ctx, dir, writes, proof) {
     // the card's kind is wrong, which no stronger model can fix (machine-setup PR #261, 2026-12-21). Prose is not
     // overlaid, so a prose change counts as code here.
     const testOnly = (ctx.changed ?? []).every((f) => matchesAny(f.path, config.testGlobs));
-    return { ...fail('red-proof', 'test-passes-on-base', { files: proof, ...hint, ...(testOnly ? { testOnly: true } : {}) }), output };
+    const detail = { files: proof, ...hint, ...(testOnly ? { testOnly: true } : {}), ...flaky };
+    return { ...fail('red-proof', 'test-passes-on-base', detail), output };
   }
   if (!proof.some((p) => r.out.includes(basename(p))))
-    return { ...fail('red-proof', 'failure-not-in-new-tests', { files: proof }), output };
+    return { ...fail('red-proof', 'failure-not-in-new-tests', { files: proof, ...flaky }), output };
   return { name: 'red-proof', pass: true, problems: [], files: proof, output, ...(ctx.targeted ? { targeted: true } : {}) };
 }
 
@@ -1905,9 +1926,11 @@ const REPAIR = {
     `Fix: remove the secret-shaped value at ${p.path}:${p.line} (${p.detail}). A fixture must not assign a string literal to a name that holds token, secret, password or api_key: build the value from parts, read it from the environment, or rename it; the scan reads every commit.`,
   'no-test-changed': () => 'Fix: add a new test file with a test that fails on the current code and passes with your change.',
   'test-passes-on-base': (p) =>
-    p.testOnly
-      ? 'Fix: the change is in test files only, so overlaying them on base carries it and no new test can fail there. If the card asks for a fix in the tests only, its kind is wrong: write KEEL_BLOCKED saying it needs `kind: chore` (or infra) with each edited existing test in allowEdits. Else change the code the card names and assert that behavior.'
-      : 'Fix: the new test passes on the old code too, so it proves nothing; assert the behavior the card changes.',
+    p.flaky
+      ? 'Fix: the new test failed on the old code once and then passed (REQ-GATE-121), so it is flaky and proves nothing; make it fail every time on the missing behavior and pass every time with your change.'
+      : p.testOnly
+        ? 'Fix: the change is in test files only, so overlaying them on base carries it and no new test can fail there. If the card asks for a fix in the tests only, its kind is wrong: write KEEL_BLOCKED saying it needs `kind: chore` (or infra) with each edited existing test in allowEdits. Else change the code the card names and assert that behavior.'
+        : 'Fix: the new test passes on the old code too, so it proves nothing; assert the behavior the card changes.',
   'failure-not-in-new-tests': () =>
     'Fix: on the old code the failure must come from your new tests; make them run and fail on the missing behavior.',
   'mutants-survived': () => 'Fix: strengthen the tests so each surviving mutant above makes them fail.',

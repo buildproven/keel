@@ -151,7 +151,7 @@ test('REQ-GATE-33 a suite that runs another file with the same base name does no
   );
 });
 
-test('REQ-GATE-33 a files command that passes on head only on a retry is not trusted: the red proof runs the whole suite', () => {
+test('REQ-GATE-33 a files command that passes on head only on a retry never passes the red proof by itself', () => {
   const { dir, base } = fixtureRepo();
   commit(dir, { ...REGRESSION_TEST, ...FIXED_SRC });
   const { full, runs } = logged();
@@ -163,7 +163,14 @@ test('REQ-GATE-33 a files command that passes on head only on a retry is not tru
     card: card(),
     config: fixtureConfig({ checks: { test: full }, testCommand: full, testFilesCommand: flaky }),
   });
-  assert.equal(r.pass, true, JSON.stringify(r.results, null, 2));
-  assert.equal(r.results.find((x) => x.name === 'targeted-on-head').targeted, false);
-  assert.deepEqual(runs(), ['full', 'full', 'full']);
+  // The retry on head is trusted (REQ-GATE-121), but the flaky command then passes the overlay on base, so it proves nothing.
+  assert.equal(r.pass, false, JSON.stringify(r.results, null, 2));
+  const row = r.results.find((x) => x.name === 'targeted-on-head');
+  assert.equal(row.targeted, true);
+  assert.equal(row.flaky, true);
+  assert.deepEqual(
+    r.results.find((x) => x.name === 'red-proof').problems.map((p) => p.rule),
+    ['test-passes-on-base'],
+  );
+  assert.deepEqual(runs(), ['full']); // the whole suite did not run on base
 });
