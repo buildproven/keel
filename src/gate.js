@@ -65,6 +65,7 @@ import {
   testShape,
 } from './scan.js';
 import { workflowWeakened } from './workflow.js';
+import { RUNNABLE_TEST } from './glob.js';
 
 const NOT_A_TEST_RESULT = new Set([126, 127]); // command not executable / not found
 const tail = (s, n = 2000) => (s.length > n ? `…${s.slice(-n)}` : s);
@@ -786,15 +787,6 @@ function runnableFiles(files) {
 /** Added or changed files under a test glob (REQ-GATE-3): the new tests and the fixtures and helpers they read. */
 const testGlobFiles = ({ changed, config }) =>
   changed.filter((f) => f.status !== 'D' && matchesAny(f.path, config.testGlobs)).map((f) => f.path);
-/**
- * A file a runner picks up by its name (REQ-GATE-64): `*.test.*`, `*.spec.*`, `test_*.py`, `*_test.py`, `*_test.go`, `*_spec.rb`,
- * `*Test(s).java`, `*Test.kt`, `*Test.cs`, `*Test.php`, Node's `*-test.js`, `test-*.js`, and `test.js` (and the `.mjs`/`.cjs`
- * forms), or a JS/TS source file in a `__tests__` directory. Fixtures, snapshots, and helpers such as conftest.py are not,
- * nor is a bare file in a `test/` directory: Node runs those too, but a held-out helper lives there (REQ-GATE-66). For the
- * same reason a `test-*.js` named for a helper (`test-utils.js`, `test-helpers.js`, `test-setup.js`, …) is not runnable.
- */
-const RUNNABLE_TEST =
-  /\.(?:test|spec)\.[^./]+$|(?:^|\/)test_[^/]+\.py$|_test\.(?:go|py)$|_spec\.rb$|Tests?\.java$|Test\.(?:kt|cs|php)$|[-_]test\.[cm]?js$|(?:^|\/)test(?:-(?!(?:utils?|helpers?|setup|support|common|shared|fixtures?|mocks?|data|lib)\.)[^/]+)?\.[cm]?js$|(?:^|\/)__tests__\/(?:[^/]+\/)*[^/]+\.[mc]?[jt]sx?$/;
 /**
  * The red-proof file set (REQ-GATE-64): the runnable test files among the test-glob files, so a fixture the suite output
  * never names cannot force the whole suite on base (REQ-GATE-65). When none has a runnable name (cargo's `tests/*.rs`, a

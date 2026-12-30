@@ -47,7 +47,7 @@ const WAITING_STATES = new Set(['BLOCKED', 'UNKNOWN']);
 const STALE_MS = 60_000;
 const KINDS = ['feature', 'bug', 'infra', 'ui', 'refactor', 'chore']; // most demanding first: the train takes the first any member has
 const SIZES = ['S', 'M', 'L'];
-const FIELDS = ['kind', 'size', 'paths', 'heldOut', 'allowEdits', 'approvedEdits', 'acceptance'];
+const FIELDS = ['kind', 'size', 'paths', 'heldOut', 'allowEdits', 'approvedEdits', 'acceptance', 'testScope'];
 
 class ShipError extends Error {
   constructor(message, code = 1) {
@@ -162,7 +162,21 @@ export function parseCard(text, file) {
   const stray = approvedEdits.find((p) => !allowEdits.includes(p));
   if (stray)
     throw new ShipError(`card ${file}: approvedEdits item ${JSON.stringify(stray)} is not in allowEdits; list it in allowEdits too`);
-  return { kind: fields.kind, size: fields.size, paths, allowEdits, approvedEdits, acceptance, heldOut: fields.heldOut || null, text };
+  // REQ-CFG-3: as keel's parseCard, a card can only widen the test scope (REQ-GATE-103), so `full` is its one value.
+  if (Object.hasOwn(fields, 'testScope') && fields.testScope !== 'full')
+    throw new ShipError(`card ${file}: testScope "${fields.testScope}" is not allowed; the only card value is full`);
+  const testScope = Object.hasOwn(fields, 'testScope') ? 'full' : null;
+  return {
+    kind: fields.kind,
+    size: fields.size,
+    paths,
+    allowEdits,
+    approvedEdits,
+    acceptance,
+    heldOut: fields.heldOut || null,
+    testScope,
+    text,
+  };
 }
 
 /** A card for a branch that has none: kind from its conventional commit types (as keel REQ-CLI-7), size S, unscoped. */
@@ -186,6 +200,7 @@ function derivedCard(cwd, base, ref, branch) {
     approvedEdits: [],
     acceptance: [],
     heldOut: null,
+    testScope: null,
     text: `# ${branch}\n\nNo card; derived.\n`,
   };
 }
@@ -213,6 +228,7 @@ export function builtCardText(card) {
     ...(card.approvedEdits?.length ? [`approvedEdits: ${fieldList(card.approvedEdits)}`] : []),
     ...(card.acceptance?.length ? [`acceptance: ${card.acceptance.join(', ')}`] : []),
     ...(card.heldOut ? [`heldOut: ${card.heldOut}`] : []),
+    ...(card.testScope === 'full' ? ['testScope: full'] : []),
   ];
   // Header lines are read only before the first `## ` (config.js parseCard); a body line that looks like one stays.
   const text = (card.text ?? '').replace(KEEL_BLOCKS, '');
@@ -277,9 +293,10 @@ export function mergeHeldOut(sources, dest) {
 
 /**
  * One card for the train (REQ-SHIP-4): the most demanding kind, the largest size, the union of paths (unscoped when any
- * member is unscoped), allowEdits, approvedEdits (REQ-SHIP-32) and acceptance, and every member's held-out tests merged into one directory.
+ * member is unscoped), allowEdits, approvedEdits (REQ-SHIP-32) and acceptance, `testScope: full` when any member has it
+ * (REQ-CFG-3), and every member's held-out tests merged into one directory.
  */
-function combinedCard(id, members, heldOutDir, heldOutRequired) {
+export function combinedCard(id, members, heldOutDir, heldOutRequired) {
   const cards = members.map((m) => m.card);
   const kind = KINDS.find((k) => cards.some((c) => c.kind === k));
   const largest = (cs) => SIZES[Math.max(...cs.map((c) => SIZES.indexOf(c.size)))];
@@ -308,6 +325,7 @@ function combinedCard(id, members, heldOutDir, heldOutRequired) {
     ...(approvedEdits.length ? [`approvedEdits: ${approvedEdits.join(', ')}`] : []),
     ...(acceptance.length ? [`acceptance: ${acceptance.join(', ')}`] : []),
     ...(held.length ? [`heldOut: ${heldOutDir}`] : []),
+    ...(cards.some((c) => c.testScope === 'full') ? ['testScope: full'] : []),
   ];
   // Member text without its header lines or keel blocks: the train's header is the only scope (a block left in the text
   // would give keel a field twice, REQ-SHIP-21), and held-out paths stay out of the text.
