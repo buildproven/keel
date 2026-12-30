@@ -429,6 +429,33 @@ export function approvalTests(repo, sha, card, exclude = []) {
   );
 }
 
+/** Above this many tests importing one source, check-card prints one line for that source (REQ-CARD-32). */
+const IMPORT_GROUP = 3;
+
+/**
+ * The REQ-CARD-20 warnings for `importing` (from `importingTests`), in its order: one line per test, but one line for
+ * a source that more than `IMPORT_GROUP` tests import (REQ-CARD-32), at that source's first test. A card on
+ * `src/gate.js` printed 80 lines, which hid the other warnings (BUI-2893).
+ */
+function importWarnings(importing) {
+  const bySource = Map.groupBy(importing, ({ source }) => source);
+  const grouped = new Set();
+  const out = [];
+  for (const { test, source } of importing) {
+    const tests = bySource.get(source).map((row) => row.test);
+    if (tests.length <= IMPORT_GROUP)
+      out.push(
+        `warning: ${test} imports ${source}; it likely needs allowEdits (add it, or say in the card why the fix leaves it unchanged)`,
+      );
+    else if (!grouped.has(source)) {
+      grouped.add(source);
+      const first = tests.slice(0, IMPORT_GROUP).join(', ');
+      out.push(`warning: ${tests.length} tests import ${source} (${first}, …); add the ones the change must edit to allowEdits`);
+    }
+  }
+  return out;
+}
+
 /**
  * Whether a card is a Bug card whose `## Prevention` section names no `Recur class:` (REQ-CARD-27): `kind: bug`, or an
  * issue labeled `Bug` (a keel block may give it another kind).
@@ -455,10 +482,7 @@ export function cardWarnings(repo, sha, card, judged, labels = [], fromFile = fa
           `warning: ${ids.unlisted.join(', ')} ${ids.unlisted.length > 1 ? 'are' : 'is'} not in ${ids.file}; add ${ids.file} to paths if the repo lists every requirement there`,
         ]
       : []),
-    ...importing.map(
-      ({ test, source }) =>
-        `warning: ${test} imports ${source}; it likely needs allowEdits (add it, or say in the card why the fix leaves it unchanged)`,
-    ),
+    ...importWarnings(importing),
     ...approvalTests(repo, sha, card, reported).map(
       (p) =>
         `warning: ${p} is an existing test file in paths; the gate passes an edit of it only with the other model family's approval (test-edits, REQ-GATE-44), which one provider's quota can block; add it to allowEdits if the card must change it`,
