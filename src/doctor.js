@@ -270,6 +270,20 @@ export function setupAdvice(config) {
 }
 
 /**
+ * The quarantine lines (REQ-CLI-27): `INFO quarantine: <n> entries` when keel.json lists any, then a `FAIL` for each
+ * entry whose `until` is before `today` (`YYYY-MM-DD`, as the gate reads it, REQ-GATE-115): an expired entry no longer
+ * holds its file's failures, so its card is overdue. Nothing without a list.
+ */
+export function quarantineLines(config, today) {
+  const list = config.quarantine;
+  if (!list.length) return [];
+  return [
+    { level: 'INFO', text: `quarantine: ${list.length} entries` },
+    ...list.filter((e) => e.until < today).map((e) => ({ level: 'FAIL', text: `quarantine: ${e.file} expired ${e.until} (${e.card})` })),
+  ];
+}
+
+/**
  * A `WARN` for each codex tier whose model Codex does not list (REQ-CLI-25), from the model list Codex itself keeps in
  * `models_cache.json`. No file (Codex not installed, or never run) or a file without a list says nothing.
  */
