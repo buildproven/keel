@@ -79,6 +79,9 @@ export const DEFAULTS = {
   ],
   // More changed paths than this runs the full suite (REQ-CFG-3, REQ-GATE-103); [no standard]: no source gives a number.
   fullSuiteOverFiles: 50,
+  // Known flaky test files, each with the card that owns it and the last day it holds (REQ-GATE-115): a head test step
+  // that fails twice only in live entries passes marked `quarantined`. Read from base; it never changes which tests run.
+  quarantine: [],
   // Test-file globs across common languages (REQ-PROJ-3): JS/TS, Python, Go, Rust, Ruby, Java/Kotlin, C#, PHP.
   testGlobs: [
     'test/**',
@@ -240,6 +243,31 @@ export const DEFAULTS = {
 /** Shared dependency dirs to symlink into checkouts; none when `install` builds each checkout itself (REQ-GATE-16). */
 export const linkedDirs = (config) => (config.install ? [] : config.shareDirs);
 
+const QUARANTINE_KEYS = ['file', 'card', 'until'];
+const ISSUE = /^[A-Za-z][A-Za-z0-9]*-\d+$/;
+/** A real calendar day written `YYYY-MM-DD` (REQ-GATE-115): `2026-02-30` is no day, so it is no `until`. */
+function isDay(s) {
+  if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const d = new Date(`${s}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().startsWith(s);
+}
+const repoRelative = (p) => typeof p === 'string' && !p.includes('\\') && !p.split('/').some((seg) => ['', '.', '..'].includes(seg));
+
+/** The `quarantine` list (REQ-GATE-115): each entry `{ file, card, until }`, a bad one named by its index and field. */
+function validateQuarantine(list, testGlobs, bad) {
+  if (!Array.isArray(list)) bad('"quarantine" must be a list of { file, card, until }');
+  list.forEach((e, i) => {
+    const at = `quarantine[${i}]`;
+    if (!table(e)) bad(`${at} must be { file, card, until }`);
+    const extra = Object.keys(e).filter((k) => !QUARANTINE_KEYS.includes(k));
+    if (extra.length) bad(`${at}: unknown keys: ${extra.join(', ')}`);
+    if (!repoRelative(e.file) || !testGlobs.some((g) => globMatches(e.file, g)))
+      bad(`${at} "file" must be a repo-relative test path (one testGlobs matches), as git prints it`);
+    if (!(typeof e.card === 'string' && ISSUE.test(e.card))) bad(`${at} "card" must be an issue ID such as BUI-123`);
+    if (!isDay(e.until)) bad(`${at} "until" must be a day written YYYY-MM-DD`);
+  });
+}
+
 function validate(c) {
   const bad = (msg) => {
     throw new Error(`keel.json: ${msg}`);
@@ -290,6 +318,7 @@ function validate(c) {
   for (const p of Object.keys(c.generated))
     if (p.split('/').some((seg) => ['', '.', '..'].includes(seg)))
       bad(`generated path "${p}" must be relative inside the repo, as git prints it`);
+  validateQuarantine(c.quarantine, c.testGlobs, bad);
   if (c.smoke !== null && !(typeof c.smoke === 'string' && c.smoke.trim())) bad('"smoke" must be a non-empty command string');
   if (typeof c.review !== 'boolean') bad('"review" must be true or false');
   if (typeof c.fixLowFindings !== 'boolean') bad('"fixLowFindings" must be true or false');
