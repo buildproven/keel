@@ -71,7 +71,7 @@ const held = /^heldOut: (.+)$/m.exec(card)?.[1];
 const heldFiles = held ? fs.readdirSync(held, { recursive: true }).sort() : [];
 const files = execFileSync('git', ['ls-files'], { cwd: repo, encoding: 'utf8' }).trim().split('\\n');
 fs.appendFileSync(dir + '/gates.log', JSON.stringify({ head, card, heldFiles, files, status: a.includes('--status') }) + '\\n');
-if (fs.readdirSync(repo).includes('BREAK-KEEL')) { console.log('keel: PASS checks'); console.log('keel: FAIL test [{"rule":"command-timeout"}]'); process.exit(1); }
+if (fs.readdirSync(repo).includes('BREAK-KEEL')) { console.log('keel: PASS checks'); console.log('keel: FAIL test [{"rule":"test-failed"}]'); process.exit(1); }
 if (fs.readdirSync(repo).some((f) => f.startsWith('BREAK'))) { console.log('PASS checks'); console.log('FAIL tests [{"rule":"test-failed"}]'); process.exit(1); }
 console.log('PASS tests');`,
   );
