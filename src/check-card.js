@@ -4,7 +4,7 @@ import { basename, join, resolve, posix } from 'node:path';
 import { CardError, DEFAULTS, preventionSection, readCard, recurClass } from './config.js';
 import { exec, git, mainWorktree, mergedCommit, revParse, showFile } from './git.js';
 import { stateDir } from './ledger.js';
-import { gateCommands, runnerFiles } from './gate.js';
+import { WORKFLOW, gateCommands, runnerFiles } from './gate.js';
 import { fold, locksAny, matchesAny } from './scan.js';
 import { GLOB_CHAR, cardFromIssue, exactPaths, markedNew, prerequisiteWaits } from './linear.js';
 import { LinearKeyError } from './linear-http.js';
@@ -209,6 +209,19 @@ export function lockedWithoutAllow(repo, sha, card) {
 }
 
 /**
+ * The workflows the card's `paths` marks ` (new)` that `verificationPaths` at `sha` locks and `allowEdits` does not
+ * list (REQ-CARD-30): the gate keeps a new workflow locked even when marked new, since it can report a required check
+ * name (REQ-GATE-71, REQ-GATE-43), so only `allowEdits` authorizes it (REQ-CARD-14). A path `exclude` holds (already
+ * reported by REQ-CARD-13, as on base) is left out. Matched exactly, as the gate matches it.
+ */
+export function newWorkflowsInPaths(repo, sha, card, exclude = []) {
+  const marked = exactPaths({ paths: card.newPaths ?? [] }).filter((p) => WORKFLOW.test(p));
+  if (!marked.length) return [];
+  const verificationPaths = basePolicy(repo, sha)('verificationPaths');
+  return marked.filter((p) => locksAny(p, verificationPaths) && !exclude.includes(p) && !matchesAny(p, card.allowEdits ?? []));
+}
+
+/**
  * The card's exactly named paths that the gate locks as scripts or runners (REQ-CARD-16), letter case folded as the gate
  * matches them (REQ-GATE-4), that `allowEdits` does not list: the root `package.json`, whose `scripts` the test command
  * runs (a nested one holds none, REQ-GATE-42), and the runner files the base's commands run through it
@@ -229,7 +242,8 @@ export function scriptsLockedWithoutAllow(repo, sha, card, exclude = []) {
 /**
  * Judge a card against `base` as `keel check-card` and `keel poll` both do (REQ-CARD-10, REQ-CARD-15): missing paths
  * (REQ-CARD-7), uncovered traceability files (REQ-CARD-11), locked tests only (REQ-CARD-12) and locked files without
- * allowEdits (REQ-CARD-13, then the scripts and runners of REQ-CARD-16 in the same `lockedWithoutAllow` list).
+ * allowEdits (REQ-CARD-13, then the scripts and runners of REQ-CARD-16 and the new workflows of REQ-CARD-30 in the
+ * same `lockedWithoutAllow` list).
  * `messages` holds one line per reason, without a command prefix, in check-card's order; the card would build when it is
  * empty. The lists carry no base sha, so poll can compare reasons across base commits.
  */
@@ -243,6 +257,7 @@ export function judgeCard(repo, base, card) {
   const ids = requirementIds(repo, sha, card);
   const unallowed = lockedWithoutAllow(repo, sha, card);
   const scripts = scriptsLockedWithoutAllow(repo, sha, card, unallowed);
+  const workflows = newWorkflowsInPaths(repo, sha, card, unallowed);
   const messages = [
     ...traceability.map((p) => `${p} is a traceability file on base ${at}; add it to paths: a new test must be mapped in it`),
     ...(lockedTests.length
@@ -266,12 +281,13 @@ export function judgeCard(repo, base, card) {
       : []),
     ...unallowed.map((p) => `${p} is locked (verification file); add it to allowEdits if the card must change it`),
     ...scripts.map((p) => `${p} is locked (scripts or runner); add it to allowEdits if the card must change it`),
+    ...workflows.map((p) => `${p} is a new workflow: list it in allowEdits without (new) (REQ-CARD-14), not in paths`),
     ...missing.map(
       (p) =>
         `${p} is not on base ${at}; if the card creates it, mark it \`${asWritten(card, p)} (new)\` in paths; else merge its dependency first or fix the path`,
     ),
   ];
-  return { sha, missing, traceability, lockedTests, testOnly, ids, lockedWithoutAllow: [...unallowed, ...scripts], messages };
+  return { sha, missing, traceability, lockedTests, testOnly, ids, lockedWithoutAllow: [...unallowed, ...scripts, ...workflows], messages };
 }
 
 /**

@@ -84,7 +84,7 @@ test('REQ-CARD-13 check-card passes a locked path listed in allowEdits or marked
   assert.match(allowed.stderr, /pass/);
   const globbed = check(dir, 'paths: keel.json, src/a.js\nallowEdits: *.json');
   assert.equal(globbed.status, 0, globbed.stderr);
-  const marked = check(dir, 'paths: .github/workflows/new.yml (new), src/a.js');
+  const marked = check(dir, 'paths: py/conftest.py (new), src/a.js');
   assert.equal(marked.status, 0, marked.stderr);
 });
 
