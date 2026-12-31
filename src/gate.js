@@ -20,7 +20,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
-import { awakeNow } from './awake.js';
+import { awakeNow, suspendedNow } from './awake.js';
 import { tmpdir } from 'node:os';
 import { checkEnv, testWorkerEnv } from './env.js';
 import { linkedDirs } from './config.js';
@@ -70,7 +70,8 @@ import { RUNNABLE_TEST } from './glob.js';
 const NOT_A_TEST_RESULT = new Set([126, 127]); // command not executable / not found
 const tail = (s, n = 2000) => (s.length > n ? `…${s.slice(-n)}` : s);
 const fail = (name, rule, extra = {}) => ({ name, pass: false, problems: [{ rule, ...extra }] });
-export const inconclusive = (r) => r.timedOut || r.code === null || NOT_A_TEST_RESULT.has(r.code);
+/** A run that is no test result: stopped at its limit, no exit code, a command that could not run, or host-slept (REQ-GATE-122). */
+export const inconclusive = (r) => r.timedOut || r.code === null || NOT_A_TEST_RESULT.has(r.code) || Boolean(r.hostSlept);
 /** Why an install (REQ-GATE-16) failed, as `{ rule, detail? }`: a timeout is `install-timeout`, not a failed install (REQ-GATE-68). */
 export const installProblem = (r) =>
   r.timedOut
@@ -807,24 +808,69 @@ export function proofFiles(ctx) {
   return runnableFiles(testGlobFiles(ctx));
 }
 
+/** The suspended time in a failed run that makes it no evidence (REQ-GATE-122). */
+const SLEPT_MS = 60000;
+/** A suspended time for a person: seconds under 2 min, else minutes (REQ-GATE-122). */
+const sleptTime = (ms) => (ms < 120000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60000)} min`);
+
+/**
+ * Run a configured command for stage `name` (REQ-GATE-122). A run that fails with SLEPT_MS or more suspended in it (the
+ * watchdogs' count, `ctx.suspended`) is no evidence: tests' own wall-clock limits ran out while the lid was shut. It is
+ * logged and run once more, and only the second result counts, with `suspendedMs` (both runs' suspended time). When the
+ * second run fails with SLEPT_MS or more suspended too, the result has `hostSlept`, which no stage reads as a test result.
+ */
+function runChecked(ctx, name, command, dir, extraEnv = {}, opts = {}) {
+  const once = () => {
+    const before = ctx.suspended();
+    const r = shell(command, dir, ctx.config, extraEnv, opts);
+    return { r, ms: Math.max(0, ctx.suspended() - before) };
+  };
+  const first = once();
+  if (first.r.code === 0 || first.ms < SLEPT_MS) return first.r;
+  ctx.log(`${name}: the machine slept ${sleptTime(first.ms)} during this run; running it again`);
+  const again = once();
+  const suspendedMs = Math.round(first.ms + again.ms);
+  if (ctx.stageSleep) ctx.stageSleep.suspendedMs += suspendedMs;
+  if (again.r.code !== 0 && again.ms >= SLEPT_MS) return { ...again.r, suspendedMs, hostSlept: [first.ms, again.ms] };
+  return { ...again.r, suspendedMs };
+}
+
+/** The receipt field of runs a sleep made the gate run again (REQ-GATE-122): their suspended time, or nothing. */
+const sleptOf = (...runs) => {
+  const ms = runs.reduce((sum, r) => sum + (r?.suspendedMs ?? 0), 0);
+  return ms ? { suspendedMs: ms } : {};
+};
+
+/** A stage whose run and its rerun both failed with the machine asleep (REQ-GATE-122): rule `host-slept`, never a test result. */
+const sleptFail = (name, r) => ({
+  ...fail(name, 'host-slept', {
+    detail: `the machine slept ${r.hostSlept.map(sleptTime).join(', then ')} during two runs of ${name}, and both failed: no test result (REQ-GATE-122); gate again with the machine awake`,
+  }),
+  ...sleptOf(r),
+});
+
 /**
  * Run a head command; on failure run it once more on the same checkout (REQ-GATE-18). A pass on the retry is
  * reported as flaky with the first failure kept, so a load-induced timeout neither escalates the model nor hides.
+ * Each run is a `runChecked` one for stage `name` (REQ-GATE-122); a host-slept result gets no REQ-GATE-18 retry.
  */
-function runHead(command, dir, { config, clock, sampleLoad }, { load: withLoad = false, ...opts } = {}) {
+function runHead(command, dir, ctx, { name, load: withLoad = false, ...opts }) {
+  const { clock, sampleLoad } = ctx;
   const start = clock();
-  const first = shell(command, dir, config, {}, opts);
+  const first = runChecked(ctx, name, command, dir, {}, opts);
   // The time of the first run: a flaky retry doubles the wall time but says nothing about the command's speed (REQ-GATE-45),
   // on the awake clock, so a sleep in the middle is not counted (REQ-GATE-69).
   const ms = Math.round(clock() - start);
-  if (first.code === 0) return { code: 0, out: first.out, ms };
+  if (first.code === 0) return { code: 0, out: first.out, ms, ...sleptOf(first) };
+  if (first.hostSlept) return { ...first, ms };
   // The machine's load when the first run ended, before the retry adds its own (REQ-GATE-109): a test step only.
   const load = withLoad ? { load: sampleLoad() } : {};
-  const again = shell(command, dir, config, {}, opts);
-  if (again.code === 0) return { code: 0, out: first.out, flaky: true, ms, ...load };
+  const again = runChecked(ctx, name, command, dir, {}, opts);
+  if (again.hostSlept) return { ...again, ms, ...sleptOf(first, again) };
+  if (again.code === 0) return { code: 0, out: first.out, flaky: true, ms, ...load, ...sleptOf(first, again) };
   // The first failure is the one reported, its timeout included: a retry can fail only because of what the first run
   // left, as a port a dev server still held did (BUI-2389). The retry's failure follows as a second note.
-  return { ...first, ms, ...load, retry: again };
+  return { ...first, ms, ...load, retry: again, ...sleptOf(first, again) };
 }
 
 /**
@@ -845,12 +891,15 @@ const retryNote = (r) =>
 const headResult = (name, r, rule, { limitSec = COMMAND_TIMEOUT_SEC, isTest = false } = {}) => ({
   ...(r.code === 0
     ? { name, pass: true, problems: [] }
-    : r.timedOut
-      ? fail(name, 'command-timeout', { detail: timeoutDetail(name, limitSec, isTest) })
-      : rule
-        ? fail(name, rule)
-        : { name, pass: false, problems: [] }),
+    : r.hostSlept
+      ? sleptFail(name, r)
+      : r.timedOut
+        ? fail(name, 'command-timeout', { detail: timeoutDetail(name, limitSec, isTest) })
+        : rule
+          ? fail(name, rule)
+          : { name, pass: false, problems: [] }),
   ...(typeof r.ms === 'number' ? { ms: r.ms } : {}),
+  ...sleptOf(r), // REQ-GATE-122
   ...(r.flaky ? { flaky: true } : {}),
   ...(r.code !== 0 || r.flaky ? { output: tail(r.out) } : {}),
   ...retryNote(r),
@@ -949,7 +998,15 @@ function candidateStages(ctx) {
   });
   // Outside the head callback, so the two shared checkouts are never held together.
   const test = failed.test;
-  const rule = test ? testFailureClass(ctx, test.files) : null;
+  if (!test) return results;
+  const stageSleep = { suspendedMs: test.suspendedMs ?? 0 };
+  const diagnosis = { ...ctx, stageSleep };
+  const rule = testFailureClass(diagnosis, test.files);
+  if (stageSleep.suspendedMs) Object.assign(test, stageSleep);
+  if (rule?.hostSlept) {
+    Object.assign(test, sleptFail(test.name, rule), stageSleep);
+    return results;
+  }
   if (rule) test.problems = [...test.problems, { rule, files: test.files }];
   return rule === 'test-load-flaky' ? retryLoadFlaky(ctx, results, test) : results;
 }
@@ -987,14 +1044,14 @@ function headSteps(ctx, dir, results, failed, resume = null) {
       continue;
     }
     const isTest = command === config.testCommand;
-    const r = runHead(command, dir, ctx, { load: isTest });
+    const r = runHead(command, dir, ctx, { name, load: isTest });
     if (isTest) suiteOut = r.out;
     results.push(isTest ? testStep(name, r) : headResult(name, r));
     if (!results.at(-1).pass) break; // a quarantined test step passes, so the checks after it run (REQ-GATE-115)
   }
   const testedByChecks = Object.values(config.checks).includes(config.testCommand);
   if (!skip && results.every((r) => r.pass) && needsProof(card) && !testedByChecks) {
-    const r = runHead(config.testCommand, dir, ctx, { load: true });
+    const r = runHead(config.testCommand, dir, ctx, { name: 'regression-on-head', load: true });
     suiteOut = r.out;
     results.push(testStep('regression-on-head', r, 'regression-fails-on-head'));
   }
@@ -1008,12 +1065,16 @@ function headSteps(ctx, dir, results, failed, resume = null) {
     const pkg = join(dir, 'package.json');
     const globs = commandTestGlobs(existsSync(pkg) ? readFileSync(pkg, 'utf8') : null, [config.testCommand]);
     const unseen = proof.filter((p) => !namesPath(suiteOut, p, dir) && !matchesAny(p, globs));
-    const run = () => shell(filesCommand(config, proof), dir, config, {}, { test: true });
+    const run = () => runChecked(ctx, 'targeted-on-head', filesCommand(config, proof), dir, {}, { test: true });
     const first = proof.length && !unseen.length ? run() : null;
     // REQ-GATE-121: a real test failure gets one more run on head. A runner that cannot take the files fails twice; a
     // load flake does not. A timeout or exit 126/127 is no test failure, so it gets no second run.
     const again = first && first.code !== 0 && !inconclusive(first) ? run() : null;
     const r = again ?? first;
+    if (r?.hostSlept) {
+      results.push({ ...sleptFail('targeted-on-head', r), ...sleptOf(first, again) });
+      return results;
+    }
     // REQ-GATE-78: a runner that names the files it runs, but not every proof file, filtered some out (vitest's include).
     const named = r?.code === 0 ? proof.filter((p) => namesPath(r.out, p, dir)) : [];
     const skipped = named.length ? proof.filter((p) => !named.includes(p)) : [];
@@ -1029,10 +1090,11 @@ function headSteps(ctx, dir, results, failed, resume = null) {
       ...(unseen.length ? { unseen } : {}),
       ...(skipped.length ? { skipped } : {}),
       ...(first?.code ? { output: tail(first.out) } : {}),
+      ...sleptOf(first, again), // REQ-GATE-122
     });
   }
   for (const name of results.every((r) => r.pass) ? card.acceptance : []) {
-    const r = runHead(config.acceptance[name], dir, ctx);
+    const r = runHead(config.acceptance[name], dir, ctx, { name: `acceptance:${name}` });
     results.push(headResult(`acceptance:${name}`, r));
     if (r.code !== 0) break;
   }
@@ -1056,9 +1118,15 @@ function retryLoadFlaky(ctx, results, test) {
     // output they made exists for the extra full run and for the later checks that resume in this same checkout.
     for (const [name, command] of Object.entries(config.checks)) {
       if (name === test.name) break;
-      if (runHead(command, dir, ctx).code !== 0) return null;
+      const check = runHead(command, dir, ctx, { name });
+      const row = before.find((step) => step.name === name);
+      if (check.hostSlept) return [...before.slice(0, before.indexOf(row)), sleptFail(name, check)];
+      if (check.suspendedMs) Object.assign(row, sleptOf(row, check));
+      if (check.code !== 0) return null;
     }
-    const r = shell(config.testCommand, dir, config);
+    const r = runChecked(ctx, test.name, config.testCommand, dir);
+    Object.assign(test, sleptOf(test, r));
+    if (r.hostSlept) return [...before, { ...sleptFail(test.name, r), ...sleptOf(test) }];
     if (r.code !== 0) return null;
     const { files, ...step } = test;
     const passed = { ...step, pass: true, problems: [], flakyRetry: { files } };
@@ -1114,11 +1182,18 @@ function testFailureClass(ctx, files) {
   if (!config.testFilesCommand || !files.length || files.some((p) => own.has(p))) return null;
   const command = filesCommand(config, runnableFiles(files));
   // A red base gets the REQ-GATE-18 retry, so a load-induced failure on base is not read as red.
-  const onBase = ctx.onBase((dir, { installed }) => (installed ? null : runHead(command, dir, ctx, { test: true })));
+  const onBase = ctx.onBase((dir, { installed }) =>
+    installed ? null : runHead(command, dir, ctx, { name: 'failing test files on base', test: true }),
+  );
+  if (onBase?.hostSlept) return onBase;
   if (!onBase || inconclusive(onBase)) return null;
   if (onBase.code !== 0) return 'test-red-on-base';
-  // No retry on head: a file that fails alone there may be the change's, so only a first-run pass clears it.
-  const onHead = ctx.onHead((dir, { installed }) => (installed ? null : shell(command, dir, config, {}, { test: true })));
+  // No retry on head: a file that fails alone there may be the change's, so only a first-run pass clears it. A run the
+  // machine slept through is no first run, so it is run again (REQ-GATE-122).
+  const onHead = ctx.onHead((dir, { installed }) =>
+    installed ? null : runChecked(ctx, 'failing test files on head', command, dir, {}, { test: true }),
+  );
+  if (onHead?.hostSlept) return onHead;
   return onHead?.code === 0 ? 'test-load-flaky' : null;
 }
 
@@ -1193,7 +1268,8 @@ function baseRed(ctx, dir, proof, onBase, baseline) {
       const err = writeInside(dir, p, (t) => unlinkSync(t));
       if (err) return fail('red-proof', 'unsafe-path', { detail: err });
     }
-    const without = runHead(config.testCommand, dir, ctx);
+    const without = runHead(config.testCommand, dir, ctx, { name: 'red-proof' });
+    if (without.hostSlept) return sleptFail('red-proof', without); // REQ-GATE-122: no test result, so no baseline verdict
     fixed = without.code === 0;
     flaky = Boolean(without.flaky);
     if (!fixed) outs.push(without.out);
@@ -1249,12 +1325,23 @@ function overlayProof(ctx, dir, writes, proof) {
   return result;
 }
 
-/** One overlay run of the proof files on base (REQ-GATE-3); `again` marks the second run of REQ-GATE-121. */
+/**
+ * One overlay run of the proof files on base (REQ-GATE-3); `again` marks the second run of REQ-GATE-121. A run the
+ * machine slept through is run again, and its row names the sleep (REQ-GATE-122).
+ */
 function overlayRun(ctx, dir, proof, again) {
   const { config } = ctx;
-  const r = shell(ctx.targeted ? filesCommand(config, proof) : config.testCommand, dir, config, {}, { test: true });
+  const command = ctx.targeted ? filesCommand(config, proof) : config.testCommand;
+  const r = runChecked(ctx, 'red-proof', command, dir, {}, { test: true });
+  return { ...overlayResult(ctx, r, proof, again), ...sleptOf(r) };
+}
+
+/** The red-proof row of one overlay run `r` (REQ-GATE-3). */
+function overlayResult(ctx, r, proof, again) {
+  const { config } = ctx;
   const output = tail(r.out);
   const flaky = again ? { flaky: true } : {};
+  if (r.hostSlept) return { ...sleptFail('red-proof', r), output }; // REQ-GATE-122: neither red nor green
   if (inconclusive(r)) return { ...fail('red-proof', 'inconclusive', { code: r.code, ...flaky }), output };
   if (r.code === 0) {
     // A runner that lists its test files by name never runs a new file; say so instead of "passes on base" alone. A
@@ -1292,7 +1379,8 @@ function redProof(ctx) {
     const onBase = ctx.targeted ? proof.filter((p) => fileMode(base, p, repo)) : null;
     if ((!cached || !existsSync(cached)) && onBase?.length !== 0) {
       const command = onBase ? filesCommand(config, onBase) : config.testCommand;
-      const baseline = runHead(command, dir, ctx, { test: true }); // A load-induced base failure gets one retry too (REQ-GATE-18).
+      const baseline = runHead(command, dir, ctx, { name: 'red-proof', test: true }); // A load-induced base failure gets one retry too (REQ-GATE-18).
+      if (baseline.hostSlept) return sleptFail('red-proof', baseline); // REQ-GATE-122: not a red base
       flaky = Boolean(baseline.flaky);
       if (baseline.code !== 0) return baseRed(ctx, dir, proof, onBase, baseline);
       if (cached && !onBase) {
@@ -1355,7 +1443,8 @@ function testEditProof(ctx) {
   for (const p of files) {
     const onHead = ctx.onHead((dir, { installed }) => {
       if (installed) return installFailed('test-edit-proof', installed);
-      const r = shell(filesCommand(config, runs.get(p)), dir, config, {}, { test: true });
+      const r = runChecked(ctx, 'test-edit-proof', filesCommand(config, runs.get(p)), dir, {}, { test: true });
+      if (r.hostSlept) return { ...sleptFail('test-edit-proof', r), output: tail(r.out) }; // REQ-GATE-122
       return r.code !== 0 ? locked(p, `fails ${via(p)} on head with testFilesCommand`, r.out) : null;
     });
     if (onHead) return onHead;
@@ -1378,7 +1467,8 @@ function testEditProof(ctx) {
         chmodSync(t, blob.mode === '100755' ? 0o755 : 0o644);
       });
       if (err) return fail('test-edit-proof', 'unsafe-path', { detail: err });
-      const r = shell(filesCommand(config, onBase), dir, config, {}, { test: true });
+      const r = runChecked(ctx, 'test-edit-proof', filesCommand(config, onBase), dir, {}, { test: true });
+      if (r.hostSlept) return { ...sleptFail('test-edit-proof', r), output: tail(r.out) }; // REQ-GATE-122
       if (inconclusive(r)) return { ...fail('test-edit-proof', 'inconclusive', { path: p, code: r.code }), output: tail(r.out) };
       if (r.code === 0) passesOnBase.push({ p, out: r.out });
       return null;
@@ -1387,7 +1477,9 @@ function testEditProof(ctx) {
   }
   // Outside the base callback, so the two shared checkouts are never held together.
   for (const { p, out } of passesOnBase) {
-    if (!oldTestFailsOnHead(ctx, p, runs.get(p))) return locked(p, `passes ${via(p)} on base, so the change does not need the edit`, out);
+    const old = oldTestFailsOnHead(ctx, p, runs.get(p));
+    if (old?.hostSlept) return { ...sleptFail('test-edit-proof', old), output: tail(old.out) }; // REQ-GATE-122
+    if (!old) return locked(p, `passes ${via(p)} on base, so the change does not need the edit`, out);
   }
   return { name: 'test-edit-proof', pass: true, problems: [], files };
 }
@@ -1396,7 +1488,8 @@ function testEditProof(ctx) {
  * The other proof that an edit is needed (REQ-GATE-44): for an edit that only adds lines, the base version of the test,
  * overlaid alone on head, fails with a real test failure when `run` runs (the test itself, or a helper's importers,
  * REQ-GATE-116). An edit that only widens an allowlist passes on base (the new entry is harmless there) but
- * breaks the old test once the change adds the file the allowlist must name.
+ * breaks the old test once the change adds the file the allowlist must name. A run the machine slept through twice
+ * gives neither answer: it returns that run, with `hostSlept` (REQ-GATE-122).
  */
 function oldTestFailsOnHead(ctx, p, run) {
   const { repo, base, config } = ctx;
@@ -1416,13 +1509,14 @@ function oldTestFailsOnHead(ctx, p, run) {
       chmodSync(t, blob.mode === '100755' ? 0o755 : 0o644);
     });
     if (err) return false;
-    const r = shell(filesCommand(config, run), dir, config, {}, { test: true });
+    const r = runChecked(ctx, 'test-edit-proof', filesCommand(config, run), dir, {}, { test: true });
     writeInside(dir, p, (t) => {
       if (saved) {
         writeFileSync(t, saved.data);
         chmodSync(t, saved.mode);
       } else unlinkSync(t);
     });
+    if (r.hostSlept) return r; // REQ-GATE-122: neither answer; the caller fails the stage as host-slept
     return r.code !== 0 && !inconclusive(r);
   });
 }
@@ -1487,7 +1581,8 @@ export function cardFolders(paths) {
  * gate's shared head checkout (REQ-GATE-57), base in the shared base checkout red proof uses (REQ-GATE-90); each is
  * reset before the stage, so no file another stage overlaid is left.
  */
-function runHeldOut({ repo, base, head, card, config, clock, onHead, onBase }, ref, files, limitSec = null) {
+function runHeldOut(ctx, ref, files, limitSec = null) {
+  const { repo, base, head, card, config, clock, onHead, onBase } = ctx;
   const shared = { [head]: onHead, [base]: onBase }[ref];
   const checkout = shared ?? ((fn) => withTempWorktree(repo, ref, (dir) => fn(dir, { installed: prepareCheckout(repo, dir, config) })));
   return checkout((dir, { installed }) => {
@@ -1501,7 +1596,7 @@ function runHeldOut({ repo, base, head, card, config, clock, onHead, onBase }, r
     }
     // Only the command is timed, on the awake clock: the base limit comes from it (REQ-GATE-112).
     const start = clock();
-    const r = shell(heldOutTestCommand(config, files), dir, config, {}, { test: true, limitSec });
+    const r = runChecked(ctx, 'held-out', heldOutTestCommand(config, files), dir, {}, { test: true, limitSec });
     return { ...r, ms: Math.round(clock() - start) };
   });
 }
@@ -1562,6 +1657,7 @@ function heldOut(ctx) {
   const files = listFiles(card.heldOut);
   const onHead = runHeldOut(ctx, head, files);
   if (onHead.error) return fail('held-out', onHead.error, onHead.extra);
+  if (onHead.hostSlept) return { ...sleptFail('held-out', onHead), privateOutput: tail(onHead.out) }; // REQ-GATE-122
   // A run stopped at its limit is not a failing test (REQ-GATE-75): name the limit, never `failing: []`.
   if (onHead.timedOut)
     return {
@@ -1577,6 +1673,7 @@ function heldOut(ctx) {
     const limitSec = heldOutBaseLimitSec(onHead.ms, config);
     const onBase = runHeldOut(ctx, base, files, limitSec);
     if (onBase.error) return fail('held-out', onBase.error, onBase.extra);
+    if (onBase.hostSlept) return { ...sleptFail('held-out', onBase), privateOutput: tail(onBase.out) }; // REQ-GATE-122
     if (onBase.timedOut)
       return {
         ...fail('held-out', 'held-out-hangs-on-base', {
@@ -1585,8 +1682,9 @@ function heldOut(ctx) {
         privateOutput: tail(onBase.out),
       };
     if (onBase.code === 0 || inconclusive(onBase)) return { ...fail('held-out', 'held-out-not-executed'), privateOutput: tail(onBase.out) };
+    return { name: 'held-out', pass: true, problems: [], privateOutput: tail(onHead.out), ...sleptOf(onHead, onBase) };
   }
-  return { name: 'held-out', pass: true, problems: [], privateOutput: tail(onHead.out) };
+  return { name: 'held-out', pass: true, problems: [], privateOutput: tail(onHead.out), ...sleptOf(onHead) };
 }
 
 /**
@@ -1601,7 +1699,8 @@ function mutation(ctx) {
   if (!files.length) return null;
   return ctx.onHead((dir, { installed }) => {
     if (installed) return installFailed('mutation', installed);
-    return headResult('mutation', shell(config.mutation, dir, config, { KEEL_CHANGED_FILES: files.join('\n') }), 'mutants-survived');
+    const r = runChecked(ctx, 'mutation', config.mutation, dir, { KEEL_CHANGED_FILES: files.join('\n') });
+    return headResult('mutation', r, 'mutants-survived');
   });
 }
 
@@ -1731,6 +1830,7 @@ function gateHeld({
   sleep = sleepMs,
   now = () => new Date(), // the clock a reviewer's reset time (REQ-GATE-28) and a quarantine's day (REQ-GATE-115) are read against; a test sets its own
   clock = awakeNow, // the clock stage times are read on: awake time, not wall time (REQ-GATE-69); a test sets its own
+  suspended = suspendedNow, // the ms the watchdogs counted suspended so far, read around each run (REQ-GATE-122); a test sets its own
   log = () => {},
   slotDir = null,
   sampleLoad = machineLoad(slotDir), // the REQ-GATE-109 load reading; a test sets its own
@@ -1763,6 +1863,8 @@ function gateHeld({
     reviewer,
     spendFile,
     clock,
+    suspended,
+    log,
     now,
     sampleLoad,
     receiptDir,
@@ -1842,7 +1944,15 @@ function gateHeld({
     ];
     for (const stage of stages) {
       if (failed()) break;
-      const run = () => timed(() => [stage(ctx)].flat().filter(Boolean), clock);
+      const run = () =>
+        timed(() => {
+          // A single proof row can cover several commands, including the baseline and both overlays.
+          // Keep the shared context: static checks set testEdits and head checks set targeted for later stages.
+          ctx.stageSleep = stage === candidateStages ? null : { suspendedMs: 0 };
+          const rows = [stage(ctx)].flat().filter(Boolean);
+          if (ctx.stageSleep?.suspendedMs && rows.length === 1) Object.assign(rows[0], ctx.stageSleep);
+          return rows;
+        }, clock);
       const asked = Date.now();
       const slotted = () => {
         waitMs += Date.now() - asked; // time queued for a gate slot (REQ-GATE-47)
