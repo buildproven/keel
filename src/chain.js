@@ -9,6 +9,7 @@ import { readCard } from './config.js';
 import { findDefaultBase } from './defaults.js';
 import { exec } from './git.js';
 import { stateDir } from './ledger.js';
+import { nodeBin } from './node-bin.js';
 import { runLockHeld } from './run-lock.js';
 import { builtCardFile, readBuiltCard } from './run.js';
 import { builtCardText, mergedBranches, add as shipAdd, unqueue as shipUnqueue } from './ship.js';
@@ -126,7 +127,7 @@ const KEEL_BIN = new URL('../bin/keel.js', import.meta.url).pathname;
 export const spawnRun =
   (repo) =>
   async (id, target = id) => {
-    const r = await teeRun(process.execPath, [KEEL_BIN, 'run', target, '--repo', repo], repo);
+    const r = await teeRun(nodeBin(), [KEEL_BIN, 'run', target, '--repo', repo], repo);
     try {
       return { ...r, card: readBuiltCard(repo, id) };
     } catch (e) {
@@ -144,7 +145,7 @@ function envCount(name, fallback, min) {
 }
 
 /** The real ship step: Keel's own `keel ship <repo> <branch...>` as a child process, never a `ship` on PATH (REQ-SHIP-25). */
-export const spawnShip = (repo, branches) => teeRun(process.execPath, [KEEL_BIN, 'ship', repo, ...branches], repo);
+export const spawnShip = (repo, branches) => teeRun(nodeBin(), [KEEL_BIN, 'ship', repo, ...branches], repo);
 
 /**
  * The reset time a deferral names (REQ-CHAIN-2), as ms, or null: the last `next reset <Date#toString time>` that
