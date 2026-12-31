@@ -902,12 +902,10 @@ function trainId(cwd, name) {
   const date = new Date().toISOString().slice(0, 10);
   const remote = run('git', ['ls-remote', '--heads', 'origin', `refs/heads/train/${date}-*`], { cwd }).stdout;
   const used = [...remote.matchAll(/refs\/heads\/train\/\d{4}-\d{2}-\d{2}-(\d+)/g)].map((m) => Number(m[1]));
-  const results = join(stateDir(name), 'results.jsonl');
-  if (existsSync(results))
-    for (const line of readFileSync(results, 'utf8').split('\n').filter(Boolean)) {
-      const n = /^(\d{4}-\d{2}-\d{2})-(\d+)/.exec(JSON.parse(line).train ?? '');
-      if (n && n[1] === date) used.push(Number(n[2]));
-    }
+  for (const row of resultRows(name)) {
+    const n = /^(\d{4}-\d{2}-\d{2})-(\d+)/.exec(row.train ?? '');
+    if (n && n[1] === date) used.push(Number(n[2]));
+  }
   return `${date}-${Math.max(0, ...used) + 1}`;
 }
 
@@ -1175,6 +1173,26 @@ function memberList(members) {
 /** The branch of a train row's member entry (`memberList`); older rows hold branch names only. */
 const memberBranch = (m) => (typeof m === 'string' ? m : m.branch);
 
+/** The rows `record` wrote to a repo's `results.jsonl`, oldest first; none when no train has run. */
+function resultRows(name) {
+  const file = join(stateDir(name), 'results.jsonl');
+  if (!existsSync(file)) return [];
+  return readFileSync(file, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+/**
+ * The branches of `<repo-dir>`'s merged train rows, each with the train head it merged at (REQ-CHAIN-29): one
+ * `{ branch, sha }` per member of a row with `outcome: "merged"` and a hex `sha`.
+ */
+export function mergedBranches(repoDir) {
+  return resultRows(repoInfo(repoDir).name)
+    .filter((row) => row.outcome === 'merged' && /^[0-9a-f]{7,64}$/.test(row.sha ?? '') && Array.isArray(row.members))
+    .flatMap((row) => row.members.map((m) => ({ branch: memberBranch(m), sha: row.sha })));
+}
+
 function record(ctx, result) {
   appendFileSync(
     join(stateDir(ctx.name), 'results.jsonl'),
@@ -1373,9 +1391,7 @@ function status(repoDir) {
         `  current: train ${current.train} (${current.step}) ${current.members.join(', ')}${current.pr ? ` ${current.pr}` : ''}${alive(current.pid) ? '' : ' [stale: pid gone]'}\n`,
       );
     else if (pid) process.stdout.write(`  lock: pid ${pid}${alive(pid) ? '' : ' [stale]'}\n`);
-    const file = join(stateDir(name), 'results.jsonl');
-    const rows = existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean).slice(-5) : [];
-    for (const row of rows.map((l) => JSON.parse(l)))
+    for (const row of resultRows(name).slice(-5))
       process.stdout.write(
         `  ${row.at} train ${row.train} ${row.outcome}${row.pr ? ` ${row.pr}` : ''}${row.culprit ? ` culprit ${row.culprit} (${row.stage})` : ''}${row.members ? ` [${row.members.map(memberBranch).join(', ')}]` : ''}${row.skipped?.length ? ` skipped ${row.skipped.map((s) => s.branch).join(', ')}` : ''}\n`,
       );

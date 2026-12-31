@@ -11,7 +11,7 @@ import { exec } from './git.js';
 import { stateDir } from './ledger.js';
 import { runLockHeld } from './run-lock.js';
 import { builtCardFile, readBuiltCard } from './run.js';
-import { builtCardText, add as shipAdd, unqueue as shipUnqueue } from './ship.js';
+import { builtCardText, mergedBranches, add as shipAdd, unqueue as shipUnqueue } from './ship.js';
 import { UsageError } from './usage.js';
 
 const MIN = 60_000;
@@ -335,13 +335,17 @@ async function buildCard({ repo, id, target, runCard, memory, killLine, sleep, n
 }
 
 /**
- * The queued card IDs whose `keel/<id>` head is already in origin's default branch as last fetched (REQ-CHAIN-8). A
- * repo with no such base, or a card with no local branch, gives none: `ship` reports those itself.
+ * The queued card IDs whose `keel/<id>` head is already in origin's default branch as last fetched (REQ-CHAIN-8), or in
+ * the head of a train that ship's results record as merged with that branch (REQ-CHAIN-29: ship squash-merges, so a
+ * merged head is never in the base). A repo with no such base, or a card with no local branch, gives none: `ship`
+ * reports those itself. A row whose train head is not in this repository does not drop the card.
  */
 function alreadyMerged(repo, ids) {
   const base = findDefaultBase(repo);
   if (!base) return [];
-  return ids.filter((id) => exec('git', ['merge-base', '--is-ancestor', `refs/heads/keel/${id}`, base], repo).status === 0);
+  const contains = (sha, id) => exec('git', ['merge-base', '--is-ancestor', `refs/heads/keel/${id}`, sha], repo).status === 0;
+  const trains = mergedBranches(repo);
+  return ids.filter((id) => contains(base, id) || trains.some((t) => t.branch === `keel/${id}` && contains(t.sha, id)));
 }
 
 /** The branches a `ship` run merged (REQ-CHAIN-8): each `ship: MERGED <branch>, <branch> via <PR>` line it printed. */
@@ -436,7 +440,7 @@ function saveState(file, state) {
 }
 
 /**
- * `keel chain` (REQ-CHAIN-1..8, REQ-CHAIN-20..28): build each card in order, queue each built branch with its card, run `keel ship` for the branches built since the last ship at each
+ * `keel chain` (REQ-CHAIN-1..8, REQ-CHAIN-20..29): build each card in order, queue each built branch with its card, run `keel ship` for the branches built since the last ship at each
  * `--ship` step and at the end, and keep the progress in `stateFile` after every step. Resolves `{ exitCode, state }`:
  * 0 when every card was built and every ship passed, 1 when a card failed or a ship failed, 3 when quota, memory, or the
  * network stopped the chain (the next `keel chain` of the same list resumes it).
