@@ -293,8 +293,9 @@ export function mergeHeldOut(sources, dest) {
 
 /**
  * One card for the train (REQ-SHIP-4): the most demanding kind, the largest size, the union of paths (unscoped when any
- * member is unscoped), allowEdits, approvedEdits (REQ-SHIP-32) and acceptance, `testScope: full` when any member has it
- * (REQ-CFG-3), and every member's held-out tests merged into one directory.
+ * member is unscoped), allowEdits, approvedEdits (REQ-SHIP-32) and acceptance, `testScope: full` when the train has two
+ * or more members (REQ-SHIP-41: each was gated on its own affected tests only) or any member has it (REQ-CFG-3), and every
+ * member's held-out tests merged into one directory.
  */
 export function combinedCard(id, members, heldOutDir, heldOutRequired) {
   const cards = members.map((m) => m.card);
@@ -325,7 +326,7 @@ export function combinedCard(id, members, heldOutDir, heldOutRequired) {
     ...(approvedEdits.length ? [`approvedEdits: ${approvedEdits.join(', ')}`] : []),
     ...(acceptance.length ? [`acceptance: ${acceptance.join(', ')}`] : []),
     ...(held.length ? [`heldOut: ${heldOutDir}`] : []),
-    ...(cards.some((c) => c.testScope === 'full') ? ['testScope: full'] : []),
+    ...(cards.length > 1 || cards.some((c) => c.testScope === 'full') ? ['testScope: full'] : []),
   ];
   // Member text without its header lines or keel blocks: the train's header is the only scope (a block left in the text
   // would give keel a field twice, REQ-SHIP-21), and held-out paths stay out of the text.
@@ -734,6 +735,7 @@ function pushTrain(ctx, wt, id, branch) {
 /**
  * One `keel gate` on the train tip with the combined card; the failing stage comes from keel's `keel: FAIL <stage>` lines
  * (REQ-SHIP-14). `timeout`: that line names the rule `command-timeout`, so the stage ran out of time (REQ-SHIP-38).
+ * `slept`: it names the rule `host-slept`, so the machine slept through the stage's run and its rerun (REQ-SHIP-43).
  */
 function gate(ctx, wt, members, id, status) {
   const dir = mkdtempSync(join(ctx.scratch, 'card-'));
@@ -748,7 +750,8 @@ function gate(ctx, wt, members, id, status) {
   rmSync(dir, { recursive: true, force: true }); // the exact mkdtemp directory made for this card
   const line = /^(?:keel: )?FAIL (\S+)(.*)$/m.exec(out);
   const stage = line?.[1] ?? (r.status === 0 ? null : `exit ${r.status}`);
-  return { pass: r.status === 0, stage, timeout: r.status !== 0 && /"rule":"command-timeout"/.test(line?.[2] ?? '') };
+  const rule = (name) => r.status !== 0 && new RegExp(`"rule"\\s*:\\s*"${name}"`).test(line?.[2] ?? '');
+  return { pass: r.status === 0, stage, timeout: rule('command-timeout'), slept: rule('host-slept') };
 }
 
 /** A train of the first `members` on a fresh worktree; returns the gate result (a sub-train of a train that merged cleanly). */
@@ -776,6 +779,7 @@ function bisect(ctx, members, id, stage) {
     const mid = Math.floor((lo + hi) / 2);
     const part = members.slice(0, mid);
     const r = gatePrefix(ctx, part, `${id}-bisect-${++step}`);
+    if (r.slept) return r;
     log(`bisect ${id}: ${part.map((m) => m.branch).join(', ')} ${r.pass ? 'PASS' : `FAIL at stage ${r.stage}`}`);
     if (r.pass) lo = mid;
     else {
@@ -789,6 +793,7 @@ function bisect(ctx, members, id, stage) {
   // reviewer out) is the likely cause and nobody is blamed. A lone member has nothing to compare with and is blamed.
   for (const m of members.slice(1)) {
     const r = gatePrefix(ctx, [m], `${id}-bisect-${++step}`);
+    if (r.slept) return r;
     log(`bisect ${id}: ${m.branch} alone ${r.pass ? 'PASS' : `FAIL at stage ${r.stage}`}`);
     if (r.pass) return { culprit: members[0], stage: culpritStage };
   }
@@ -1129,17 +1134,23 @@ function ship(repoDir, named) {
         pushTrain(ctx, wt, id, branch);
         let g = gate(ctx, wt, merged, id, true);
         // REQ-SHIP-38: a stage that ran out of time is not a test failure, so it blames no branch; gate the same train once more.
-        if (g.timeout) {
+        if (g.timeout && !g.slept) {
           log(`gate ${id}: stage ${g.stage} ran out of time (command-timeout), not a test failure; gating the train again`);
           g = gate(ctx, wt, merged, id, true);
-          if (g.timeout) {
-            git(wt, 'push', '-q', 'origin', '--delete', branch); // only the train branch this run pushed
-            const why = `train ${id}: stage ${g.stage} ran out of time twice (command-timeout): the machine is likely loaded (run keel doctor); nobody is blamed and every member stays queued`;
-            log(`gate ${why}`);
-            report.blocked = why;
-            record(ctx, { train: id, outcome: 'blocked', members: memberList(merged), stage: g.stage, skipped: conflicts });
-            break;
-          }
+        }
+        // REQ-SHIP-38, REQ-SHIP-43: no test result, so no bisect and no blame. A host-slept stage already ran twice in
+        // the gate (REQ-GATE-122), so it is not gated again.
+        const blocked = g.slept
+          ? `train ${id}: the machine slept through two runs of stage ${g.stage} (host-slept): keep it awake while a train gates; nobody is blamed and every member stays queued`
+          : g.timeout
+            ? `train ${id}: stage ${g.stage} ran out of time twice (command-timeout): the machine is likely loaded (run keel doctor); nobody is blamed and every member stays queued`
+            : null;
+        if (blocked) {
+          git(wt, 'push', '-q', 'origin', '--delete', branch); // only the train branch this run pushed
+          log(`gate ${blocked}`);
+          report.blocked = blocked;
+          record(ctx, { train: id, outcome: 'blocked', members: memberList(merged), stage: g.stage, skipped: conflicts });
+          break;
         }
         if (g.pass) {
           let done;
@@ -1171,9 +1182,11 @@ function ship(repoDir, named) {
         }
         log(`gate ${id}: FAIL at stage ${g.stage}; bisecting`);
         writeState(ctx, { train: id, branch, members: merged.map((m) => m.branch), step: 'bisect' });
-        const { culprit, stage } = bisect(ctx, merged, id, g.stage);
+        const { culprit, stage, slept } = bisect(ctx, merged, id, g.stage);
         if (!culprit) {
-          const why = `every member fails alone at stage ${stage}: the base or the environment likely fails (run keel doctor); nobody is blamed`;
+          const why = slept
+            ? `host-slept at stage ${stage} during bisect; nobody is blamed and every member stays queued`
+            : `every member fails alone at stage ${stage}: the base or the environment likely fails (run keel doctor); nobody is blamed`;
           log(`gate ${id}: ${why}`);
           report.blocked = why;
           record(ctx, { train: id, outcome: 'blocked', members: memberList(merged), stage, skipped: conflicts });

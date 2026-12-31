@@ -41,6 +41,9 @@ let suspendedTotal = 0;
  */
 export const awakeNow = () => performance.now() - suspendedTotal;
 
+/** The ms every watchdog of this process counted as suspended so far (REQ-GATE-69); the gate reads it around a run (REQ-GATE-122). */
+export const suspendedNow = () => suspendedTotal;
+
 /** `spawnSync(cmd, args, options)` with `timeoutMs` of awake time instead of `options.timeout`. */
 export function spawnAwake(cmd, args, options, timeoutMs) {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error(`awake timeout must be a positive number, not ${timeoutMs}`);
