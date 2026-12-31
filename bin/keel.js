@@ -28,7 +28,7 @@ import { audit } from '../src/audit.js';
 import { bench, benchCardsFile, benchOptions, readBenchCards } from '../src/bench.js';
 import { chain, chainSteps, memoryLine, spawnRun, spawnShip } from '../src/chain.js';
 import { keelTest } from '../src/keel-test.js';
-import { nightly } from '../src/nightly.js';
+import { nightly, nightlyFile } from '../src/nightly.js';
 import { authorFamily, fallbackReviewers, family, label, reviewerFor, windowFallback } from '../src/review.js';
 import { readPlan, savePlan } from '../src/plan.js';
 import { spendFile, windowLine, windowLines, windowUse } from '../src/window.js';
@@ -45,7 +45,7 @@ import { shipCli } from '../src/ship.js';
 import { sizeWarning, stackWarnings } from '../src/stack.js';
 import { UsageError } from '../src/usage.js';
 import { RECUR_DAYS, formatPreventions, formatRecurring, preventions, readReceipts, readTrains, recurring } from '../src/recur.js';
-import { formatValue, inWindow, value } from '../src/value.js';
+import { SCOPE_DAYS, formatScope, formatValue, inWindow, scopeReport, value } from '../src/value.js';
 
 const USAGE = `keel — quality gate that picks the model
 
@@ -104,11 +104,14 @@ const USAGE = `keel — quality gate that picks the model
   keel doctor [--repo <dir>] [--base <ref>] [--headless]     run the configured checks on a clean checkout of base; find red ones before a card does;
                                                                --headless also starts one claude -p as a worker does and fails
                                                                when it skips CLAUDE.md (bare mode) or cannot sign in
-  keel report [--escaped] [--dora] [--value [--days N]] [--recur [--json]]
+  keel report [--escaped] [--dora] [--value [--days N]] [--scope [--days N]] [--recur [--json]]
                                                                ledger summary; --escaped lists fix: commits on files of merged
                                                                Keel changes; --dora prints DORA metrics per repo (30 days);
                                                                --value: finished cards, human touch rate, cost, later fixes,
-                                                               all over the last N days (default 30); --recur: failure
+                                                               all over the last N days (default 30); --scope: per repo,
+                                                               gates by test scope mode with the median test time, red
+                                                               and flaky nights, and the scoped gates that skipped a red
+                                                               file (last N days, default 14); --recur: failure
                                                                classes that recur across gates in the last 14 days, to
                                                                prevent at their source, then Preventions: whether each
                                                                prevention card's class fell in the 14 days after its
@@ -154,6 +157,7 @@ try {
       dora: { type: 'boolean' },
       recur: { type: 'boolean' },
       value: { type: 'boolean' },
+      scope: { type: 'boolean' },
       days: { type: 'string' },
       project: { type: 'string' },
       limit: { type: 'string' },
@@ -238,8 +242,8 @@ if (shipArgs) {
     // REQ-BENCH-5: the bench options belong to bench only.
     for (const o of ['k', 'tier', 'only', 'dry-run'])
       if (values[o] !== undefined && command !== 'bench') throw new UsageError(`--${o} is an option of bench only`);
-    if (values.days !== undefined && !(command === 'report' && values.value))
-      throw new UsageError('--days is an option of report --value only');
+    if (values.days !== undefined && !(command === 'report' && (values.value || values.scope)))
+      throw new UsageError('--days is an option of report --value or --scope only');
     const waitReviewHours = values['wait-review'] === undefined ? 0 : Number(values['wait-review']);
     if (!(waitReviewHours >= 0) || (values['wait-review'] !== undefined && !(waitReviewHours > 0)))
       throw new UsageError('--wait-review must be a positive number of hours');
@@ -505,8 +509,8 @@ if (shipArgs) {
       }
     } else if (command === 'report') {
       if (values.json && !values.recur) throw new UsageError('report --json needs --recur');
-      if (values.json && (values.escaped || values.dora || values.value))
-        throw new UsageError('report --json prints only the --recur lists: leave out --escaped, --dora and --value');
+      if (values.json && (values.escaped || values.dora || values.value || values.scope))
+        throw new UsageError('report --json prints only the --recur lists: leave out --escaped, --dora, --value and --scope');
       const notice = ledgerNotice(); // REQ-REPORT-1..3: before any view, so a stale ledger is never read as current
       // REQ-REPORT-12: with --json, stdout is one JSON object, so the notice goes to stderr.
       if (notice) (values.json ? process.stderr : process.stdout).write(`keel: ${notice}\n`);
@@ -534,6 +538,13 @@ if (shipArgs) {
         if (values.escaped) process.stdout.write(`${formatEscaped(escapedDefects(readLedger()))}\n`);
         if (values.dora) process.stdout.write(`${formatDora(dora(readLedger()))}\n`);
         if (values.value) process.stdout.write(`${formatValue(value(readLedger(), { windowDays, now }))}\n`);
+        if (values.scope) {
+          // REQ-REPORT-13: its own window, --days N or 14, over gate-times.jsonl and nightly.jsonl.
+          const days = values.days === undefined ? SCOPE_DAYS : Number(values.days);
+          const gateRows = readJsonl(join(stateDir(), 'gate-times.jsonl'));
+          const list = scopeReport({ gateRows, nightRows: readJsonl(nightlyFile()), days, now });
+          process.stdout.write(`${formatScope(list, days, now)}\n`);
+        }
         if (values.recur) {
           const { recur, kept } = recurLists();
           process.stdout.write(`${formatRecurring(recur, RECUR_DAYS)}\n${formatPreventions(kept)}\n`);
