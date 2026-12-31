@@ -833,6 +833,7 @@ function pushTrain(ctx, wt, id, branch) {
  * One `keel gate` on the train tip with the combined card; the failing stage comes from keel's `keel: FAIL <stage>` lines
  * (REQ-SHIP-14). `timeout`: that line names the rule `command-timeout`, so the stage ran out of time (REQ-SHIP-38).
  * `slept`: it names the rule `host-slept`, so the machine slept through the stage's run and its rerun (REQ-SHIP-43).
+ * `replaced`: it names the rule `node-replaced`, so the gate's node was deleted while the stage ran (REQ-SHIP-45).
  */
 async function gate(ctx, wt, members, id, status) {
   const dir = mkdtempSync(join(ctx.scratch, 'card-'));
@@ -852,7 +853,7 @@ async function gate(ctx, wt, members, id, status) {
   const line = /^(?:keel: )?FAIL (\S+)(.*)$/m.exec(out);
   const stage = line?.[1] ?? (r.status === 0 ? null : `exit ${r.status}`);
   const rule = (name) => r.status !== 0 && new RegExp(`"rule"\\s*:\\s*"${name}"`).test(line?.[2] ?? '');
-  return { pass: r.status === 0, stage, timeout: rule('command-timeout'), slept: rule('host-slept') };
+  return { pass: r.status === 0, stage, timeout: rule('command-timeout'), slept: rule('host-slept'), replaced: rule('node-replaced') };
 }
 
 /** A train of the first `members` on a fresh worktree; returns the gate result (a sub-train of a train that merged cleanly). */
@@ -880,7 +881,7 @@ async function bisect(ctx, members, id, stage) {
     const mid = Math.floor((lo + hi) / 2);
     const part = members.slice(0, mid);
     const r = await gatePrefix(ctx, part, `${id}-bisect-${++step}`);
-    if (r.slept) return r;
+    if (r.slept || r.replaced) return r; // REQ-SHIP-43, REQ-SHIP-45
     log(`bisect ${id}: ${part.map((m) => m.branch).join(', ')} ${r.pass ? 'PASS' : `FAIL at stage ${r.stage}`}`);
     if (r.pass) lo = mid;
     else {
@@ -894,7 +895,7 @@ async function bisect(ctx, members, id, stage) {
   // reviewer out) is the likely cause and nobody is blamed. A lone member has nothing to compare with and is blamed.
   for (const m of members.slice(1)) {
     const r = await gatePrefix(ctx, [m], `${id}-bisect-${++step}`);
-    if (r.slept) return r;
+    if (r.slept || r.replaced) return r; // REQ-SHIP-43, REQ-SHIP-45
     log(`bisect ${id}: ${m.branch} alone ${r.pass ? 'PASS' : `FAIL at stage ${r.stage}`}`);
     if (r.pass) return { culprit: members[0], stage: culpritStage };
   }
@@ -1272,17 +1273,19 @@ async function ship(repoDir, named, { redMainOk = false } = {}) {
         pushTrain(ctx, wt, id, branch);
         let g = await gate(ctx, wt, merged, id, true);
         // REQ-SHIP-38: a stage that ran out of time is not a test failure, so it blames no branch; gate the same train once more.
-        if (g.timeout && !g.slept) {
+        if (g.timeout && !g.slept && !g.replaced) {
           log(`gate ${id}: stage ${g.stage} ran out of time (command-timeout), not a test failure; gating the train again`);
           g = await gate(ctx, wt, merged, id, true);
         }
-        // REQ-SHIP-38, REQ-SHIP-43: no test result, so no bisect and no blame. A host-slept stage already ran twice in
-        // the gate (REQ-GATE-122), so it is not gated again.
-        const blocked = g.slept
-          ? `train ${id}: the machine slept through two runs of stage ${g.stage} (host-slept): keep it awake while a train gates; nobody is blamed and every member stays queued`
-          : g.timeout
-            ? `train ${id}: stage ${g.stage} ran out of time twice (command-timeout): the machine is likely loaded (run keel doctor); nobody is blamed and every member stays queued`
-            : null;
+        // REQ-SHIP-38, REQ-SHIP-43, REQ-SHIP-45: no test result, so no bisect and no blame. A host-slept stage already ran
+        // twice in the gate (REQ-GATE-122), so it is not gated again; nor is a node-replaced one (REQ-GATE-123).
+        const blocked = g.replaced
+          ? `train ${id}: node was replaced while stage ${g.stage} ran (node-replaced): ship again; nobody is blamed and every member stays queued`
+          : g.slept
+            ? `train ${id}: the machine slept through two runs of stage ${g.stage} (host-slept): keep it awake while a train gates; nobody is blamed and every member stays queued`
+            : g.timeout
+              ? `train ${id}: stage ${g.stage} ran out of time twice (command-timeout): the machine is likely loaded (run keel doctor); nobody is blamed and every member stays queued`
+              : null;
         if (blocked) {
           git(wt, 'push', '-q', 'origin', '--delete', branch); // only the train branch this run pushed
           log(`gate ${blocked}`);
@@ -1321,11 +1324,13 @@ async function ship(repoDir, named, { redMainOk = false } = {}) {
         }
         log(`gate ${id}: FAIL at stage ${g.stage}; bisecting`);
         writeState(ctx, { train: id, branch, members: merged.map((m) => m.branch), step: 'bisect' });
-        const { culprit, stage, slept } = await bisect(ctx, merged, id, g.stage);
+        const { culprit, stage, slept, replaced } = await bisect(ctx, merged, id, g.stage);
         if (!culprit) {
-          const why = slept
-            ? `host-slept at stage ${stage} during bisect; nobody is blamed and every member stays queued`
-            : `every member fails alone at stage ${stage}: the base or the environment likely fails (run keel doctor); nobody is blamed`;
+          const why = replaced
+            ? `node-replaced at stage ${stage} during bisect: ship again; nobody is blamed and every member stays queued` // REQ-SHIP-45
+            : slept
+              ? `host-slept at stage ${stage} during bisect; nobody is blamed and every member stays queued`
+              : `every member fails alone at stage ${stage}: the base or the environment likely fails (run keel doctor); nobody is blamed`;
           log(`gate ${id}: ${why}`);
           report.blocked = why;
           record(ctx, { train: id, outcome: 'blocked', members: memberList(merged), stage, skipped: conflicts });
