@@ -834,7 +834,7 @@ function changedPathsEnv(scope, changed) {
 /** The suspended time in a failed run that makes it no evidence (REQ-GATE-122). */
 const SLEPT_MS = 60000;
 /** A suspended time for a person: seconds under 2 min, else minutes (REQ-GATE-122). */
-const sleptTime = (ms) => (ms < 120000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60000)} min`);
+export const sleptTime = (ms) => (ms < 120000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60000)} min`);
 
 /**
  * Run a configured command for stage `name` (REQ-GATE-122). A run that fails with SLEPT_MS or more suspended in it (the
@@ -842,8 +842,9 @@ const sleptTime = (ms) => (ms < 120000 ? `${Math.round(ms / 1000)} s` : `${Math.
  * logged and run once more, and only the second result counts, with `suspendedMs` (both runs' suspended time). When the
  * second run fails with SLEPT_MS or more suspended too, the result has `hostSlept`, which no stage reads as a test result.
  * `suite` marks a run of `testCommand` or `testFilesCommand`: only it gets KEEL_CHANGED_PATHS (REQ-GATE-98, REQ-GATE-108).
+ * `keel nightly` runs its suite through it too (REQ-SUITE-4), with a ctx of `config`, `log`, and `suspended` only.
  */
-function runChecked(ctx, name, command, dir, extraEnv = {}, { suite = false, ...opts } = {}) {
+export function runChecked(ctx, name, command, dir, extraEnv = {}, { suite = false, ...opts } = {}) {
   const env = suite ? { ...extraEnv, ...ctx.changedPaths?.env } : extraEnv;
   const once = () => {
     const before = ctx.suspended();
@@ -1045,7 +1046,7 @@ function candidateStages(ctx) {
  */
 function headSteps(ctx, dir, results, failed, resume = null) {
   const { head, card, config } = ctx;
-  const failing = (out) => testFilesAt(ctx, head).filter((p) => failsIn(out, p, dir));
+  const failing = (out) => failingTestFiles(out, testFilesAt(ctx, head), dir);
   /**
    * The test step's result; on failure it names the test files the output shows failing (REQ-GATE-77), and on a pass
    * only on the retry, the files its first run showed failing (REQ-RUN-102).
@@ -1192,7 +1193,7 @@ export const lastLines = (s, n) => s.trimEnd().split('\n').slice(-n).join('\n');
 const flakyNamed = (files, out) => (files.length ? { flakyFiles: files, flakyTail: lastLines(out, 40) } : {});
 
 /** The test files (`testGlobs`) at `ref`. */
-const testFilesAt = ({ repo, config }, ref) =>
+export const testFilesAt = ({ repo, config }, ref) =>
   git(['ls-tree', '-r', '-z', '--name-only', ref], repo)
     .split('\0')
     .filter((p) => p && matchesAny(p, config.testGlobs));
@@ -1254,6 +1255,12 @@ const FAILURE_MARK = /\b(?:FAIL(?:ED)?|failed|Error|not ok)\b|[✗✕×✖]/;
 const CONSOLE_BLOCK = /^(?:stdout|stderr) \| \S/;
 // A failure mark that outweighs a whole-file pass line (REQ-GATE-102).
 const FILE_FAIL_MARK = /\bFAIL\b|×/;
+/**
+ * The test files of `files` that runner output `out` shows failing in checkout `dir` (REQ-GATE-77, REQ-SUITE-1): the one
+ * rule that names a head test failure, shared by the gate's test step and `keel nightly`.
+ */
+export const failingTestFiles = (out, files, dir) => files.filter((p) => failsIn(out, p, dir));
+
 /**
  * Whether runner output shows `path` failing (REQ-GATE-52): a line names it with a failure mark or a location. A line
  * that only names it (a runner listing each file it runs, `✓ test/x.test.js`) does not count, nor a mark in the path itself,
