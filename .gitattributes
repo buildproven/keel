@@ -1,0 +1,2 @@
+# Two branches that each add a requirement line at the same place both keep it (REQ-TRACE-8).
+docs/DESIGN.md merge=union
