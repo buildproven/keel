@@ -24,7 +24,7 @@ import {
   staticStage,
 } from './gate.js';
 import { leftoversMessage } from './autoclean.js';
-import { onlyKeelWork, removeParkedWorktree } from './clean.js';
+import { isCarryMerge, onlyKeelWork, removeParkedWorktree } from './clean.js';
 import { mergeReadiness } from './doctor.js';
 import { recordSelfMerge } from './merge.js';
 import { GATE_CONTEXT, postGateStatus } from './status.js';
@@ -1427,12 +1427,16 @@ const FREED_STOPS = new Set(['auth', 'quota']);
 
 /**
  * Whether the card's worktree holds no work (REQ-RUN-51): its HEAD is its own `keel/<card id>` branch, it has no
- * uncommitted change and no untracked file, and the branch has no commit that `baseSha` lacks.
+ * uncommitted change and no untracked file, and the branch has no commit that `baseSha` lacks, other than the carry
+ * merge it started from (REQ-RUN-103): a kept `-prev-` branch still holds the earlier build, so the next run carries it again.
  */
 function holdsNoWork({ repo, wt, branch, baseSha }) {
   if (!existsSync(wt) || !onBranch(wt, branch) || isDirty(wt)) return false;
   const tip = exec('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], repo).stdout.trim();
-  return tip !== '' && exec('git', ['merge-base', '--is-ancestor', tip, baseSha], repo).status === 0;
+  if (tip === '') return false;
+  if (exec('git', ['merge-base', '--is-ancestor', tip, baseSha], repo).status === 0) return true;
+  const parents = git(['rev-list', '--parents', '-n', '1', tip], repo).trim().split(' ').slice(1);
+  return parents[0] === baseSha && isCarryMerge(repo, branch.slice('keel/'.length), { hash: tip, parents });
 }
 
 /**
@@ -1458,6 +1462,53 @@ function keepEarlierBranch({ repo, branch, log }) {
   if (keptTip === tip) git(['branch', '-D', branch], repo);
   else git(['branch', '-m', branch, kept], repo);
   log(`kept earlier branch ${branch} as ${kept}`);
+}
+
+/**
+ * The commit a new `branch` starts from (REQ-RUN-103). When `origin/<branch>` holds an earlier build that a kept
+ * `<branch>-prev-<sha>` branch contains (REQ-RUN-90, also one kept by an earlier run whose own branch a retry then freed,
+ * REQ-RUN-48), it is a merge with the `ours` strategy of that pushed head into `baseSha` (the base's tree, parents base
+ * then the pushed head), so a plain push of the new build is a fast-forward and its diff against the base holds only the
+ * new work. Made with `commit-tree`, so no hook runs and no worktree is touched. A pushed head no kept branch contains is
+ * work from elsewhere, and one already in the base needs no carry: the run starts from `baseSha`, and ship still reports
+ * a difference.
+ */
+function carryPushed({ repo, branch, baseSha, card, log }) {
+  const pushed = exec('git', ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}^{commit}`], repo).stdout.trim();
+  if (!pushed || ancestor(repo, pushed, baseSha)) return baseSha;
+  const kept = git(['for-each-ref', '--contains', pushed, '--format=%(refname)', `refs/heads/${branch}-prev-*`], repo);
+  if (!kept.trim()) {
+    log(`origin/${branch} holds commits no kept ${branch}-prev-* branch has; not carried`);
+    return baseSha;
+  }
+  const short = git(['rev-parse', '--short', pushed], repo).trim();
+  const message = `chore(${card.id}): carry the pushed earlier build ${short}`;
+  const carry = git(['commit-tree', `${baseSha}^{tree}`, '-p', baseSha, '-p', pushed, '-m', message], repo).trim();
+  log(`carried origin/${branch} ${short} into the new ${branch}, files of the base unchanged`);
+  return carry;
+}
+
+/**
+ * The branch's commits over the base, one line each, for the builder prompt. A carry merge and the earlier build it holds
+ * are left out (REQ-RUN-103): that work is not on the base, so the builder must not build on it.
+ */
+function branchCommits(wt, baseSha, id) {
+  const carried = git(['log', '--merges', '--format=%H %P', `${baseSha}..HEAD`], wt)
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => {
+      const [hash, ...parents] = line.split(' ');
+      return { hash, parents };
+    })
+    .filter((c) => isCarryMerge(wt, id, c));
+  return git(['log', '--oneline', `${baseSha}..HEAD`, ...carried.map((c) => `^${c.hash}`)], wt).trim();
+}
+
+/** Whether commit `a` is in the history of `b`; any other git error is raised. */
+function ancestor(repo, a, b) {
+  const r = exec('git', ['merge-base', '--is-ancestor', a, b], repo);
+  if (r.status === 0 || r.status === 1) return r.status === 0;
+  throw new Error(`git merge-base --is-ancestor ${a} ${b} failed: ${(r.stderr ?? r.error?.message ?? '').trim()}`);
 }
 
 function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, merge, reserved, log }) {
@@ -1527,7 +1578,8 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
     }
     if (existsSync(wt)) throw new Error(`worktree exists: ${wt} — inspect it, then: git worktree remove --force ${wt}`);
     keepEarlierBranch({ repo, branch, log });
-    git(['worktree', 'add', '--quiet', '-b', branch, wt, baseSha], repo);
+    const start = carryPushed({ repo, branch, baseSha, card, log });
+    git(['worktree', 'add', '--quiet', '-b', branch, wt, start], repo);
   }
   excludeShared(repo, linkedDirs(config));
   linkShared(repo, wt, linkedDirs(config));
@@ -1600,7 +1652,7 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
       const resume = session && sameCli(session.tier, t) ? session.id : null;
       const prompt = resume
         ? resumePrompt(text)
-        : buildPrompt(card, config, text, git(['log', '--oneline', `${baseSha}..HEAD`], wt).trim(), text ? carriedChanges(wt) : '');
+        : buildPrompt(card, config, text, branchCommits(wt, baseSha, card.id), text ? carriedChanges(wt) : '');
       const r = runWorker(t, prompt, wt, config, resume);
       if (resume) row.continued = true;
       session = r.session ? { tier: t, id: r.session } : null;
