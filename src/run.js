@@ -1089,13 +1089,21 @@ export function skipReserved(tiers, tier, floor, reserved, log = () => {}) {
 /**
  * The first tier of a run under reserved providers: the start tier or the next usable one above it (REQ-PLAN-3), else
  * the nearest usable tier below it, never below the card's rule tier (REQ-PLAN-6). A learned start (REQ-RUN-21) is a
- * cost choice, not a floor, so a usable stronger-than-needed tier beats deferring the card.
+ * cost choice, not a floor, so a usable stronger-than-needed tier beats deferring the card. A `lastResort` tier
+ * (provider or family, as REQ-RUN-52 matches it) is no start tier unless the card's rule tier is one (REQ-PLAN-10): it
+ * is reached only by escalation after a failed attempt.
  */
-export function startReserved(tiers, tier, ruleTier, reserved, log = () => {}) {
-  const up = skipReserved(tiers, tier, tier, reserved, log);
+export function startReserved(tiers, tier, ruleTier, reserved, log = () => {}, lastResort = []) {
+  const isLast = (t) => lastResort.includes(tiers[t].family ?? tiers[t].provider);
+  const last = isLast(ruleTier) ? () => false : isLast;
+  let up = skipReserved(tiers, tier, tier, reserved, log);
+  while (up !== null && last(up)) {
+    log(`tier ${up} skipped: ${tiers[up].family ?? tiers[up].provider} is a last resort, not used to start a card`);
+    up = skipReserved(tiers, up + 1 < tiers.length ? up + 1 : null, tier, reserved, log);
+  }
   if (up !== null) return up;
   for (let t = tier - 1; t >= ruleTier; t--) {
-    if (reserved.has(tiers[t].provider)) continue;
+    if (reserved.has(tiers[t].provider) || last(t)) continue;
     log(`start tier ${t}: tiers ${t + 1}..${tiers.length - 1} are on a provider over its plan window`);
     return t;
   }
@@ -1480,6 +1488,31 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
       return { pass: false, stopped: 'quota', branch, worktree: null, failure: `${blocked} is on a provider over its plan window: ${why}` };
     }
   }
+  const ruleTier = startTier(card, config);
+  const learned = learnedStart(readLedger(), resolve(repo), ruleTier, config);
+  if (learned.note) log(`start tier ${learned.tier} (${learned.note})`);
+  let tier = kept ? kept.row.tier : learned.tier;
+  let floor = Math.min(tier, learned.tier);
+  if (!kept) {
+    // Also before a worktree or the held-out author: a card with no start tier spends nothing (REQ-PLAN-3, REQ-PLAN-10).
+    const usable = startReserved(config.tiers, tier, ruleTier, reserved, log, config.lastResort);
+    if (usable === null) {
+      const why = [...reserved].map(([p, w]) => `${p} ${w}`).join('; ');
+      // A tier at or above the rule tier is free, so only the last-resort rule held it back (REQ-PLAN-10).
+      const lastOnly = config.tiers.some((t, i) => i >= ruleTier && !reserved.has(t.provider));
+      return {
+        pass: false,
+        stopped: 'quota',
+        branch,
+        worktree: null,
+        failure: lastOnly
+          ? `every tier off the last-resort providers is over its plan window: ${why}; the last-resort provider (${config.lastResort.join(', ')}) is not used to start a card`
+          : `every usable tier's provider is over its plan window: ${why}`,
+      };
+    }
+    tier = usable;
+    floor = Math.min(floor, usable);
+  }
   if (kept) log(`gating the kept head ${kept.row.head} again; it waited for review (tier ${kept.row.tier})`);
   else {
     // A stopped run's kept worktree must not stop a safe retry of the same card (REQ-RUN-48).
@@ -1518,29 +1551,7 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
     }
     card = { ...card, heldOut: heldDir }; // The card text, and so the builder prompt, never carries this path (REQ-GATE-10).
   }
-  const ruleTier = startTier(card, config);
-  const learned = learnedStart(readLedger(), resolve(repo), ruleTier, config);
-  if (learned.note) log(`start tier ${learned.tier} (${learned.note})`);
-  let tier = kept ? kept.row.tier : learned.tier;
-  let floor = Math.min(tier, learned.tier);
-  if (!kept) {
-    const usable = startReserved(config.tiers, tier, ruleTier, reserved, log);
-    if (usable === null) {
-      // No attempt ran: the worktree and branch hold no work and would block the next run (REQ-PLAN-3, REQ-RUN-41).
-      removeParkedWorktree({ repo, path: wt, branch });
-      const why = [...reserved].map(([p, w]) => `${p} ${w}`).join('; ');
-      return {
-        pass: false,
-        stopped: 'quota',
-        branch,
-        worktree: null,
-        failure: `every usable tier's provider is over its plan window: ${why}`,
-      };
-    }
-    tier = usable;
-    floor = Math.min(floor, usable);
-    installWorktree(wt, config, log);
-  }
+  if (!kept) installWorktree(wt, config, log);
   let failure = null;
   let networkRetries = 0;
   const refused = new Set(); // tiers whose model the provider does not offer (REQ-RUN-100)
