@@ -1,4 +1,4 @@
-// REQ-SHIP-41: a train gate that fails with `host-slept` has no test result (the gate already ran the slept stage twice,
+// REQ-SHIP-43: a train gate that fails with `host-slept` has no test result (the gate already ran the slept stage twice,
 // REQ-GATE-122), so `keel ship` starts no bisect gate, blames no branch, and stops BLOCKED with every member queued (BUI-2921).
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -140,7 +140,7 @@ process.exit(1);`,
 const out = (r) => `${r.stdout}${r.stderr}`;
 
 for (const outcomes of [['spaced'], ['fail', 'slept'], ['fail', 'fail', 'slept']]) {
-  test(`REQ-SHIP-41 stop at the slept gate in ${outcomes.join(', ')} without blaming a member`, () => {
+  test(`REQ-SHIP-43 stop at the slept gate in ${outcomes.join(', ')} without blaming a member`, () => {
     const w = world(['feat/a', 'feat/b'], outcomes);
     const r = w.ship();
     assert.match(out(r), /BLOCKED .*host-slept/);
@@ -150,7 +150,7 @@ for (const outcomes of [['spaced'], ['fail', 'slept'], ['fail', 'fail', 'slept']
   });
 }
 
-test('REQ-SHIP-41 a train whose gate fails with host-slept starts no bisect gate and leaves its members queued', () => {
+test('REQ-SHIP-43 a train whose gate fails with host-slept starts no bisect gate and leaves its members queued', () => {
   const w = world(['feat/a', 'feat/b'], ['slept']);
   const r = w.ship();
   assert.equal(r.status, 1, out(r));
@@ -166,7 +166,7 @@ test('REQ-SHIP-41 a train whose gate fails with host-slept starts no bisect gate
   assert.doesNotMatch(w.remoteHeads(), /refs\/heads\/train\//, 'the train branch it pushed is deleted');
 });
 
-test('REQ-SHIP-41 a timeout followed by a host-slept gate ends BLOCKED without a bisect', () => {
+test('REQ-SHIP-43 a timeout followed by a host-slept gate ends BLOCKED without a bisect', () => {
   const w = world(['feat/a', 'feat/b'], ['timeout', 'slept']);
   const r = w.ship();
   assert.equal(r.status, 1, out(r));
@@ -180,7 +180,7 @@ test('REQ-SHIP-41 a timeout followed by a host-slept gate ends BLOCKED without a
   assert.deepEqual(w.queue(), ['feat/a', 'feat/b']);
 });
 
-test('REQ-SHIP-41 a gate that fails a test with no host-slept rule still bisects', () => {
+test('REQ-SHIP-43 a gate that fails a test with no host-slept rule still bisects', () => {
   // Train [a, b]: test-failed; bisect gates [a] alone: pass, so b is the culprit; the next train [a] passes.
   const w = world(['feat/a', 'feat/b'], ['fail', 'pass', 'pass']);
   const r = w.ship();

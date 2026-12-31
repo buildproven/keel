@@ -734,7 +734,7 @@ function pushTrain(ctx, wt, id, branch) {
 /**
  * One `keel gate` on the train tip with the combined card; the failing stage comes from keel's `keel: FAIL <stage>` lines
  * (REQ-SHIP-14). `timeout`: that line names the rule `command-timeout`, so the stage ran out of time (REQ-SHIP-38).
- * `slept`: it names the rule `host-slept`, so the machine slept through the stage's run and its rerun (REQ-SHIP-41).
+ * `slept`: it names the rule `host-slept`, so the machine slept through the stage's run and its rerun (REQ-SHIP-43).
  */
 function gate(ctx, wt, members, id, status) {
   const dir = mkdtempSync(join(ctx.scratch, 'card-'));
@@ -1137,7 +1137,7 @@ function ship(repoDir, named) {
           log(`gate ${id}: stage ${g.stage} ran out of time (command-timeout), not a test failure; gating the train again`);
           g = gate(ctx, wt, merged, id, true);
         }
-        // REQ-SHIP-38, REQ-SHIP-41: no test result, so no bisect and no blame. A host-slept stage already ran twice in
+        // REQ-SHIP-38, REQ-SHIP-43: no test result, so no bisect and no blame. A host-slept stage already ran twice in
         // the gate (REQ-GATE-122), so it is not gated again.
         const blocked = g.slept
           ? `train ${id}: the machine slept through two runs of stage ${g.stage} (host-slept): keep it awake while a train gates; nobody is blamed and every member stays queued`
