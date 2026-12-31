@@ -91,5 +91,5 @@ test('REQ-LED-19 --days rejects a non-integer', () => {
   }
   const noValue = keel('report', '--days', '7');
   assert.equal(noValue.status, 2, noValue.stderr);
-  assert.match(noValue.stderr, /^keel: --days is an option of report --value only$/m);
+  assert.match(noValue.stderr, /^keel: --days is an option of report --value or --scope only$/m);
 });

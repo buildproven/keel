@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { loadConfig } from './config.js';
@@ -18,6 +19,7 @@ import { exec, git, revParse, showFile, withTempWorktree } from './git.js';
 import { appendJsonl, readJsonl, stateDir } from './ledger.js';
 import { linearHttpClient } from './linear-http.js';
 import { baseRedCard, baseRedTitle, namesRed } from './poll.js';
+import { readReceipts } from './recur.js';
 import { OPEN_HOLD_MS, fixedSlots, withGateSlot } from './slots.js';
 import { UsageError } from './usage.js';
 
@@ -150,6 +152,70 @@ const bisectLines = (found) =>
       ? [`bisect stopped: ${found.stopped}`]
       : [`firstBad: ${found.sha} ${found.subject}`, ...(found.pr ? [`PR: #${found.pr}`] : [])];
 
+const lines = (text) => text.split('\n').filter(Boolean);
+
+/**
+ * The commits of `<green>..<red>` and the trees of its first-parent commits (REQ-SUITE-7), or null when the clone does
+ * not have the green commit or it is not an ancestor of red: then no gate can be shown to be in the range.
+ */
+function rangeOf(repo, green, red) {
+  if (exec('git', ['cat-file', '-e', `${green}^{commit}`], repo).status !== 0) return null;
+  if (exec('git', ['merge-base', '--is-ancestor', green, red], repo).status !== 0) return null;
+  const commits = new Set(lines(git(['rev-list', `${green}..${red}`], repo)));
+  const trees = new Set(lines(git(['log', '--first-parent', '--format=%T', `${green}..${red}`], repo)));
+  return { commits, trees };
+}
+
+/** The tree of each head in `heads` this clone has, as a Map; one git process for all of them (REQ-SUITE-7). */
+function treesOf(repo, heads) {
+  if (!heads.length) return new Map();
+  const r = spawnSync('git', ['cat-file', '--batch-check=%(objectname) %(objecttype)'], {
+    cwd: repo,
+    encoding: 'utf8',
+    input: heads.map((h) => `${h}^{tree}\n`).join(''),
+  });
+  if (r.error || r.status !== 0) throw new Error(`git cat-file --batch-check failed: ${(r.stderr ?? r.error?.message ?? '').trim()}`);
+  // One line per head: `<tree> tree`, or `<head>^{tree} missing` for a head this clone does not have.
+  const out = lines(r.stdout).map((l) => l.split(' '));
+  return new Map(heads.flatMap((h, i) => (out[i]?.[1] === 'tree' ? [[h, out[i][0]]] : [])));
+}
+
+/**
+ * The selection misses of a red night (REQ-SUITE-7): for each passing gate receipt whose head is a commit in
+ * `<green>..<red>`, or, merged by squash, has the tree of a first-parent commit there, and each red file, one
+ * `{ card, head, mode, file }` when its head test step's scope (REQ-GATE-106) is `affected` without the file, or
+ * `runner` (Keel cannot see the runner's run list). A `full` gate, or one with no scope, is never a miss. Oldest gate
+ * first; a re-gate of the same card and head counts once. Null when the range cannot be read.
+ */
+export function selectionMisses(repo, green, red, files, receiptDir = join(stateDir(), 'receipts')) {
+  const range = rangeOf(repo, green, red);
+  if (!range) return null;
+  const scoped = readReceipts(receiptDir)
+    .filter((r) => r.pass === true)
+    .map((r) => ({ r, scope: r.results.find((x) => x?.scope?.mode)?.scope }))
+    .filter(({ scope }) => scope && (scope.mode === 'runner' || (scope.mode === 'affected' && Array.isArray(scope.files))));
+  const outside = [...new Set(scoped.map(({ r }) => r.head).filter((h) => !range.commits.has(h)))];
+  const trees = treesOf(repo, outside);
+  const inRange = (head) => range.commits.has(head) || range.trees.has(trees.get(head));
+  const seen = new Set();
+  const misses = [];
+  for (const { r, scope } of scoped.filter(({ r }) => inRange(r.head)).sort((a, b) => Date.parse(a.r.at) - Date.parse(b.r.at)))
+    for (const file of files) {
+      if (scope.mode === 'affected' && scope.files.includes(file)) continue;
+      const key = `${r.card}\0${r.head}\0${file}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      misses.push({ card: r.card, head: r.head, mode: scope.mode, file });
+    }
+  return misses;
+}
+
+/** The card lines of the selection misses (REQ-SUITE-7); none without a miss. */
+const missLines = (misses) =>
+  misses?.length
+    ? ['', 'Scoped gates that skipped it:', ...misses.map((m) => `- ${m.card} ${m.head.slice(0, 7)} ${m.mode}: ${m.file}`)]
+    : [];
+
 /** The Linear key and project a red night is filed with, else the names of what is missing (REQ-SUITE-3). */
 const filingTarget = (config, env) => {
   const missing = [linearKey(env) ? null : 'LINEAR_API_KEY', config.linearProject ? null : 'linearProject'].filter(Boolean);
@@ -162,7 +228,7 @@ const filingTarget = (config, env) => {
  * issue ID. `prior` holds the nights before this one.
  */
 async function file({ client, project, night, prior, ms }) {
-  const { sha, branch, files, output, found } = night;
+  const { sha, branch, files, output, found, misses } = night;
   const title = baseRedTitle(files, branch);
   const known = (await client.listIssues(project)).find((i) => namesRed(`${i.title ?? ''}\n${i.description ?? ''}`, files, title));
   if (known) {
@@ -183,16 +249,17 @@ async function file({ client, project, night, prior, ms }) {
     '',
     `Commit range: ${green ? `${green.sha}..${sha}` : 'no green night recorded'}`,
     ...bisectLines(found),
+    ...missLines(misses),
     ...rest,
   ].join('\n');
   return { id: await client.createIssue(null, { title: card.title, description, priority: 1 }, project), filed: true };
 }
 
 /**
- * `keel nightly` (REQ-SUITE-1..6): the whole `testCommand` on origin's default branch, once a day, because the gates run
+ * `keel nightly` (REQ-SUITE-1..7): the whole `testCommand` on origin's default branch, once a day, because the gates run
  * only the tests a change affects (DESIGN §6.7). Fetches origin, runs the suite on a fresh checkout of that commit,
- * prints one line, runs red files alone (REQ-SUITE-5) and bisects confirmed ones (REQ-SUITE-6), records the night, and
- * on red files one card (or comments on the open one). Returns the exit code: 0 green or flaky, 1 red, 3 no result (the machine slept through both runs, REQ-SUITE-4); a repo without a `testCommand` at origin is a UsageError. Keel schedules nothing: machine-setup does.
+ * prints one line, runs red files alone (REQ-SUITE-5) and bisects confirmed ones (REQ-SUITE-6), records the night with
+ * the scoped gates that skipped a red file (REQ-SUITE-7), and on red files one card (or comments on the open one). Returns the exit code: 0 green or flaky, 1 red, 3 no result (the machine slept through both runs, REQ-SUITE-4); a repo without a `testCommand` at origin is a UsageError. Keel schedules nothing: machine-setup does.
  * `client` and `slotOptions` are injected by tests; `out` takes each printed line, `log` the slot wait.
  */
 export async function nightly({
@@ -228,6 +295,8 @@ export async function nightly({
     const suite = runSuite(ctx, sha);
     return { run: suite, found: suite.confirmed && green ? bisect(ctx, green.sha, sha, suite.files) : null };
   });
+  // The scoped gates in the range that skipped a red file (REQ-SUITE-7): only for a night REQ-SUITE-2 files.
+  const misses = run.pass === false && !run.flaky && run.files.length && green ? selectionMisses(repo, green.sha, sha, run.files) : null;
   appendJsonl(nightlyFile(), {
     repo: resolve(repo),
     sha,
@@ -237,6 +306,7 @@ export async function nightly({
     files: run.files,
     ...(run.flaky ? { flaky: run.flaky } : {}),
     ...bisectFields(found),
+    ...(misses ? { misses } : {}),
     at: new Date().toISOString(),
   });
   const state = run.pass ? 'pass' : run.slept ? 'no result' : 'red';
@@ -265,7 +335,7 @@ export async function nightly({
     const issue = await file({
       client: client ?? linearHttpClient(),
       project,
-      night: { sha, branch, files: run.files, output: run.output, found },
+      night: { sha, branch, files: run.files, output: run.output, found, misses },
       prior,
       ms: run.ms,
     });
