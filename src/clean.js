@@ -51,13 +51,13 @@ export const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /**
  * The commits of keel/ `branch` that no other branch outside keel/* and no remote-tracking ref holds (`only`: the work
- * that exists only there), as { hash, subject, body }, and those of them that are not Keel's leftovers commits for card
- * `id` (`foreign`). The one rule for "holds only Keel's work" that the cleanup (REQ-CLEAN-3) and a retry of the card
- * (REQ-RUN-48) share.
+ * that exists only there), as { hash, subject, body, parents }, and those of them that are not Keel's leftovers commits for card
+ * `id` and not its carry merge (REQ-RUN-103) (`foreign`). The one rule for "holds only Keel's work" that the cleanup
+ * (REQ-CLEAN-3) and a retry of the card (REQ-RUN-48) share.
  */
 export function onlyKeelWork(repo, branch, id) {
   const out = git(
-    ['log', '--format=%h%x00%s%x00%b%x01', `refs/heads/${branch}`, '--not', '--exclude=keel/*', '--branches', '--remotes'],
+    ['log', '--format=%h%x00%s%x00%P%x00%b%x01', `refs/heads/${branch}`, '--not', '--exclude=keel/*', '--branches', '--remotes'],
     repo,
   );
   const only = out
@@ -65,10 +65,28 @@ export function onlyKeelWork(repo, branch, id) {
     .map((r) => r.replace(/^\n/, ''))
     .filter(Boolean)
     .map((r) => {
-      const [hash, subject, body = ''] = r.split('\0');
-      return { hash, subject, body };
+      const [hash, subject, parents, body = ''] = r.split('\0');
+      return { hash, subject, body, parents: parents.split(' ').filter(Boolean) };
     });
-  return { only, foreign: only.filter((c) => !isLeftoversCommit(id, c)) };
+  return { only, foreign: only.filter((c) => !isLeftoversCommit(id, c) && !isCarryMerge(repo, id, c)) };
+}
+
+/**
+ * Whether a commit is the merge `keel run` makes to carry the pushed earlier build of card `id` (REQ-RUN-103): two
+ * parents, the tree of its first parent (it changes no file), and a second parent that a `keel/<id>-prev-<sha>` branch
+ * or a remote-tracking `keel/<id>` holds, so it is the earlier Keel build. `parents` are full SHAs, first parent first.
+ */
+export function isCarryMerge(repo, id, { hash, parents }) {
+  if (parents?.length !== 2) return false;
+  const [tree, firstTree] = git(['rev-parse', `${hash}^{tree}`, `${parents[0]}^{tree}`], repo)
+    .trim()
+    .split('\n');
+  if (tree !== firstTree) return false;
+  const who = escapeRe(id);
+  const earlier = new RegExp(`^refs/(?:heads/keel/${who}-prev-[0-9a-f]+|remotes/[^/]+/keel/${who})$`);
+  return git(['for-each-ref', '--contains', parents[1], '--format=%(refname)', 'refs/heads/keel/', 'refs/remotes/'], repo)
+    .split('\n')
+    .some((ref) => earlier.test(ref));
 }
 
 /**
