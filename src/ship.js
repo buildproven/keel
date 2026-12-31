@@ -293,8 +293,9 @@ export function mergeHeldOut(sources, dest) {
 
 /**
  * One card for the train (REQ-SHIP-4): the most demanding kind, the largest size, the union of paths (unscoped when any
- * member is unscoped), allowEdits, approvedEdits (REQ-SHIP-32) and acceptance, `testScope: full` when any member has it
- * (REQ-CFG-3), and every member's held-out tests merged into one directory.
+ * member is unscoped), allowEdits, approvedEdits (REQ-SHIP-32) and acceptance, `testScope: full` when the train has two
+ * or more members (REQ-SHIP-41: each was gated on its own affected tests only) or any member has it (REQ-CFG-3), and every
+ * member's held-out tests merged into one directory.
  */
 export function combinedCard(id, members, heldOutDir, heldOutRequired) {
   const cards = members.map((m) => m.card);
@@ -325,7 +326,7 @@ export function combinedCard(id, members, heldOutDir, heldOutRequired) {
     ...(approvedEdits.length ? [`approvedEdits: ${approvedEdits.join(', ')}`] : []),
     ...(acceptance.length ? [`acceptance: ${acceptance.join(', ')}`] : []),
     ...(held.length ? [`heldOut: ${heldOutDir}`] : []),
-    ...(cards.some((c) => c.testScope === 'full') ? ['testScope: full'] : []),
+    ...(cards.length > 1 || cards.some((c) => c.testScope === 'full') ? ['testScope: full'] : []),
   ];
   // Member text without its header lines or keel blocks: the train's header is the only scope (a block left in the text
   // would give keel a field twice, REQ-SHIP-21), and held-out paths stay out of the text.
