@@ -74,9 +74,11 @@ const USAGE = `keel — quality gate that picks the model
                                                                default 40 %), saves a killed run's worktree to
                                                                wip/<id>-<time>, and resumes from <state>/chain/<repo>.json;
                                                                each ship is keel ship <repo> keel/<id>...
-  keel ship <repo> [<branch>...]                              merge ready branches as one train: the queued branches and
+  keel ship [--red-main] <repo> [<branch>...]                 merge ready branches as one train: the queued branches and
                                                                every local branch with an open PR (or only those named),
-                                                               ONE keel gate --status, ONE PR; bisects a failing train
+                                                               ONE keel gate --status, ONE PR; bisects a failing train;
+                                                               exits 4 while the main nightly is red, unless the train is
+                                                               only that fix's keel/<ID> or --red-main is given
   keel ship add <repo> <branch> <card.md> <pr-title> <body.md>
                                                                queue a branch with its card and PR text
   keel ship status [<repo>]                                   the queues, the running train, the last results
@@ -92,7 +94,8 @@ const USAGE = `keel — quality gate that picks the model
   keel poll [--project <name>] [--base <ref>] [--repo <dir>] [--pr | --merge] [--limit N | --issue <ID> | --file-only]
                                                                pick, build, and report on the next N Linear issues (needs LINEAR_API_KEY,
                                                                else LINEAR_BUILDPROVEN_KEY),
-                                                               on the base of run;
+                                                               on the base of run; while the main nightly is red, only
+                                                               its fix issue (and what that waits on);
                                                                --file-only files queued follow-ups and builds nothing
   keel check-card <card.md | ISSUE-ID> [--repo <dir>] [--base <ref>] [--project <name>]
                                                                check a card before it is built: it parses, and every exact

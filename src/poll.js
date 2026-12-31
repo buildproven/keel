@@ -33,6 +33,7 @@ import { readLedger, spentToday, stateDir } from './ledger.js';
 import { finishSelfMerges, pendingSelfMerges, recordSelfMerge } from './merge.js';
 import { REFINED_HEADING, refineIssue, refineReason } from './refine.js';
 import { networkFailure } from './network.js';
+import { redMain } from './nightly.js';
 import { nextReset, ownerPlanLimits, planLine, readPlan, reservedProviders, savePlan } from './plan.js';
 import { run, takeFollowUps } from './run.js';
 import { LOCKED, acquireRunLock } from './run-lock.js';
@@ -1571,6 +1572,23 @@ async function holdOnBaseRed({ client, issue, result, project, log }) {
   return `keel: held (base-red): ${named} ${files.length > 1 ? 'fail' : 'fails'} on \`${branch}\` too, outside this card, so no tier can fix ${them}. ${known ? `${fix} already covers ${them}` : `Filed ${fix} to fix ${them}`}; this issue is blocked by ${fix}, and the next poll after ${fix} closes builds it again.\n\n${trim(result.failure, 2000) ?? ''}`;
 }
 
+/**
+ * The issues a red main lets the poll build (REQ-POLL-4): the fix issue its nightly row names and, transitively, the
+ * open issues it waits on (`blockedBy`, with text prerequisites already added by `withPrerequisites`).
+ */
+function redMainQueue(issues, fix) {
+  const byId = new Map(issues.map((i) => [i.id, i]));
+  const keep = new Set();
+  const todo = [fix.id];
+  while (todo.length) {
+    const id = todo.pop();
+    if (keep.has(id) || !byId.has(id)) continue;
+    keep.add(id);
+    todo.push(...(byId.get(id).blockedBy ?? []));
+  }
+  return issues.filter((i) => keep.has(i.id));
+}
+
 /** REQ-LINEAR-9: the daily spend ceiling, checked before every issue and before an explicit --issue retry. */
 function overBudget({ repo, config, log }) {
   if (config.dailyBudgetUsd === null) return null;
@@ -1702,6 +1720,8 @@ export async function poll({
   pr = false,
   merge = false,
   log = () => {},
+  // Lines printed as they are, with no `keel: ` prefix (REQ-POLL-4's held line).
+  out = (line) => process.stderr.write(`${line}\n`),
   runFn = run,
   // The refine turn belongs to a real run: a test that injects `runFn` injects `refineFn` too (REQ-LINEAR-32).
   refineFn = runFn === run ? refineIssue : null,
@@ -1741,6 +1761,8 @@ export async function poll({
   const prereqStates = new Map(); // prerequisite states read this poll (REQ-LINEAR-26)
   const prereqMerged = new Map(); // whether base names a completed prerequisite, read this poll (REQ-LINEAR-65)
   const deferredNow = new Set(); // issues this poll deferred (REQ-LINEAR-19)
+  const red = redMain(repo); // a red main nightly holds the build queue to its fix (REQ-POLL-4)
+  let heldSaid = false;
   const leasedNow = new Set(); // issues whose paths an open branch holds (REQ-LEASE-3)
   // Self-merges whose checks were pending at an earlier poll go first; none waits on CI here (REQ-MERGE-2).
   if (merge) results.push(...(await finishSelfMerges({ repo, config, client, log })));
@@ -1793,6 +1815,13 @@ export async function poll({
       base,
       project,
     });
+    // While main is red, only its open fix issue and what that waits on are built; the fix closed ends the hold (REQ-POLL-4).
+    const fix = red && issues.find((x) => x.id === red.issue);
+    if (fix && !heldSaid) {
+      out(`keel poll: held: main red since ${red.sha.slice(0, 7)} (${red.issue}); building only ${red.issue}`);
+      heldSaid = true;
+    }
+    const eligible = fix ? redMainQueue(issues, fix) : issues;
     const attempted = attemptedIssueIds(repo);
     // A notKeel issue that no longer reads as human work, as when a keel block was added, is picked again (REQ-LINEAR-25).
     const triaged = notKeelIssueIds(repo);
@@ -1808,7 +1837,7 @@ export async function poll({
     let issue;
     for (;;) {
       issue = pickIssue(
-        issues,
+        eligible,
         new Set([...attempted, ...deferredNow, ...leasedNow, ...human.keys()]),
         (id, reason) => skipped.set(id, reason),
         (id, blockers) => waits.set(id, blockers),
