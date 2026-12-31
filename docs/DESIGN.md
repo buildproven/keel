@@ -678,7 +678,7 @@ commands by hand; the gate needs nothing else.
 | `src/autonomy.js`    | Human touch rate of polled issues, from the ledgers and GitHub                       | LED-14, 16, LINEAR-33                                                               |
 | `src/clean.js`       | Lists and removes parked worktrees; the "only Keel's work" rule                      | CLEAN-1, 2, 3, RUN-48                                                               |
 | `src/chain.js`       | `keel chain`: an ordered card list that waits out quota, memory, network; then ships | CHAIN-1..8, 20..28, SHIP-25                                                         |
-| `src/ship.js`        | `keel ship`: the per-repo merge train, one gate and one PR per train; bisects        | SHIP-1..24, 26, 30..34, 39..41, 43, LED-23, CFG-3                                       |
+| `src/ship.js`        | `keel ship`: the per-repo merge train, one gate and one PR per train; bisects        | SHIP-1..24, 26, 30..34, 39..41, 43, LED-23, CFG-3                                   |
 | `src/test-scope.js`  | A change's test scope from git: the full-suite triggers, else the affected tests     | GATE-103, 104, CLI-28                                                               |
 | `src/bench.js`       | `keel bench`: past cards rebuilt k times from base; pass@1, pass^k, regressions      | BENCH-4..8                                                                          |
 | `src/autoclean.js`   | Removes finished parked worktrees, merged keel/ branches, dead gate checkouts        | CLEAN-3, 4, 5, 8, 9                                                                 |
