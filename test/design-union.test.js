@@ -34,3 +34,12 @@ test('REQ-TRACE-8 two edits of one requirement leave its ID twice, which REQ-TRA
   const text = merged('- **REQ-X-1** Ours.\n', '- **REQ-X-1** Theirs.\n');
   assert.equal(text.split('**REQ-X-1**').length, 3, text);
 });
+
+test('REQ-TRACE-8 the module table names no requirement IDs, so a card that adds one changes no row', () => {
+  const rows = readFileSync(new URL('docs/DESIGN.md', root), 'utf8').match(/^\| `(?:src|bin)\/.*$/gm);
+  assert.ok(rows.length > 20, `parsed only ${rows.length} rows`);
+  assert.deepEqual(
+    rows.filter((row) => row.split('|').length !== 4 || /\b[A-Z]+-\d+/.test(row)),
+    [],
+  );
+});
