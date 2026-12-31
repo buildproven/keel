@@ -685,8 +685,7 @@ commands by hand; the gate needs nothing else.
 | `src/stack.js`       | Stacked-branch and diff-size warnings before a gate                                  |
 | `src/lease.js`       | Path leases: open branches that change the same files                                |
 | `src/keel-test.js`   | `keel test`: the test command inside a gate slot                                     |
-| `src/nightly.js`     | `keel nightly`: whole suite on the default branch, one card when red; red-main hold  |
-| `src/nightly.js`     | `keel nightly`: whole suite on the default branch; card when red; scope misses       |
+| `src/nightly.js`     | `keel nightly`: whole suite on the default branch; card, scope misses, red-main hold |
 | `src/slots.js`       | Machine-wide gate slots for the stages that run project commands                     |
 | `src/env.js`         | Strips secret-looking variables from worker and check environments; Linear key names |
 | `src/workers.js`     | Provider argv, session resume, usage parsing and pricing, failure classes            |
