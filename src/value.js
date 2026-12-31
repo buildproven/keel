@@ -1,11 +1,13 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { formatTouch, humanTouch } from './autonomy.js';
 import { defaultRefs, escapedDefects, laterFailures, mainCommits } from './escaped.js';
 import { loadConfig } from './config.js';
 import { policyRef } from './defaults.js';
+import { exec } from './git.js';
 import { attemptCost, readJsonl, report, stateDir } from './ledger.js';
 import { pollLedgerFile } from './linear.js';
+import { fmtMs } from './timing.js';
 import { addUsage, priceUsage } from './workers.js';
 
 const DAY_MS = 86400000;
@@ -188,4 +190,93 @@ export function formatValue({ keel, other, spend, touch, routing = [] }) {
   );
   if (routing.length) lines.push('Cost by repo (what ran vs the same tokens on the top tier):', ...routing.map(formatRouted));
   return lines.join('\n');
+}
+
+/** The default window of `keel report --scope` (REQ-REPORT-13), in days. */
+export const SCOPE_DAYS = 14;
+const SCOPE_MODES = ['affected', 'runner', 'full'];
+const NO_SCOPE = 'no scope';
+
+const median = (xs) => {
+  const v = [...xs].sort((a, b) => a - b);
+  const m = v.length >> 1;
+  return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2;
+};
+
+/** A gate-times repo id is the git common dir (REQ-GATE-46): the repo is its parent when it is a `.git` folder. */
+const gateRepo = (id) => (id.endsWith('/.git') ? dirname(id) : id);
+
+/**
+ * A nightly row's repo (a checkout path) as the gate-times id names it (REQ-REPORT-13): the parent of its git common
+ * dir, so a linked worktree and its main checkout are one repo. A path that is gone or is no git repo stays as written.
+ */
+function nightRepo(path) {
+  if (!existsSync(path)) return path;
+  const r = exec('git', ['rev-parse', '--git-common-dir'], path);
+  return r.status === 0 ? gateRepo(realpathSync(resolve(path, r.stdout.trim()))) : realpathSync(path);
+}
+
+/**
+ * Per repo, the test scope against the nightly full runs over the last `days` days (REQ-REPORT-13): gates by scope
+ * mode (REQ-GATE-106; a row with none is `no scope`) with the median `test` stage time of each, red nights (not flaky),
+ * flaky nights (REQ-SUITE-5), and the selection misses (REQ-SUITE-7) with their cards. Sorted by repo.
+ */
+export function scopeReport({ gateRows, nightRows, days = SCOPE_DAYS, now = new Date() }) {
+  const byRepo = new Map();
+  const entry = (repo) => {
+    if (!byRepo.has(repo)) byRepo.set(repo, { repo, modes: new Map(), nights: 0, red: 0, flaky: 0, misses: 0, cards: new Set() });
+    return byRepo.get(repo);
+  };
+  for (const g of inWindow(gateRows, days, now)) {
+    if (typeof g.repo !== 'string') continue;
+    const e = entry(gateRepo(g.repo));
+    const mode = typeof g.scope === 'string' ? g.scope : NO_SCOPE;
+    const m = e.modes.get(mode) ?? { gates: 0, testMs: [] };
+    m.gates++;
+    if (typeof g.checks?.test === 'number') m.testMs.push(g.checks.test);
+    e.modes.set(mode, m);
+  }
+  const keys = new Map();
+  for (const n of inWindow(nightRows, days, now)) {
+    if (typeof n.repo !== 'string') continue;
+    if (!keys.has(n.repo)) keys.set(n.repo, nightRepo(n.repo));
+    const e = entry(keys.get(n.repo));
+    e.nights++;
+    if (n.flaky?.length) e.flaky++;
+    else if (n.pass === false) e.red++;
+    for (const m of Array.isArray(n.misses) ? n.misses : []) {
+      e.misses++;
+      e.cards.add(m.card);
+    }
+  }
+  const order = (mode) => (SCOPE_MODES.includes(mode) ? SCOPE_MODES.indexOf(mode) : SCOPE_MODES.length);
+  return [...byRepo.values()]
+    .sort((a, b) => a.repo.localeCompare(b.repo))
+    .map((e) => ({
+      repo: e.repo,
+      gates: [...e.modes]
+        .sort(([a], [b]) => order(a) - order(b) || a.localeCompare(b))
+        .map(([mode, m]) => ({ mode, gates: m.gates, testMedianMs: m.testMs.length ? median(m.testMs) : null })),
+      nights: e.nights,
+      red: e.red,
+      flaky: e.flaky,
+      misses: e.misses,
+      cards: [...e.cards].sort(),
+    }));
+}
+
+/** One line per repo (REQ-REPORT-13), under `Test scope, last N days (since YYYY-MM-DD):`. */
+export function formatScope(list, days = SCOPE_DAYS, now = new Date()) {
+  const head = `Test scope, last ${days} days (since ${new Date(now.getTime() - days * DAY_MS).toISOString().slice(0, 10)}):`;
+  if (!list.length) return `${head} no gates or nightly runs`;
+  const line = (e) => {
+    const gates = e.gates.length
+      ? e.gates.map((g) => `${g.mode} ${g.gates} (test median ${g.testMedianMs === null ? 'n/a' : fmtMs(g.testMedianMs)})`).join(', ')
+      : 'none';
+    const nights = e.nights
+      ? `red nights ${e.red}, flaky nights ${e.flaky}; selection misses ${e.misses}${e.cards.length ? ` (${e.cards.join(', ')})` : ''}`
+      : 'no nightly runs';
+    return `  ${e.repo}: gates: ${gates}; ${nights}`;
+  };
+  return [head, ...list.map(line)].join('\n');
 }
