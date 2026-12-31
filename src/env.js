@@ -75,6 +75,9 @@ function noGhConfig() {
   return emptyGhDir;
 }
 
+/** The variable a gate's test runs get the candidate's changed paths in (REQ-GATE-98). */
+export const CHANGED_PATHS = 'KEEL_CHANGED_PATHS';
+
 /**
  * The environment of candidate code: workers and every check, test, held-out, and mutation run (REQ-RUN-12). On top of
  * scrubEnv, it hides the owner's GitHub credentials, which live in files, not variables: an empty GH_CONFIG_DIR (gh,
@@ -85,6 +88,9 @@ function noGhConfig() {
 export function candidateEnv(env, allow = []) {
   const out = scrubEnv(env, allow);
   for (const name of SIGN_IN_NAMES) delete out[name]; // REQ-RUN-50: only workerEnv gives a CLI its own, even when allowlisted
+  // REQ-GATE-108: only a gate's own test run gets the changed paths (REQ-GATE-98); a value from the shell that started
+  // Keel would narrow a check or a full-suite run to a change that is not the candidate's, so it goes, even when allowlisted.
+  delete out[CHANGED_PATHS];
   const keep = new Set(allow);
   if (!keep.has('GH_CONFIG_DIR')) out.GH_CONFIG_DIR = noGhConfig();
   if (!keep.has('SSH_AUTH_SOCK')) delete out.SSH_AUTH_SOCK;
