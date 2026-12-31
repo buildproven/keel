@@ -40,7 +40,7 @@ test('REQ-GATE-115 a head test step that fails twice only in a quarantined file 
   assert.equal(s.pass, true, JSON.stringify(r.results, null, 2));
   assert.deepEqual(s.problems, []);
   assert.deepEqual(s.quarantined, [entry]);
-  assert.equal(stageLine(s), `PASS test (quarantined: test/flaky.test.js T-1 until ${entry.until})`);
+  assert.equal(stageLine(s), `PASS test (quarantined: test/flaky.test.js T-1 until ${entry.until}) (scope: full: no-files-command)`);
   assert.equal(r.pass, true, JSON.stringify(r.results, null, 2));
   assert.deepEqual(r.results.find((x) => x.name === 'test').quarantined, [entry], 'the receipt result lists the entry');
 });

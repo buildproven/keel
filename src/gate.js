@@ -61,6 +61,7 @@ import {
   pyprojectToolSectionsChanged,
   packageToolConfigChanged,
   scriptPaths,
+  scriptWalk,
   scriptsAppendOnly,
   scriptsChanged,
   testShape,
@@ -809,6 +810,34 @@ export function proofFiles(ctx) {
   return runnableFiles(testGlobFiles(ctx));
 }
 
+/**
+ * What the head test step runs (REQ-GATE-105) and the `scope` its result carries (REQ-GATE-106). In affected scope it
+ * is `testFilesCommand` with the scope's runnable files (REQ-GATE-64), or null (no command) when there are none; in
+ * full or runner scope it is `testCommand`. `scope` is null when the gate has no scope (it failed before REQ-GATE-103).
+ */
+function headTestRun({ config, scope }) {
+  if (scope?.mode !== 'affected') return { command: config.testCommand, scope: scope ? { ...scope } : null };
+  const files = scope.files.filter((p) => RUNNABLE_TEST.test(p));
+  return { command: files.length ? filesCommand(config, files) : null, scope: { mode: 'affected', files } };
+}
+
+// A `node … --test` run in a command or script text (REQ-GATE-107).
+const NODE_TEST_RUN = /(?:^|[\s;&|(])node\s(?:[^;&|\n]*\s)?--test(?=\s|$)/m;
+
+/**
+ * Whether head runs proof file `path` under `testCommand` (REQ-GATE-33, REQ-GATE-107): a `node --test` glob of it or
+ * of the package.json scripts it runs matches the file, or the suite output names it. In affected scope that output is
+ * the scoped run's, which names every file it was given, so it counts only when the walk finds no `node --test`: a
+ * runner such as vitest applies its `include` to named files (REQ-GATE-78), and node runs any file it is given.
+ */
+function runByTestCommand(ctx, pkgText, out, dir) {
+  const { config, scope } = ctx;
+  const globs = commandTestGlobs(pkgText, [config.testCommand]);
+  const texts = scriptWalk(pkgText === null ? {} : (JSON.parse(pkgText).scripts ?? {}), [config.testCommand]).texts;
+  const named = scope?.mode !== 'affected' || !texts.some((t) => NODE_TEST_RUN.test(t));
+  return (path) => matchesAny(path, globs) || (named && namesPath(out, path, dir));
+}
+
 /** The longest KEEL_CHANGED_PATHS value, in bytes (REQ-GATE-99): far below the OS limit on one variable or all of them. */
 const CHANGED_PATHS_MAX = 65536;
 
@@ -980,11 +1009,12 @@ function testLogFile(repo, head, receiptDir) {
  * The result of the test command's step (REQ-GATE-73, -74). On failure the output is the failing tests' excerpts,
  * then the tail as before, then the path of the saved full output, so a failure followed by many lines is not lost.
  */
-function testStepResult(name, r, { repo, head, receiptDir, config, changedPaths }, rule) {
+function testStepResult(name, r, { repo, head, receiptDir, config, changedPaths }, rule, scope = null) {
   const result = {
     ...headResult(name, r, rule, { limitSec: commandLimitSec(config.testCommand, config), isTest: true }),
     ...(r.load ? { load: r.load } : {}), // REQ-GATE-109
     ...changedPaths?.receipt, // REQ-GATE-99
+    ...(scope ? { scope } : {}), // REQ-GATE-106
   };
   if (r.code === 0) return result;
   const excerpts = failureExcerpts(r.out);
@@ -1008,9 +1038,17 @@ function testStepResult(name, r, { repo, head, receiptDir, config, changedPaths 
 export const loadFlakyNote = (r) =>
   `load-flaky-retried: ${r.flakyRetry.files.join(', ')} failed in the full run, passed alone and on one more full run`;
 
+/** The test scope a head test step ran, for its stage line (REQ-GATE-106). */
+const scopeNote = (s) =>
+  s.mode === 'affected'
+    ? `scope: affected, ${s.files.length} files`
+    : s.mode === 'runner'
+      ? `scope: runner, ${s.paths} paths`
+      : `scope: full: ${s.trigger}${s.path === undefined ? '' : ` ${s.path}`}`;
+
 /** One `keel gate` output line per stage. */
 export const stageLine = (r) =>
-  `${r.pass ? 'PASS' : 'FAIL'} ${r.name}${r.note ? ` (note: ${r.note.rule}: ${r.note.detail})` : ''}${r.flaky ? ' (flaky: failed once, passed on retry)' : ''}${r.flakyRetry ? ` (${loadFlakyNote(r)})` : ''}${r.quarantined ? ` (${quarantineNote(r)})` : ''}${r.baseRedFixed ? ` (base-red-fixed: ${r.baseRedFixed.join(', ')})` : ''}${r.fallback ? ` (fallback reviewer ${r.reviewer}; ${r.fallback.from} ${r.fallback.status})` : ''}${r.effort ? ` (re-review of a small doc change: effort ${r.effort})` : ''}${r.unavailable?.length ? ` (out: ${r.unavailable.map(outLine).join('; ')})` : ''}${r.unparsed?.length ? ` (unparsed: ${r.unparsed.join('; ')})` : ''}${r.problems.length ? ` ${JSON.stringify(r.problems)}` : ''}`;
+  `${r.pass ? 'PASS' : 'FAIL'} ${r.name}${r.note ? ` (note: ${r.note.rule}: ${r.note.detail})` : ''}${r.flaky ? ' (flaky: failed once, passed on retry)' : ''}${r.flakyRetry ? ` (${loadFlakyNote(r)})` : ''}${r.quarantined ? ` (${quarantineNote(r)})` : ''}${r.baseRedFixed ? ` (base-red-fixed: ${r.baseRedFixed.join(', ')})` : ''}${r.fallback ? ` (fallback reviewer ${r.reviewer}; ${r.fallback.from} ${r.fallback.status})` : ''}${r.effort ? ` (re-review of a small doc change: effort ${r.effort})` : ''}${r.unavailable?.length ? ` (out: ${r.unavailable.map(outLine).join('; ')})` : ''}${r.unparsed?.length ? ` (unparsed: ${r.unparsed.join('; ')})` : ''}${r.scope ? ` (${scopeNote(r.scope)})` : ''}${r.problems.length ? ` ${JSON.stringify(r.problems)}` : ''}`;
 
 /** Checks and the regression tests run on a fresh checkout of head, never on worker leftovers (REQ-GATE-1, -3, -13, -14). */
 function candidateStages(ctx) {
@@ -1047,12 +1085,15 @@ function candidateStages(ctx) {
 function headSteps(ctx, dir, results, failed, resume = null) {
   const { head, card, config } = ctx;
   const failing = (out) => failingTestFiles(out, testFilesAt(ctx, head), dir);
+  const headTest = headTestRun(ctx); // REQ-GATE-105
+  /** An affected head test step with no runnable file: no command runs, and it passes (REQ-GATE-105). */
+  const notRun = (name) => ({ name, pass: true, problems: [], ran: false, ...ctx.changedPaths?.receipt, scope: headTest.scope });
   /**
    * The test step's result; on failure it names the test files the output shows failing (REQ-GATE-77), and on a pass
    * only on the retry, the files its first run showed failing (REQ-RUN-102).
    */
   const testStep = (name, r, rule) => {
-    const result = testStepResult(name, r, ctx, rule);
+    const result = testStepResult(name, r, ctx, rule, headTest.scope);
     if (r.code === 0) return r.flaky ? { ...result, ...flakyNamed(failing(r.out), r.out) } : result;
     const files = failing(r.out);
     const held = quarantined(ctx, r, files, failing);
@@ -1071,27 +1112,35 @@ function headSteps(ctx, dir, results, failed, resume = null) {
       continue;
     }
     const isTest = command === config.testCommand;
-    const r = runHead(command, dir, ctx, { name, load: isTest, suite: isTest });
+    if (isTest && headTest.command === null) {
+      results.push(notRun(name));
+      continue;
+    }
+    const r = runHead(isTest ? headTest.command : command, dir, ctx, { name, load: isTest, suite: isTest, test: isTest });
     if (isTest) suiteOut = r.out;
     results.push(isTest ? testStep(name, r) : headResult(name, r));
     if (!results.at(-1).pass) break; // a quarantined test step passes, so the checks after it run (REQ-GATE-115)
   }
   const testedByChecks = Object.values(config.checks).includes(config.testCommand);
   if (!skip && results.every((r) => r.pass) && needsProof(card) && !testedByChecks) {
-    const r = runHead(config.testCommand, dir, ctx, { name: 'regression-on-head', load: true, suite: true });
-    suiteOut = r.out;
-    results.push(testStep('regression-on-head', r, 'regression-fails-on-head'));
+    if (headTest.command === null) results.push(notRun('regression-on-head'));
+    else {
+      const r = runHead(headTest.command, dir, ctx, { name: 'regression-on-head', load: true, suite: true, test: true });
+      suiteOut = r.out;
+      results.push(testStep('regression-on-head', r, 'regression-fails-on-head'));
+    }
   }
   // The red proof runs only the new files on base (REQ-GATE-33) when two things hold on head: testCommand (and CI)
   // really runs each new file, because the whole suite's output names it or a `node --test` glob of testCommand or the
   // package.json scripts it runs matches it; and the files command passes, on its first run or on one more after a
   // real test failure (REQ-GATE-121), so a runner that cannot take these files fails here, not as a false "fails on
-  // base". Otherwise the red proof runs the whole suite.
+  // base". Otherwise the red proof runs the whole suite. In affected scope the head output is the scoped run's, so it
+  // counts only for a runner other than `node --test` (REQ-GATE-107).
   if (results.every((r) => r.pass) && needsProof(card) && config.testFilesCommand) {
     const proof = proofFiles(ctx);
     const pkg = join(dir, 'package.json');
-    const globs = commandTestGlobs(existsSync(pkg) ? readFileSync(pkg, 'utf8') : null, [config.testCommand]);
-    const unseen = proof.filter((p) => !namesPath(suiteOut, p, dir) && !matchesAny(p, globs));
+    const ranBySuite = runByTestCommand(ctx, existsSync(pkg) ? readFileSync(pkg, 'utf8') : null, suiteOut, dir);
+    const unseen = proof.filter((p) => !ranBySuite(p));
     const run = () => runChecked(ctx, 'targeted-on-head', filesCommand(config, proof), dir, {}, { test: true, suite: true });
     const first = proof.length && !unseen.length ? run() : null;
     // REQ-GATE-121: a real test failure gets one more run on head. A runner that cannot take the files fails twice; a
@@ -1139,19 +1188,24 @@ function retryLoadFlaky(ctx, results, test) {
   const { config } = ctx;
   if (results.some((r) => !r.pass && r !== test)) return results;
   const before = results.slice(0, results.indexOf(test));
+  // The same command the test step ran: the scoped one in affected scope (REQ-GATE-105). A step that ran no command
+  // passed, so it is never the failed `test`.
+  const headTest = headTestRun(ctx);
   const retried = ctx.onHead((dir, { installed }) => {
     if (installed) return null;
     // `onHead` resets its shared checkout before every use (REQ-GATE-58). Re-run the checks before the test so build
     // output they made exists for the extra full run and for the later checks that resume in this same checkout.
     for (const [name, command] of Object.entries(config.checks)) {
       if (name === test.name) break;
-      const check = runHead(command, dir, ctx, { name, suite: command === config.testCommand });
+      const isTest = command === config.testCommand;
+      if (isTest && headTest.command === null) continue;
+      const check = runHead(isTest ? headTest.command : command, dir, ctx, { name, suite: isTest, test: isTest });
       const row = before.find((step) => step.name === name);
       if (check.hostSlept) return [...before.slice(0, before.indexOf(row)), sleptFail(name, check)];
       if (check.suspendedMs) Object.assign(row, sleptOf(row, check));
       if (check.code !== 0) return null;
     }
-    const r = runChecked(ctx, test.name, config.testCommand, dir, {}, { suite: true });
+    const r = runChecked(ctx, test.name, headTest.command, dir, {}, { suite: true, test: true });
     Object.assign(test, sleptOf(test, r));
     if (r.hostSlept) return [...before, { ...sleptFail(test.name, r), ...sleptOf(test) }];
     if (r.code !== 0) return null;

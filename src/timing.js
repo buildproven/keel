@@ -95,7 +95,8 @@ export function improveLines(times, history, results = []) {
 
 /**
  * Record this gate's stage times and return its IMPROVE lines (REQ-GATE-46). One row per gate in
- * `gate-times.jsonl` beside the receipts: { repo, card, head, pass, at, checks: { stage: ms } }.
+ * `gate-times.jsonl` beside the receipts: { repo, card, head, pass, at, checks: { stage: ms }, scope? }, `scope` the
+ * mode of the head test step's scope when it has one (REQ-GATE-106).
  */
 export function recordGateTimes(file, { repo, card, head, pass, results, waitMs = 0 }) {
   const checks = checkTimes(results);
@@ -103,7 +104,8 @@ export function recordGateTimes(file, { repo, card, head, pass, results, waitMs 
   const id = repoIdOf(repo);
   const history = readJsonl(file).filter((r) => r.repo === id);
   const lines = [...waitLines(waitMs), ...improveLines(checks, history, results)];
-  appendJsonl(file, { repo: id, card, head, pass, at: new Date().toISOString(), waitMs, checks });
+  const scope = results.find((r) => r.scope?.mode)?.scope.mode;
+  appendJsonl(file, { repo: id, card, head, pass, at: new Date().toISOString(), waitMs, checks, ...(scope ? { scope } : {}) });
   return lines;
 }
 
