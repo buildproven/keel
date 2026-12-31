@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { loadConfig } from './config.js';
 import { cardBase } from './defaults.js';
@@ -27,6 +27,29 @@ import { UsageError } from './usage.js';
 export const nightlyFile = () => join(stateDir(), 'nightly.jsonl');
 
 const minutes = (ms) => (ms / 60000).toFixed(1);
+
+/** One spelling of a repo path, so a symlinked temp dir or a relative `--repo` names the same repo as its row. */
+const canonical = (p) => (existsSync(p) ? realpathSync(p) : resolve(p));
+
+/** A night that found main red: a result (REQ-SUITE-4's `pass: null` is none) that failed and was not flaky (REQ-SUITE-5). */
+const isRed = (n) => n.pass === false && !n.flaky;
+
+/**
+ * The hold a red main puts on the repo's build queue (REQ-POLL-4, REQ-SHIP-44), read by `keel poll` and `keel ship`.
+ * When the newest `nightly.jsonl` row of `repo` with a result is red and names the issue it filed or commented on
+ * (REQ-SUITE-2), returns `{ sha, issue }`: `sha` the first night of that run of red nights, `issue` the newest row's
+ * issue. Otherwise (no row, green, flaky, or red with no issue, as when filing failed) returns null. A no-result night
+ * (the machine slept, REQ-SUITE-4) says nothing about main, so it is passed over.
+ */
+export function redMain(repo) {
+  const here = canonical(repo);
+  const nights = readJsonl(nightlyFile()).filter((n) => typeof n.repo === 'string' && n.pass !== null && canonical(n.repo) === here);
+  const last = nights.at(-1);
+  if (!last || !isRed(last) || !last.issue) return null;
+  let first = nights.length - 1;
+  while (first > 0 && isRed(nights[first - 1])) first -= 1;
+  return { sha: nights[first].sha, issue: last.issue };
+}
 
 /** Why a failed run is no test result (REQ-SUITE-4): a failed install, a timeout, a signal, or exit 126 or 127; else null. */
 const noResultWhy = (r, installed, limit) =>
@@ -297,7 +320,7 @@ export async function nightly({
   });
   // The scoped gates in the range that skipped a red file (REQ-SUITE-7): only for a night REQ-SUITE-2 files.
   const misses = run.pass === false && !run.flaky && run.files.length && green ? selectionMisses(repo, green.sha, sha, run.files) : null;
-  appendJsonl(nightlyFile(), {
+  const row = {
     repo: resolve(repo),
     sha,
     branch,
@@ -308,11 +331,17 @@ export async function nightly({
     ...bisectFields(found),
     ...(misses ? { misses } : {}),
     at: new Date().toISOString(),
-  });
+  };
+  // The night's row, with the issue filed or commented on when there is one (REQ-POLL-4, REQ-SHIP-44 read it).
+  const record = (issue = null) => appendJsonl(nightlyFile(), { ...row, ...(issue ? { issue } : {}) });
   const state = run.pass ? 'pass' : run.slept ? 'no result' : 'red';
   out(`keel nightly: ${basename(resolve(repo))} ${sha.slice(0, 7)} ${state} in ${minutes(run.ms)} min`);
-  if (run.pass) return 0;
+  if (run.pass) {
+    record();
+    return 0;
+  }
   if (run.slept) {
+    record();
     // Both runs failed while the machine slept: the tests' own wall-clock limits ran out, which is no regression (REQ-GATE-122).
     out(
       `keel nightly: not filed: the machine slept ${run.slept.map(sleptTime).join(', then ')} during two runs of the suite, and both failed: no test result; run it again with the machine awake`,
@@ -320,6 +349,7 @@ export async function nightly({
     return 3;
   }
   if (run.flaky) {
+    record();
     // The red files all passed alone on the same checkout (REQ-SUITE-5): recorded, never filed; quarantine is another card's work.
     out(`keel nightly: ${basename(resolve(repo))} ${sha.slice(0, 7)} flaky: ${run.flaky.join(', ')}`);
     return 0;
@@ -328,20 +358,24 @@ export async function nightly({
     out(`keel nightly: ${found.stopped ? `bisect stopped: ${found.stopped}` : `firstBad ${found.sha.slice(0, 7)} ${found.subject}`}`);
   const { missing, project } = filingTarget(config, env);
   if (missing.length) {
+    record();
     out(`keel nightly: not filed: ${missing.join(' and ')}`);
     return 1;
   }
+  let issue = null;
   try {
-    const issue = await file({
+    issue = await file({
       client: client ?? linearHttpClient(),
       project,
       night: { sha, branch, files: run.files, output: run.output, found, misses },
       prior,
       ms: run.ms,
     });
-    out(`keel nightly: ${issue.filed ? 'filed' : 'still red, commented on'} ${issue.id}`);
   } catch (e) {
     out(`keel nightly: filing failed: ${e.message}`);
   }
+  // Recorded after the filing so the row names its issue; a failed filing is recorded too, with none (REQ-SUITE-3).
+  record(issue?.id);
+  if (issue) out(`keel nightly: ${issue.filed ? 'filed' : 'still red, commented on'} ${issue.id}`);
   return 1;
 }

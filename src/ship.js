@@ -1,6 +1,7 @@
-// keel ship: merge ready branches through a per-repo merge train around `keel gate --status` (DESIGN REQ-SHIP-1..25, 30, 31, 42).
+// keel ship: merge ready branches through a per-repo merge train around `keel gate --status` (DESIGN REQ-SHIP-1..25, 30, 31, 42, 44).
 //   keel ship <repo-dir> [<branch>...]                               one train: every queued branch and every local branch
 //                                                                     with an open PR (or only the named branches), ONE gate, ONE PR
+//   keel ship --red-main <repo-dir> [<branch>...]                    the same while the main nightly is red (REQ-SHIP-44)
 //   keel ship add <repo-dir> <branch> <card.md> <pr-title> <body.md>  queue a branch with its keel card and PR text
 //   keel ship status [<repo-dir>]                                     queues, the running train, the last results
 //   SHIP_STATE_DIR (default ~/.local/state/keel/ship), SHIP_TMPDIR, SHIP_POLL_MS, SHIP_STOP_GRACE_MS override the defaults (tests)
@@ -28,6 +29,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { recurClass } from './config.js';
 import { checkEnv } from './env.js';
 import { stateDir as keelStateDir } from './ledger.js';
+import { redMain } from './nightly.js';
 import { builtCardFile } from './run.js';
 import { OPEN_HOLD_MS, fixedSlots, withGateSlot } from './slots.js';
 
@@ -838,7 +840,8 @@ async function gate(ctx, wt, members, id, status) {
   const card = join(dir, `train-${id}.md`);
   writeFileSync(card, combinedCard(id, members, heldOut, ctx.config.heldOutRequired ?? ['M', 'L']));
   const args = ['gate', '--base', `origin/${ctx.base}`, '--card', card, '--repo', wt, ...(status ? ['--status'] : [])];
-  log(`gate ${id}: keel ${args.join(' ')} (${members.length} branch${members.length === 1 ? '' : 'es'})`);
+  const anyway = ctx.redMain ? `; --red-main: main red since ${ctx.redMain.sha.slice(0, 7)} (${ctx.redMain.issue})` : ''; // REQ-SHIP-44
+  log(`gate ${id}: keel ${args.join(' ')} (${members.length} branch${members.length === 1 ? '' : 'es'}${anyway})`);
   let r;
   try {
     r = await runStoppable('keel', args, { cwd: wt, echo: true }); // a signal stops the gate and ship (REQ-SHIP-42)
@@ -1196,7 +1199,7 @@ export function mergedBranches(repoDir) {
 function record(ctx, result) {
   appendFileSync(
     join(stateDir(ctx.name), 'results.jsonl'),
-    `${JSON.stringify({ at: new Date().toISOString(), base: ctx.base, ...result })}\n`,
+    `${JSON.stringify({ at: new Date().toISOString(), base: ctx.base, ...(ctx.redMain ? { redMain: ctx.redMain } : {}), ...result })}\n`,
   );
 }
 
@@ -1207,7 +1210,23 @@ function markFailed(ctx, member, train, stage) {
   writeFileSync(file, JSON.stringify(failed, null, 2));
 }
 
-async function ship(repoDir, named) {
+/**
+ * REQ-SHIP-44: while the repo's main nightly is red with its fix issue named (`redMain`, REQ-POLL-4), a train of any
+ * other branch would stack more changes on a break the gates did not see. Returns the held line, or null when the train
+ * may go: main is not red, the train is only `keel/<ID>` of that issue, or `--red-main` was given (then `ctx.redMain`
+ * is set, so the train's gate line and results name it).
+ */
+function heldByRedMain(ctx, members, anyway) {
+  const red = redMain(ctx.primary);
+  if (!red || !members.length || members.every((m) => m.branch === `keel/${red.issue}`)) return null;
+  if (anyway) {
+    ctx.redMain = red;
+    return null;
+  }
+  return `keel ship: held: main red since ${red.sha.slice(0, 7)} (${red.issue}): merge the fix first, or pass --red-main to ship anyway`;
+}
+
+async function ship(repoDir, named, { redMainOk = false } = {}) {
   const info = repoInfo(repoDir);
   const lock = acquire(info.name);
   const scratch = mkdtempSync(join(process.env.SHIP_TMPDIR ?? tmpdir(), 'ship-'));
@@ -1230,6 +1249,11 @@ async function ship(repoDir, named) {
     const ctx = { ...info, base, scratch, config: keelConfig(info.primary, base) };
     const report = { merged: [], skipped: [], culprits: [], prs: [], dropped: [] };
     let members = collect(ctx, named, report);
+    const held = heldByRedMain(ctx, members, redMainOk);
+    if (held) {
+      process.stderr.write(`${held}\n`);
+      return 4;
+    }
     while (members.length) {
       await checkpoint(); // a signal during a sync step: push and gate no train (REQ-SHIP-42)
       const id = trainId(info.primary, info.name);
@@ -1399,6 +1423,7 @@ function status(repoDir) {
 }
 
 const USAGE = `usage: keel ship <repo-dir> [<branch>...]
+       keel ship --red-main <repo-dir> [<branch>...]
        keel ship add <repo-dir> <branch> <card.md> <pr-title> <body.md>
        keel ship status [<repo-dir>]`;
 
@@ -1417,13 +1442,18 @@ function main(argv) {
     status(rest[0]);
     return 0;
   }
-  return ship(cmd, rest);
+  // REQ-SHIP-44: `--red-main` ships a train while the main nightly is red; it is a train option, anywhere after `ship`.
+  const args = [cmd, ...rest];
+  const [repoDir, ...named] = args.filter((a) => a !== '--red-main');
+  if (!repoDir) throw new ShipError(USAGE, 2);
+  return ship(repoDir, named, { redMainOk: args.includes('--red-main') });
 }
 
 /**
  * `keel ship <args>` (REQ-SHIP-24): the arguments after `ship`, as given; returns the exit status, for a train as a
  * Promise (REQ-SHIP-42), for `add` and `status` at once. A ship failure is one `ship: <message>` line on stderr with its
- * own status (2 usage, 3 busy, 130 stopped by a signal, else 1); any other error is thrown.
+ * own status (2 usage, 3 busy, 130 stopped by a signal, else 1); a train held by a red main nightly exits 4 (REQ-SHIP-44);
+ * any other error is thrown.
  */
 export function shipCli(argv) {
   const failed = (e) => {
