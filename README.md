@@ -149,6 +149,10 @@ Defaults: `src/config.js`.
 
 `testScope`, `regressionTests`, `fullSuitePaths` and `fullSuiteOverFiles` set which tests a change needs: the full suite on a trigger (a changed lockfile, more than 50 changed paths, …), else the tests the change reaches (DESIGN §6.7). No gate uses them yet.
 
+`keel doctor` prints the scope the repo's gates use, with the reason: `INFO test scope: full (no testFilesCommand)`, `runner (…)`, or `affected (…)`.
+
+A `keel ship` train of two or more branches asks for the full suite (`testScope: full` on its card): each branch passed its gate on its own affected tests only.
+
 `generated` maps a committed build output to the command that builds it (`{"dist/mcp.mjs": "npm run bundle"}`): when it is the only file two branches conflict in, `keel ship` rebuilds it on the train instead of skipping the branch.
 
 Optional `priceInPerM` / `priceOutPerM` / `priceCachedPerM` (USD per million tokens; the last for cache reads) on a tier let `keel report --value` show what the same tokens would have cost at the top tier.

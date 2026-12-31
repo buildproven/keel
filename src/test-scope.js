@@ -52,11 +52,24 @@ export function chainsCommands(text) {
   return false;
 }
 
-/** The test command, or a package.json script on base it runs, chains commands (REQ-GATE-103). */
+/** The first text that chains commands: the test command, or a package.json script on base it runs; else null (REQ-GATE-103). */
 function chainedTestCommand({ repo, base, config }) {
   const pkg = showFile(base, 'package.json', repo);
   const scripts = pkg === null ? {} : (JSON.parse(pkg).scripts ?? {});
-  return scriptWalk(scripts, [config.testCommand]).texts.some(chainsCommands);
+  return scriptWalk(scripts, [config.testCommand]).texts.find(chainsCommands) ?? null;
+}
+
+/**
+ * The scope that the repo's `keel.json` on `base` sets before any change is read (REQ-GATE-103, REQ-CLI-28):
+ * `{ mode: 'full', trigger }` for the `config`, `no-files-command`, or `chained-test-command` trigger (that one also has
+ * `command`, the chained text), else `{ mode: 'runner' }` with `testScope` "runner", else `{ mode: 'affected' }`.
+ */
+export function repoScope({ repo, base, config }) {
+  if (config.testScope === 'full') return { mode: 'full', trigger: 'config' };
+  if (config.testFilesCommand === null) return { mode: 'full', trigger: 'no-files-command' };
+  const command = config.testScope === null ? chainedTestCommand({ repo, base, config }) : null;
+  if (command !== null) return { mode: 'full', trigger: 'chained-test-command', command };
+  return { mode: config.testScope === 'runner' ? 'runner' : 'affected' };
 }
 
 /**
@@ -190,9 +203,8 @@ function reachingTests(edges, tests, changed) {
 export function testScope(ctx) {
   const { repo, from, base, head, config, card, changed } = ctx;
   const full = (trigger, path) => ({ mode: 'full', trigger, ...(path === undefined ? {} : { path }) });
-  if (config.testScope === 'full') return full('config');
-  if (config.testFilesCommand === null) return full('no-files-command');
-  if (config.testScope === null && chainedTestCommand(ctx)) return full('chained-test-command');
+  const set = repoScope(ctx);
+  if (set.mode === 'full') return full(set.trigger);
   if (card?.testScope === 'full') return full('card');
   // changedFiles reads a rename as a delete and an add, so both sides count.
   if (changed.length > config.fullSuiteOverFiles) return full('too-many-paths');
