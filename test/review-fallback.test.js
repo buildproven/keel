@@ -32,7 +32,10 @@ test('REQ-GATE-22 when the reviewer is unavailable, the strongest tier of anothe
   assert.equal(review(r).reviewer, 'exec/exec-claude/high');
   assert.deepEqual(review(r).fallback, { from: 'exec/exec-codex/high', status: 'no verdict' });
   assert.equal(gateState(r), 'success');
-  assert.equal(gateDescription(r, { review: true }), 'passed; review by exec/exec-claude/high (fallback: exec/exec-codex/high no verdict)');
+  assert.equal(
+    gateDescription(r, { review: true }),
+    'passed; scope: full (no-files-command); review by exec/exec-claude/high (fallback: exec/exec-codex/high no verdict)',
+  );
 });
 
 test('REQ-GATE-22 a fallback reviewer blocks like any reviewer', () => {

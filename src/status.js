@@ -2,6 +2,8 @@ import { exec } from './git.js';
 import { outLine } from './review.js';
 
 export const GATE_CONTEXT = 'keel/gate';
+/** GitHub shows at most this many characters of a status description. */
+const MAX = 140;
 
 /** The review-unavailable problem when that is the only reason a gate failed, else undefined. */
 const unavailable = (receipt) =>
@@ -28,14 +30,31 @@ export function gateDescription(receipt, config) {
     return `failed at ${failed.name}${rule ? `: ${rule}` : ''}`.slice(0, 140);
   }
   const review = receipt.results.find((r) => r.name === 'review');
-  return (
-    review
-      ? `passed; review by ${review.reviewer}${review.fallback ? ` (fallback: ${review.fallback.from} ${review.fallback.status})` : ''}`
-      : config.review
-        ? 'passed'
-        : 'passed; review off in keel.json'
-  ).slice(0, 140);
+  const rest = review
+    ? `; review by ${review.reviewer}${review.fallback ? ` (fallback: ${review.fallback.from} ${review.fallback.status})` : ''}`
+    : config.review
+      ? ''
+      : '; review off in keel.json';
+  const scope = receipt.results.find((r) => r.scope?.mode)?.scope;
+  if (!scope) return `passed${rest}`.slice(0, 140);
+  // REQ-GATE-106: CI reads `scope: <mode>` (machine-setup REQ-CISCOPE-12), so a long path is cut first, then the
+  // reviewer text, and the mode always stays.
+  const text = (path) => `passed; scope: ${scopeText(scope, path)}${rest}`;
+  let line = text(scope.path);
+  if (line.length > MAX && scope.path !== undefined) {
+    const room = scope.path.length - (line.length - MAX) - 1;
+    line = text(room > 0 ? `…${scope.path.slice(-room)}` : undefined);
+  }
+  return line.slice(0, MAX);
 }
+
+/** The scope words of a passing status (REQ-GATE-106): `full (<trigger>[: <path>])`, `affected (<n> files)`, `runner (<n> paths)`. */
+const scopeText = (scope, path) =>
+  scope.mode === 'affected'
+    ? `affected (${scope.files.length} files)`
+    : scope.mode === 'runner'
+      ? `runner (${scope.paths} paths)`
+      : `full (${scope.trigger}${path === undefined ? '' : `: ${path}`})`;
 
 /**
  * Post the `keel/gate` commit status on the gated SHA (REQ-RUN-23, REQ-CLI-10). A branch protection rule that requires

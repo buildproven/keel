@@ -148,7 +148,15 @@ Defaults: `src/config.js`.
 | `fixLowFindings` | `false` | `true` gives a passing `bug` or `feature` attempt one corrective turn on its non-blocking review notes before it is accepted                                                                                                                        |
 | `quarantine`     | `[]`    | `{ "file", "card", "until": "YYYY-MM-DD" }` entries, read from base: a head test step that fails on its run and its retry only in listed files whose `until` is today or later passes marked `quarantined`; `keel doctor` fails on an expired entry |
 
-`testScope`, `regressionTests`, `fullSuitePaths` and `fullSuiteOverFiles` set which tests a change needs: the full suite on a trigger (a changed lockfile, more than 50 changed paths, …), else the tests the change reaches (DESIGN §6.7). The gate does not pick the affected tests yet; it only tells the test command the scope:
+`testScope`, `regressionTests`, `fullSuitePaths` and `fullSuiteOverFiles` set which tests a change needs: the full suite on a trigger (a changed lockfile, more than 50 changed paths, …), else the tests the change reaches (DESIGN §6.7). What the head test step runs (the `checks` entry whose command is `testCommand`, or `regression-on-head`):
+
+- `full` (a trigger, `testScope: "full"`, or no `testFilesCommand`): `testCommand`, the whole suite.
+- `runner` (`testScope: "runner"`): `testCommand`, which scopes itself by `KEEL_CHANGED_PATHS` (below).
+- `affected` (`testScope` null or `"affected"`): `testFilesCommand` with the affected test files only: the changed tests, the base tests that reach a changed path, and the `regressionTests` globs. With no such file, no command runs and the step passes with `ran: false`. The REQ-GATE-18 retry and the load-flaky rerun run the same scoped command.
+
+The receipt's `test` result has `scope` (`{ mode: "affected", files }`, `{ mode: "runner", paths }`, or `{ mode: "full", trigger, path }`), the stage line ends `(scope: affected, 2 files)`, each `gate-times.jsonl` row has `scope: "<mode>"`, and a passing `keel/gate` status reads `passed; scope: full (full-suite-path: package-lock.json); review by …`. CI can skip its own test run only on `scope: full`; after a scoped gate it runs the whole suite. In affected scope the red proof runs only the new test files on base when a `node --test` glob of `testCommand` matches them, or, for another runner, when the scoped run's output names them.
+
+The test command also gets the scope:
 
 When no full-suite trigger holds, every gate run of `testCommand` or `testFilesCommand` gets `KEEL_CHANGED_PATHS`: each path the change adds, modifies, deletes, or renames (both sides), from the merge base, sorted, one per line. On a trigger, with more than 64 KiB of paths, or with a newline in a path, it is unset, and the receipt's `test` result says why (`changedPaths: "unset"`, `changedPathsReason`); otherwise it holds the count (`changedPaths: 5`). Checks, `install`, `acceptance`, `mutation`, held-out runs and `keel test` never get it, nor a value from the shell that started Keel. A repo that scopes its suite by it (`testScope: "runner"`) keeps the scope rule in a file the gate locks (the runner file, or `verificationPaths`), so a candidate cannot narrow its own gate, and runs everything when the variable is unset.
 
