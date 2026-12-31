@@ -53,6 +53,17 @@ test('REQ-PLAN-10 with every tier off lastResort reserved, keel run starts no wo
   assert.match(log.join('\n'), /tier 2 skipped: codex is a last resort/);
 });
 
+test('REQ-PLAN-10 the stop comes before the held-out author, so a card that needs held-out tests spends nothing on Codex', () => {
+  const { dir } = fixtureRepo();
+  const log = [];
+  const held = config({ lastResort: ['codex'], heldOutRequired: ['S'], heldOutAuthorTier: 2 });
+  const r = run({ repo: dir, card, config: held, reserved: CLAUDE_RESERVED, log: (m) => log.push(m) });
+  assert.equal(r.stopped, 'quota', r.failure);
+  assert.equal(calls().length, 0, 'no worker starts');
+  assert.doesNotMatch(log.join('\n'), /^held-out author/m);
+  assert.equal(g(dir, 'branch', '--list', r.branch), '');
+});
+
 test('REQ-PLAN-10 with lastResort empty, the same reserve starts the card on the Codex tier as before', () => {
   const { dir } = fixtureRepo();
   const r = run({ repo: dir, card, config: config({ lastResort: [] }), reserved: CLAUDE_RESERVED });
