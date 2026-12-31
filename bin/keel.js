@@ -28,6 +28,7 @@ import { audit } from '../src/audit.js';
 import { bench, benchCardsFile, benchOptions, readBenchCards } from '../src/bench.js';
 import { chain, chainSteps, memoryLine, spawnRun, spawnShip } from '../src/chain.js';
 import { keelTest } from '../src/keel-test.js';
+import { nightly } from '../src/nightly.js';
 import { authorFamily, fallbackReviewers, family, label, reviewerFor, windowFallback } from '../src/review.js';
 import { readPlan, savePlan } from '../src/plan.js';
 import { spendFile, windowLine, windowLines, windowUse } from '../src/window.js';
@@ -116,6 +117,11 @@ const USAGE = `keel — quality gate that picks the model
                                                                origin's default branch)
   keel test [--repo <dir>]                                   run testCommand in the working tree inside a machine-wide gate
                                                                slot; exits with its exit code
+  keel nightly [--repo <dir>]                                fetch origin, run testCommand (the whole suite) on its default
+                                                               branch in a gate slot, record the night in nightly.jsonl; red:
+                                                               file one Bug card with the commit range since the last green
+                                                               night (needs LINEAR_API_KEY and linearProject); exit 1 when red,
+                                                               3 when the machine slept through both runs (no result)
   keel clean [--force | --auto]                               list parked worktrees; --force removes the clean ones;
                                                               --auto removes the finished ones (also before every run and poll)`;
 
@@ -181,7 +187,7 @@ const isDirectory = (p) => {
 };
 const log = (m) => process.stderr.write(`keel: ${m}\n`);
 /** The commands that read keel.json from git, so they need a git work tree (REQ-CLI-18). */
-const REPO_COMMANDS = ['gate', 'run', 'poll', 'doctor', 'audit', 'test'];
+const REPO_COMMANDS = ['gate', 'run', 'poll', 'doctor', 'audit', 'test', 'nightly'];
 /** True when dir is inside a git work tree; a bare repo or a plain directory is not (REQ-CLI-18). Git that cannot start throws. */
 const insideWorkTree = (dir) => {
   const r = exec('git', ['rev-parse', '--is-inside-work-tree'], dir);
@@ -213,7 +219,10 @@ if (shipArgs) {
   // An issue ID that is not a file builds that Linear issue (REQ-CLI-8).
   const isIssueRun = command === 'run' && ISSUE_ID.test(arg ?? '') && !existsSync(arg);
   try {
-    if (['init', 'gate', 'run', 'poll', 'check-card', 'doctor', 'audit', 'test', 'bench'].includes(command) && !isDirectory(repo)) {
+    if (
+      ['init', 'gate', 'run', 'poll', 'check-card', 'doctor', 'audit', 'test', 'nightly', 'bench'].includes(command) &&
+      !isDirectory(repo)
+    ) {
       throw new UsageError(`--repo ${repo} is not a directory`);
     }
     // Commands that read keel.json from git need a work tree; outside one, say so instead of a git stack trace (REQ-CLI-18).
@@ -464,6 +473,11 @@ if (shipArgs) {
       // Builders run their tests through a gate slot, so every test run on the machine queues (REQ-SLOT-2).
       if (arg !== undefined) throw new UsageError('test takes no argument; it runs testCommand from keel.json at HEAD');
       process.exitCode = keelTest({ repo, config: loadConfig(repo, 'HEAD'), slotDir: join(stateDir(), 'locks'), log });
+    } else if (command === 'nightly') {
+      // The whole suite on origin's default branch, once a day, and one card when it is red (REQ-SUITE-1..4).
+      if (arg !== undefined)
+        throw new UsageError("nightly takes no argument; it runs testCommand from keel.json on origin's default branch");
+      process.exitCode = await nightly({ repo, log });
     } else if (command === 'clean' && values.auto) {
       if (values.force) throw new UsageError('clean takes --force or --auto, not both');
       autoClean({ log });

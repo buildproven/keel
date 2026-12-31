@@ -1519,13 +1519,13 @@ async function reportRun({ repo, base, config, client, issue, result, log, proje
 }
 
 /** Whether `text` names every red file (REQ-POLL-1, -2), or, with none named, is the suite's fix card title. */
-const namesRed = (text, files, title) => (files.length ? files.every((f) => text.includes(f)) : text.includes(title));
+export const namesRed = (text, files, title) => (files.length ? files.every((f) => text.includes(f)) : text.includes(title));
 
 /** A code fence longer than any backtick run in `text`, so the output tail cannot close it (REQ-POLL-1). */
 const fenceFor = (text) => '`'.repeat(Math.max(3, ...[...text.matchAll(/`+/g)].map((m) => m[0].length + 1)));
 
 /** The fix card for a base red on `branch` (REQ-POLL-1): a Bug card scoped to the red files, with the output tail. */
-function baseRedCard(source, { files, output, branch, base }) {
+export function baseRedCard(source, { files, output, branch, base }) {
   const title = baseRedTitle(files, branch);
   const named = files.length ? files.map((f) => `\`${f}\``).join(', ') : 'the test command';
   const tailText = trim(output, 2000) ?? '';
@@ -1543,7 +1543,7 @@ function baseRedCard(source, { files, output, branch, base }) {
 }
 
 /** "Fix <file> red on <branch>" (REQ-POLL-1); more files name the first and the count, none names the suite. */
-const baseRedTitle = (files, branch) =>
+export const baseRedTitle = (files, branch) =>
   `Fix ${files.length ? `${files[0]}${files.length > 1 ? ` and ${files.length - 1} more` : ''}` : 'the test suite'} red on ${branch}`;
 
 /**
