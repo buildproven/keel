@@ -147,7 +147,9 @@ Defaults: `src/config.js`.
 | `fixLowFindings` | `false` | `true` gives a passing `bug` or `feature` attempt one corrective turn on its non-blocking review notes before it is accepted                                                                                                                        |
 | `quarantine`     | `[]`    | `{ "file", "card", "until": "YYYY-MM-DD" }` entries, read from base: a head test step that fails on its run and its retry only in listed files whose `until` is today or later passes marked `quarantined`; `keel doctor` fails on an expired entry |
 
-`testScope`, `regressionTests`, `fullSuitePaths` and `fullSuiteOverFiles` set which tests a change needs: the full suite on a trigger (a changed lockfile, more than 50 changed paths, …), else the tests the change reaches (DESIGN §6.7). No gate uses them yet.
+`testScope`, `regressionTests`, `fullSuitePaths` and `fullSuiteOverFiles` set which tests a change needs: the full suite on a trigger (a changed lockfile, more than 50 changed paths, …), else the tests the change reaches (DESIGN §6.7). The gate does not pick the affected tests yet; it only tells the test command the scope:
+
+When no full-suite trigger holds, every gate run of `testCommand` or `testFilesCommand` gets `KEEL_CHANGED_PATHS`: each path the change adds, modifies, deletes, or renames (both sides), from the merge base, sorted, one per line. On a trigger, with more than 64 KiB of paths, or with a newline in a path, it is unset, and the receipt's `test` result says why (`changedPaths: "unset"`, `changedPathsReason`); otherwise it holds the count (`changedPaths: 5`). Checks, `install`, `acceptance`, `mutation`, held-out runs and `keel test` never get it, nor a value from the shell that started Keel. A repo that scopes its suite by it (`testScope: "runner"`) keeps the scope rule in a file the gate locks (the runner file, or `verificationPaths`), so a candidate cannot narrow its own gate, and runs everything when the variable is unset.
 
 `keel doctor` prints the scope the repo's gates use, with the reason: `INFO test scope: full (no testFilesCommand)`, `runner (…)`, or `affected (…)`.
 

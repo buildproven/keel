@@ -1,12 +1,12 @@
-// keel ship: merge ready branches through a per-repo merge train around `keel gate --status` (DESIGN REQ-SHIP-1..25, 30, 31).
+// keel ship: merge ready branches through a per-repo merge train around `keel gate --status` (DESIGN REQ-SHIP-1..25, 30, 31, 42).
 //   keel ship <repo-dir> [<branch>...]                               one train: every queued branch and every local branch
 //                                                                     with an open PR (or only the named branches), ONE gate, ONE PR
 //   keel ship add <repo-dir> <branch> <card.md> <pr-title> <body.md>  queue a branch with its keel card and PR text
 //   keel ship status [<repo-dir>]                                     queues, the running train, the last results
-//   SHIP_STATE_DIR (default ~/.local/state/keel/ship), SHIP_TMPDIR, SHIP_POLL_MS override the defaults (tests)
+//   SHIP_STATE_DIR (default ~/.local/state/keel/ship), SHIP_TMPDIR, SHIP_POLL_MS, SHIP_STOP_GRACE_MS override the defaults (tests)
 // Never force-pushes, never merges as an admin, never bypasses hooks. Re-running is safe: merged branches leave the queue.
 // Moved from machine-setup's `scripts/ship.mjs` with its behavior unchanged (REQ-SHIP-24).
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   appendFileSync,
   constants,
@@ -67,10 +67,12 @@ const NET_WAIT_MS = Number(process.env.SHIP_NET_WAIT_MS ?? 15000);
 const NET_ERROR =
   /Connection reset by peer|HTTP2 framing layer|Could not resolve host|Failed to connect to|Connection timed out|Operation timed out|TLS handshake timeout|i\/o timeout|unexpected disconnect|early EOF|unexpected EOF|The requested URL returned error: 50[234]|HTTP 50[234]|error connecting to api\.github\.com/i;
 
+// `gh pr create` is not tried again: GitHub can open the PR and still fail the call (REQ-SHIP-11 handles it).
+const retries = (cmd, args) => (cmd === 'git' || cmd === 'gh') && !(cmd === 'gh' && args[0] === 'pr' && args[1] === 'create');
+
 function run(cmd, args, { cwd, allowFail = false, input, env } = {}) {
   let r;
-  // `gh pr create` is not tried again here: GitHub can open the PR and still fail the call (REQ-SHIP-11 handles it).
-  const retry = (cmd === 'git' || cmd === 'gh') && !(cmd === 'gh' && args[0] === 'pr' && args[1] === 'create');
+  const retry = retries(cmd, args);
   for (let attempt = 1; ; attempt++) {
     r = spawnSync(cmd, args, { cwd, encoding: 'utf8', input, env, maxBuffer: 64 * 1024 * 1024 });
     if (r.error || r.status === 0 || !retry || attempt >= NET_TRIES || !NET_ERROR.test(`${r.stderr}${r.stdout}`)) break;
@@ -87,6 +89,99 @@ function run(cmd, args, { cwd, allowFail = false, input, env } = {}) {
 }
 const git = (cwd, ...args) => run('git', args, { cwd }).stdout.trim();
 const gitOk = (cwd, ...args) => run('git', args, { cwd, allowFail: true }).status === 0;
+
+// ---- stop on a signal (REQ-SHIP-42) ----------------------------------------------------------------------------------
+// Node runs no signal listener inside `spawnSync` (REQ-GATE-110), so the long commands (each gate, `gh pr checks --watch`)
+// and the waits run async: a signal reaches the listener while they run, and at the next `checkpoint` after a sync step.
+
+const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+// After the signal, a command has this long to end before it gets SIGKILL: `keel gate` ends at once (REQ-GATE-110), and
+// 10 s keeps ship well inside the 30 s it has to end [no standard]; SHIP_STOP_GRACE_MS overrides it (tests).
+const STOP_GRACE_MS = Number(process.env.SHIP_STOP_GRACE_MS ?? 10000);
+// The signal this ship got (null: none), the async commands running, and the waits to end early.
+const halt = { signal: null, children: new Set(), wakes: new Set() };
+
+class Stopped extends ShipError {
+  constructor(signal) {
+    super(`stopped by ${signal}; no further gate started and every member stays queued`, 130);
+  }
+}
+
+/** The signal listener: give each running command the signal (SIGKILL after STOP_GRACE_MS) and end every wait. */
+function stopOn(signal) {
+  log(`got ${signal}: stopping`);
+  halt.signal ??= signal;
+  for (const child of halt.children) {
+    child.kill(signal);
+    child.killTimer ??= setTimeout(() => child.kill('SIGKILL'), STOP_GRACE_MS);
+  }
+  for (const wake of halt.wakes) wake();
+}
+
+/** Let a signal that came during a sync step run its listener, then stop if one did. */
+async function checkpoint() {
+  await new Promise((done) => setImmediate(done));
+  if (halt.signal) throw new Stopped(halt.signal);
+}
+
+/** Wait `ms`; a signal ends the wait at once and stops ship. */
+async function pause(ms) {
+  if (ms > 0)
+    await new Promise((done) => {
+      const wake = () => {
+        clearTimeout(timer);
+        halt.wakes.delete(wake);
+        done();
+      };
+      const timer = setTimeout(wake, ms);
+      halt.wakes.add(wake);
+    });
+  await checkpoint();
+}
+
+/** One run of `cmd` that a signal can reach: `{ status, stdout, stderr }`, or `{ error }` when it cannot start. */
+function spawnStoppable(cmd, args, cwd) {
+  return new Promise((done) => {
+    const child = spawn(cmd, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    halt.children.add(child);
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', (d) => (stdout += d));
+    child.stderr.setEncoding('utf8').on('data', (d) => (stderr += d));
+    const end = (result) => {
+      halt.children.delete(child);
+      clearTimeout(child.killTimer);
+      done(result);
+    };
+    child.once('error', (error) => end({ status: null, stdout, stderr, error }));
+    child.once('close', (status) => end({ status, stdout, stderr }));
+  });
+}
+
+/**
+ * `run(cmd, args, { cwd, allowFail: true })` for a long command, async so a signal stops it (REQ-SHIP-42): any exit status
+ * is returned, a network error is tried again as in `run` (REQ-SHIP-16). `echo` prints the output when the command ends,
+ * also when a signal ended it. A signal throws `Stopped` once the command has ended.
+ */
+async function runStoppable(cmd, args, { cwd, echo = false } = {}) {
+  await checkpoint();
+  let r;
+  for (let attempt = 1; ; attempt++) {
+    r = await spawnStoppable(cmd, args, cwd);
+    if (halt.signal || r.error || r.status === 0 || !retries(cmd, args) || attempt >= NET_TRIES) break;
+    if (!NET_ERROR.test(`${r.stderr}${r.stdout}`)) break;
+    const wait = NET_WAIT_MS * attempt;
+    log(`network error on ${cmd} ${args[0]} (try ${attempt} of ${NET_TRIES}), trying again in ${Math.round(wait / 1000)} s`);
+    await pause(wait);
+  }
+  if (echo) {
+    const out = `${r.stdout}${r.stderr}`;
+    process.stdout.write(out.endsWith('\n') || !out ? out : `${out}\n`);
+  }
+  if (halt.signal) throw new Stopped(halt.signal);
+  if (r.error) throw new ShipError(`${cmd} could not run: ${r.error.message}`);
+  return r;
+}
 
 // ---- card ------------------------------------------------------------------------------------------------------------
 
@@ -737,17 +832,20 @@ function pushTrain(ctx, wt, id, branch) {
  * (REQ-SHIP-14). `timeout`: that line names the rule `command-timeout`, so the stage ran out of time (REQ-SHIP-38).
  * `slept`: it names the rule `host-slept`, so the machine slept through the stage's run and its rerun (REQ-SHIP-43).
  */
-function gate(ctx, wt, members, id, status) {
+async function gate(ctx, wt, members, id, status) {
   const dir = mkdtempSync(join(ctx.scratch, 'card-'));
   const heldOut = join(dir, 'heldout');
   const card = join(dir, `train-${id}.md`);
   writeFileSync(card, combinedCard(id, members, heldOut, ctx.config.heldOutRequired ?? ['M', 'L']));
   const args = ['gate', '--base', `origin/${ctx.base}`, '--card', card, '--repo', wt, ...(status ? ['--status'] : [])];
   log(`gate ${id}: keel ${args.join(' ')} (${members.length} branch${members.length === 1 ? '' : 'es'})`);
-  const r = run('keel', args, { cwd: wt, allowFail: true });
+  let r;
+  try {
+    r = await runStoppable('keel', args, { cwd: wt, echo: true }); // a signal stops the gate and ship (REQ-SHIP-42)
+  } finally {
+    rmSync(dir, { recursive: true, force: true }); // the exact mkdtemp directory made for this card
+  }
   const out = `${r.stdout}${r.stderr}`;
-  process.stdout.write(out.endsWith('\n') || !out ? out : `${out}\n`);
-  rmSync(dir, { recursive: true, force: true }); // the exact mkdtemp directory made for this card
   const line = /^(?:keel: )?FAIL (\S+)(.*)$/m.exec(out);
   const stage = line?.[1] ?? (r.status === 0 ? null : `exit ${r.status}`);
   const rule = (name) => r.status !== 0 && new RegExp(`"rule"\\s*:\\s*"${name}"`).test(line?.[2] ?? '');
@@ -755,12 +853,12 @@ function gate(ctx, wt, members, id, status) {
 }
 
 /** A train of the first `members` on a fresh worktree; returns the gate result (a sub-train of a train that merged cleanly). */
-function gatePrefix(ctx, members, id) {
+async function gatePrefix(ctx, members, id) {
   const wt = worktree(ctx);
   try {
     const { merged, conflicts } = mergeAll(wt, members, id, rebuildPolicy(ctx.config));
     if (conflicts.length || merged.length !== members.length) throw new ShipError(`bisect ${id}: the sub-train no longer merges cleanly`);
-    return gate(ctx, wt, members, id, false);
+    return await gate(ctx, wt, members, id, false);
   } finally {
     dropWorktree(ctx.primary, wt);
   }
@@ -770,7 +868,7 @@ function gatePrefix(ctx, members, id) {
  * The train failed: find the first member whose addition makes it fail, by halves (REQ-SHIP-6). The first half is gated
  * on its own; if it passes the culprit is in the second half, gated on top of the first; and so on. log2(n) gates.
  */
-function bisect(ctx, members, id, stage) {
+async function bisect(ctx, members, id, stage) {
   let lo = 0;
   let hi = members.length;
   let culpritStage = stage;
@@ -778,7 +876,7 @@ function bisect(ctx, members, id, stage) {
   while (hi - lo > 1) {
     const mid = Math.floor((lo + hi) / 2);
     const part = members.slice(0, mid);
-    const r = gatePrefix(ctx, part, `${id}-bisect-${++step}`);
+    const r = await gatePrefix(ctx, part, `${id}-bisect-${++step}`);
     if (r.slept) return r;
     log(`bisect ${id}: ${part.map((m) => m.branch).join(', ')} ${r.pass ? 'PASS' : `FAIL at stage ${r.stage}`}`);
     if (r.pass) lo = mid;
@@ -792,7 +890,7 @@ function bisect(ctx, members, id, stage) {
   // the first member is the culprit. When every member fails alone, the base or the environment (a broken check, every
   // reviewer out) is the likely cause and nobody is blamed. A lone member has nothing to compare with and is blamed.
   for (const m of members.slice(1)) {
-    const r = gatePrefix(ctx, [m], `${id}-bisect-${++step}`);
+    const r = await gatePrefix(ctx, [m], `${id}-bisect-${++step}`);
     if (r.slept) return r;
     log(`bisect ${id}: ${m.branch} alone ${r.pass ? 'PASS' : `FAIL at stage ${r.stage}`}`);
     if (r.pass) return { culprit: members[0], stage: culpritStage };
@@ -906,19 +1004,19 @@ function openThreads(cwd, pr) {
  * head meanwhile (its auto-merge fired, REQ-SHIP-33); a PR closed or merged at another head stops ship (REQ-SHIP-34).
  * A PR BLOCKED with every check passed and an unresolved review thread stops ship at once (REQ-SHIP-39).
  */
-function waitChecks(cwd, pr, sha) {
+async function waitChecks(cwd, pr, sha) {
   let unregistered = 0;
   let blocked = 0;
   let threadsUnread = false;
   for (;;) {
     // Watch every check, not only the required ones: a required aggregate check (games' `summary`) registers only after
     // the jobs it waits on finish, so `--required` can report nothing for longer than any fixed wait (REQ-SHIP-5).
-    const r = run('gh', ['pr', 'checks', pr, '--watch'], { cwd, allowFail: true });
+    const r = await runStoppable('gh', ['pr', 'checks', pr, '--watch'], { cwd }); // a signal keeps the train PR (REQ-SHIP-42)
     const out = `${r.stdout}${r.stderr}`;
     // A new PR reports no checks until CI registers them; GitHub calls a PR with no required checks CLEAN meanwhile,
     // so wait for checks to appear before asking it (REQ-SHIP-5). After 20 polls the repo has no checks at all.
     if (/no checks reported/i.test(out) && unregistered++ < 20) {
-      sleep(POLL_MS);
+      await pause(POLL_MS);
       continue;
     }
     // GitHub, not the check list, decides whether the PR can merge.
@@ -952,7 +1050,7 @@ function waitChecks(cwd, pr, sha) {
     if (++blocked > BLOCKED_POLLS) {
       throw new ShipError(`${pr} is still ${state} after every reported check passed and ${BLOCKED_POLLS} polls; the train PR stays open`);
     }
-    sleep(POLL_MS); // a required check has not registered yet
+    await pause(POLL_MS); // a required check has not registered yet
   }
 }
 
@@ -960,7 +1058,7 @@ function waitChecks(cwd, pr, sha) {
  * Open the train PR, retrying a failed `gh pr create` (REQ-SHIP-11). Before each retry it looks for an open PR from
  * the train branch, because GitHub can create the PR and still report an error; that PR is used, never a second one.
  */
-function createPr(ctx, branch, title, bodyFile) {
+async function createPr(ctx, branch, title, bodyFile) {
   for (let attempt = 1; ; attempt++) {
     const r = run('gh', ['pr', 'create', '--base', ctx.base, '--head', branch, '--title', title, '--body-file', bodyFile], {
       cwd: ctx.primary,
@@ -982,15 +1080,15 @@ function createPr(ctx, branch, title, bodyFile) {
       throw new ShipError(`gh pr create failed ${attempt} times (exit ${r.status}); ${branch} is pushed and gated:\n${tail}`);
     const wait = POLL_MS * 2 ** (attempt - 1);
     log(`gh pr create failed (try ${attempt} of ${CREATE_TRIES}), trying again in ${Math.round(wait / 1000)} s: ${tail.split('\n').pop()}`);
-    sleep(wait);
+    await pause(wait);
   }
 }
 
-function deliver(ctx, wt, members, id, branch) {
+async function deliver(ctx, wt, members, id, branch) {
   const sha = git(wt, 'rev-parse', 'HEAD');
   const bodyFile = join(dirname(wt), 'pr-body.md');
   writeFileSync(bodyFile, prBody(id, members));
-  const url = createPr(ctx, branch, prTitle(id, members), bodyFile);
+  const url = await createPr(ctx, branch, prTitle(id, members), bodyFile);
   log(`train PR ${url}`);
   // The gated head is recorded with the open PR, so a later run can finish this train when its checks pass (REQ-SHIP-12),
   // and `recorded` is the member list that run's row gives (REQ-LED-23).
@@ -1003,7 +1101,7 @@ function deliver(ctx, wt, members, id, branch) {
     head: sha,
     step: 'checks',
   });
-  const merged = waitChecks(ctx.primary, url, sha) === 'merged';
+  const merged = (await waitChecks(ctx.primary, url, sha)) === 'merged';
   finish(ctx, id, members, url, sha, merged);
   return { pr: url, sha };
 }
@@ -1091,7 +1189,7 @@ function markFailed(ctx, member, train, stage) {
   writeFileSync(file, JSON.stringify(failed, null, 2));
 }
 
-function ship(repoDir, named) {
+async function ship(repoDir, named) {
   const info = repoInfo(repoDir);
   const lock = acquire(info.name);
   const scratch = mkdtempSync(join(process.env.SHIP_TMPDIR ?? tmpdir(), 'ship-'));
@@ -1105,12 +1203,9 @@ function ship(repoDir, named) {
       release(lock);
     }
   };
-  const onSignal = () => {
-    cleanup();
-    process.exit(130);
-  };
-  process.once('SIGINT', onSignal);
-  process.once('SIGTERM', onSignal);
+  // REQ-SHIP-42: a signal stops the running gate and ship starts no other; the finally below cleans up, and shipCli exits 130.
+  halt.signal = null;
+  for (const s of SIGNALS) process.on(s, stopOn);
   try {
     git(info.primary, 'fetch', '-q', '--prune', 'origin');
     const base = defaultBranch(info.primary);
@@ -1118,6 +1213,7 @@ function ship(repoDir, named) {
     const report = { merged: [], skipped: [], culprits: [], prs: [], dropped: [] };
     let members = collect(ctx, named, report);
     while (members.length) {
+      await checkpoint(); // a signal during a sync step: push and gate no train (REQ-SHIP-42)
       const id = trainId(info.primary, info.name);
       const branch = `train/${id}`;
       writeState(ctx, { train: id, branch, members: members.map((m) => m.branch), step: 'merge' });
@@ -1132,11 +1228,11 @@ function ship(repoDir, named) {
         }
         writeState(ctx, { train: id, branch, members: merged.map((m) => m.branch), step: 'gate' });
         pushTrain(ctx, wt, id, branch);
-        let g = gate(ctx, wt, merged, id, true);
+        let g = await gate(ctx, wt, merged, id, true);
         // REQ-SHIP-38: a stage that ran out of time is not a test failure, so it blames no branch; gate the same train once more.
         if (g.timeout && !g.slept) {
           log(`gate ${id}: stage ${g.stage} ran out of time (command-timeout), not a test failure; gating the train again`);
-          g = gate(ctx, wt, merged, id, true);
+          g = await gate(ctx, wt, merged, id, true);
         }
         // REQ-SHIP-38, REQ-SHIP-43: no test result, so no bisect and no blame. A host-slept stage already ran twice in
         // the gate (REQ-GATE-122), so it is not gated again.
@@ -1155,8 +1251,9 @@ function ship(repoDir, named) {
         if (g.pass) {
           let done;
           try {
-            done = deliver(ctx, wt, merged, id, branch);
+            done = await deliver(ctx, wt, merged, id, branch);
           } catch (e) {
+            if (e instanceof Stopped) throw e; // not a result of the train: its PR stays open for a later run (REQ-SHIP-12)
             record(ctx, {
               train: id,
               outcome: 'not merged',
@@ -1182,7 +1279,7 @@ function ship(repoDir, named) {
         }
         log(`gate ${id}: FAIL at stage ${g.stage}; bisecting`);
         writeState(ctx, { train: id, branch, members: merged.map((m) => m.branch), step: 'bisect' });
-        const { culprit, stage, slept } = bisect(ctx, merged, id, g.stage);
+        const { culprit, stage, slept } = await bisect(ctx, merged, id, g.stage);
         if (!culprit) {
           const why = slept
             ? `host-slept at stage ${stage} during bisect; nobody is blamed and every member stays queued`
@@ -1211,8 +1308,7 @@ function ship(repoDir, named) {
     summary(report);
     return report.culprits.length || report.skipped.length || report.blocked ? 1 : 0;
   } finally {
-    process.removeListener('SIGINT', onSignal);
-    process.removeListener('SIGTERM', onSignal);
+    for (const s of SIGNALS) process.removeListener(s, stopOn);
     cleanup();
   }
 }
@@ -1309,15 +1405,20 @@ function main(argv) {
 }
 
 /**
- * `keel ship <args>` (REQ-SHIP-24): the arguments after `ship`, as given; returns the exit status. A ship failure is one
- * `ship: <message>` line on stderr with its own status (2 usage, 3 busy, else 1); any other error is thrown.
+ * `keel ship <args>` (REQ-SHIP-24): the arguments after `ship`, as given; returns the exit status, for a train as a
+ * Promise (REQ-SHIP-42), for `add` and `status` at once. A ship failure is one `ship: <message>` line on stderr with its
+ * own status (2 usage, 3 busy, 130 stopped by a signal, else 1); any other error is thrown.
  */
 export function shipCli(argv) {
-  try {
-    return main(argv);
-  } catch (e) {
+  const failed = (e) => {
     if (!(e instanceof ShipError)) throw e;
     process.stderr.write(`ship: ${e.message}\n`);
     return e.code;
+  };
+  try {
+    const status = main(argv);
+    return status instanceof Promise ? status.catch(failed) : status;
+  } catch (e) {
+    return failed(e);
   }
 }

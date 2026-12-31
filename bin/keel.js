@@ -200,7 +200,7 @@ const limitOption = (value, fallback) => {
 };
 
 if (shipArgs) {
-  process.exitCode = shipCli(shipArgs);
+  process.exitCode = await shipCli(shipArgs); // a train is async, so a signal reaches it while a gate runs (REQ-SHIP-42)
 } else if (values.version && command) {
   // `-v` is not "verbose": with a command it must never stand in for the command (REQ-CLI-5).
   usageFailure(`--version takes no command (got "${command}")`);
