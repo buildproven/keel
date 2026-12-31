@@ -34,6 +34,7 @@ import { finishSelfMerges, pendingSelfMerges, recordSelfMerge } from './merge.js
 import { REFINED_HEADING, refineIssue, refineReason } from './refine.js';
 import { networkFailure } from './network.js';
 import { redMain } from './nightly.js';
+import { nodeBin } from './node-bin.js';
 import { nextReset, ownerPlanLimits, planLine, readPlan, reservedProviders, savePlan } from './plan.js';
 import { run, takeFollowUps } from './run.js';
 import { LOCKED, acquireRunLock } from './run-lock.js';
@@ -1094,7 +1095,7 @@ export function gateHead({ repo, base, card, text = null }) {
   const file = join(dir, `${card.id}.md`);
   writeFileSync(file, text ?? `# ${card.id}\nkind: ${card.kind}\nsize: ${card.size}\n`);
   const r = exec(
-    process.execPath,
+    nodeBin(), // REQ-GATE-124
     [join(KEEL_ROOT, 'bin', 'keel.js'), 'gate', '--json', '--base', base, '--card', file, '--repo', repo],
     repo,
   );

@@ -2,6 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { writeSync } from 'node:fs';
 import { constants } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { nodeBin } from './node-bin.js';
 
 /**
  * Timeouts that count only the time the machine is awake (REQ-GATE-67). Node's `spawnSync` timeout runs on a clock that,
@@ -51,7 +52,7 @@ export function spawnAwake(cmd, args, options, timeoutMs) {
   if (![cmd, ...args].every((a) => typeof a === 'string')) throw new TypeError(`command and arguments must be strings: ${cmd}`);
   const opts = { ...options, stdio: ['pipe', 'pipe', 'pipe', 'pipe'] };
   delete opts.timeout; // the watchdog keeps the time
-  const r = spawnSync(process.execPath, [WATCHDOG, String(timeoutMs), cmd, ...args], opts);
+  const r = spawnSync(nodeBin(), [WATCHDOG, String(timeoutMs), cmd, ...args], opts);
   const note = parseNote(r.output?.[3]);
   suspendedTotal += note.suspendedMs ?? 0;
   const { output, ...result } = r;
