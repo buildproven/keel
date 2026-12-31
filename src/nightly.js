@@ -1,10 +1,20 @@
+import { existsSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { loadConfig } from './config.js';
 import { cardBase } from './defaults.js';
 import { linearKey } from './env.js';
 import { suspendedNow } from './awake.js';
-import { failingTestFiles, inconclusive, prepareCheckout, runChecked, sleptTime, testFilesAt, timeoutDetail } from './gate.js';
-import { revParse, showFile, withTempWorktree } from './git.js';
+import {
+  failingTestFiles,
+  heldOutTestCommand,
+  inconclusive,
+  prepareCheckout,
+  runChecked,
+  sleptTime,
+  testFilesAt,
+  timeoutDetail,
+} from './gate.js';
+import { exec, git, revParse, showFile, withTempWorktree } from './git.js';
 import { appendJsonl, readJsonl, stateDir } from './ledger.js';
 import { linearHttpClient } from './linear-http.js';
 import { baseRedCard, baseRedTitle, namesRed } from './poll.js';
@@ -16,40 +26,129 @@ export const nightlyFile = () => join(stateDir(), 'nightly.jsonl');
 
 const minutes = (ms) => (ms / 60000).toFixed(1);
 
+/** Why a failed run is no test result (REQ-SUITE-4): a failed install, a timeout, a signal, or exit 126 or 127; else null. */
+const noResultWhy = (r, installed, limit) =>
+  installed
+    ? 'the install of the checkout failed: not a test failure'
+    : r.timedOut
+      ? timeoutDetail('test', limit, true)
+      : r.code === null
+        ? `the test command ended on ${r.signal ?? 'a signal'}: not a test result`
+        : r.code === 126 || r.code === 127
+          ? `the test command exited ${r.code}: it could not run, not a test failure`
+          : null;
+
+// `testFilesCommand` for `files`, quoted as the gate quotes them (REQ-GATE-10): the gate's one files-command builder,
+// reached through its held-out form with the test files command in place.
+const filesRun = (config, files) => heldOutTestCommand({ heldOutFilesCommand: config.testFilesCommand }, files);
+
+/**
+ * The red files run alone with `testFilesCommand` on the suite's checkout `dir`, once (REQ-SUITE-5). All pass: the
+ * night is flaky (`flaky: files`, no red files). The files the alone run shows failing are the confirmed red files. A
+ * run that is no test result, or a failure that names none of them, confirms nothing: the files stay as they are.
+ */
+function runAlone(ctx, dir, files) {
+  const r = runChecked(ctx, 'red test files alone', filesRun(ctx.config, files), dir, {}, { test: true });
+  if (r.code === 0) return { files: [], flaky: files };
+  if (inconclusive(r)) return {};
+  const failed = failingTestFiles(r.out, files, dir);
+  return failed.length ? { files: failed, confirmed: true } : {};
+}
+
 /**
  * One whole-suite run of `config.testCommand` on a fresh detached checkout of `sha`, prepared as the gate prepares one
- * (REQ-GATE-16), while holding a gate slot (REQ-GATE-29) and with the environment `keel test` gives (REQ-SLOT-2): the
- * command goes through the gate's `runChecked`, which gives it no KEEL_CHANGED_PATHS (REQ-GATE-108) and runs a failure
- * the machine slept through once more (REQ-GATE-122). Returns `{ pass, files, output, ms }`, plus `slept` (the two
- * suspended times) when the second run failed asleep too: that is no result, so `pass` is null (REQ-SUITE-4). A run that
- * is no test result otherwise (a timeout, exit 126 or 127, a signal, a failed install) is red with no files: the output
- * ends with the line that says why.
+ * (REQ-GATE-16), with the environment `keel test` gives (REQ-SLOT-2): the command goes through the gate's `runChecked`,
+ * which gives it no KEEL_CHANGED_PATHS (REQ-GATE-108) and runs a failure the machine slept through once more
+ * (REQ-GATE-122). The caller holds the gate slot (REQ-GATE-29). Returns `{ pass, files, output, ms }`, plus `slept` (the
+ * two suspended times) when the second run failed asleep too: that is no result, so `pass` is null (REQ-SUITE-4). A run
+ * that is no test result otherwise (a timeout, exit 126 or 127, a signal, a failed install) is red with no files: the
+ * output ends with the line that says why. Red files with `testFilesCommand` set are run alone on the same checkout
+ * (REQ-SUITE-5), which adds `flaky` or `confirmed`.
  */
-function runSuite({ repo, sha, config, slot, log, suspended }) {
-  const limit = config.testTimeoutSec;
-  return withGateSlot(slot, () =>
-    withTempWorktree(repo, sha, (dir) => {
-      const started = Date.now();
-      const installed = prepareCheckout(repo, dir, config);
-      const r = installed ?? runChecked({ config, log, suspended }, 'test', config.testCommand, dir, {}, { test: true });
-      const ms = Date.now() - started;
-      if (r.hostSlept) return { pass: null, files: [], output: '', ms, slept: r.hostSlept };
-      const pass = !installed && r.code === 0;
-      if (pass) return { pass, files: [], output: '', ms };
-      const why = installed
-        ? 'the install of the checkout failed: not a test failure'
-        : r.timedOut
-          ? timeoutDetail('test', limit, true)
-          : r.code === null
-            ? `the test command ended on ${r.signal ?? 'a signal'}: not a test result`
-            : r.code === 126 || r.code === 127
-              ? `the test command exited ${r.code}: it could not run, not a test failure`
-              : null;
-      const files = inconclusive(r) || installed ? [] : failingTestFiles(r.out, testFilesAt({ repo, config }, sha), dir);
-      return { pass, files, output: `${r.out.trimEnd()}${why ? `\n${why}` : ''}`, ms };
-    }),
-  );
+function runSuite(ctx, sha) {
+  const { repo, config } = ctx;
+  return withTempWorktree(repo, sha, (dir) => {
+    const started = Date.now();
+    const installed = prepareCheckout(repo, dir, config);
+    const r = installed ?? runChecked(ctx, 'test', config.testCommand, dir, {}, { test: true });
+    const ms = Date.now() - started;
+    if (r.hostSlept) return { pass: null, files: [], output: '', ms, slept: r.hostSlept };
+    const pass = !installed && r.code === 0;
+    if (pass) return { pass, files: [], output: '', ms };
+    const why = noResultWhy(r, installed, config.testTimeoutSec);
+    const files = inconclusive(r) || installed ? [] : failingTestFiles(r.out, testFilesAt({ repo, config }, sha), dir);
+    const run = { pass, files, output: `${r.out.trimEnd()}${why ? `\n${why}` : ''}`, ms };
+    return files.length && config.testFilesCommand ? { ...run, ...runAlone(ctx, dir, files) } : run;
+  });
 }
+
+/**
+ * One bisect step (REQ-SUITE-6): `testFilesCommand` with the red files on a fresh detached checkout of `sha`, prepared
+ * as REQ-SUITE-1 prepares one. Returns `{ bad }`, or `{ stopped: <why> }` when the run is no test result. A red file
+ * not in that commit cannot be red there, so a commit with none of them is good without a run.
+ */
+function bisectStep(ctx, sha, files) {
+  const { repo, config } = ctx;
+  return withTempWorktree(repo, sha, (dir) => {
+    const present = files.filter((p) => existsSync(join(dir, p)));
+    if (!present.length) return { bad: false };
+    const installed = prepareCheckout(repo, dir, config);
+    const r = installed ?? runChecked(ctx, `bisect ${sha.slice(0, 7)}`, filesRun(config, present), dir, {}, { test: true });
+    if (r.hostSlept)
+      return {
+        stopped: `the machine slept ${r.hostSlept.map(sleptTime).join(', then ')} during two runs, and both failed: no test result`,
+      };
+    if (installed || inconclusive(r)) return { stopped: noResultWhy(r, installed, config.testTimeoutSec) };
+    return { bad: r.code !== 0 };
+  });
+}
+
+/**
+ * The first first-parent commit in `<green>..<red>` on which the red files fail (REQ-SUITE-6): a binary search over the
+ * first-parent list, whose last commit (`red`) is known to fail, so it runs at most `ceil(log2(n))` steps. Returns
+ * `{ sha, subject, pr? }`, or `{ stopped: <why> }` when the green end cannot be checked out, is not an ancestor of red,
+ * or a step is no test result.
+ */
+function bisect(ctx, green, red, files) {
+  const { repo } = ctx;
+  const [g7, r7] = [green.slice(0, 7), red.slice(0, 7)];
+  if (exec('git', ['cat-file', '-e', `${green}^{commit}`], repo).status !== 0)
+    return { stopped: `${g7} cannot be checked out: this clone does not have that commit` };
+  if (exec('git', ['merge-base', '--is-ancestor', green, red], repo).status !== 0)
+    return { stopped: `${g7} is not an ancestor of ${r7}: no range to search` };
+  const commits = git(['rev-list', '--first-parent', '--reverse', `${green}..${red}`], repo)
+    .split('\n')
+    .filter(Boolean);
+  if (!commits.length) return { stopped: `${r7} was green on an earlier night: no commit in the range` };
+  let [lo, hi] = [0, commits.length - 1];
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const step = bisectStep(ctx, commits[mid], files);
+    if (step.stopped) return { stopped: `${commits[mid].slice(0, 7)}: ${step.stopped}` };
+    if (step.bad) hi = mid;
+    else lo = mid + 1;
+  }
+  const sha = commits[hi];
+  const subject = git(['log', '-1', '--format=%s', sha], repo).trim();
+  const pr = subject.match(/\(#(\d+)\)$/)?.[1];
+  return { sha, subject, ...(pr ? { pr: Number(pr) } : {}) };
+}
+
+/** The `nightly.jsonl` fields of a bisect (REQ-SUITE-6): `firstBad`, its subject and PR, or why it stopped. */
+const bisectFields = (found) =>
+  !found
+    ? {}
+    : found.stopped
+      ? { bisectStopped: found.stopped }
+      : { firstBad: found.sha, firstBadSubject: found.subject, ...(found.pr ? { firstBadPr: found.pr } : {}) };
+
+/** The card lines of a bisect (REQ-SUITE-6). */
+const bisectLines = (found) =>
+  !found
+    ? []
+    : found.stopped
+      ? [`bisect stopped: ${found.stopped}`]
+      : [`firstBad: ${found.sha} ${found.subject}`, ...(found.pr ? [`PR: #${found.pr}`] : [])];
 
 /** The Linear key and project a red night is filed with, else the names of what is missing (REQ-SUITE-3). */
 const filingTarget = (config, env) => {
@@ -63,7 +162,7 @@ const filingTarget = (config, env) => {
  * issue ID. `prior` holds the nights before this one.
  */
 async function file({ client, project, night, prior, ms }) {
-  const { sha, branch, files, output } = night;
+  const { sha, branch, files, output, found } = night;
   const title = baseRedTitle(files, branch);
   const known = (await client.listIssues(project)).find((i) => namesRed(`${i.title ?? ''}\n${i.description ?? ''}`, files, title));
   if (known) {
@@ -71,7 +170,7 @@ async function file({ client, project, night, prior, ms }) {
     // A client that can read comments is the truth; any other falls back to the nights this machine recorded.
     const said = client.issueComments
       ? (await client.issueComments(known.id)).some((b) => b.startsWith(`keel nightly: still red on ${sha.slice(0, 7)} `))
-      : prior.some((p) => p.sha === sha && p.pass === false);
+      : prior.some((p) => p.sha === sha && p.pass === false && !p.flaky);
     if (!said) await client.comment(known.id, body);
     return { id: known.id, filed: false };
   }
@@ -83,16 +182,17 @@ async function file({ client, project, night, prior, ms }) {
     `Found by keel nightly on ${sha}.`,
     '',
     `Commit range: ${green ? `${green.sha}..${sha}` : 'no green night recorded'}`,
+    ...bisectLines(found),
     ...rest,
   ].join('\n');
   return { id: await client.createIssue(null, { title: card.title, description, priority: 1 }, project), filed: true };
 }
 
 /**
- * `keel nightly` (REQ-SUITE-1..4): the whole `testCommand` on origin's default branch, once a day, because the gates run
+ * `keel nightly` (REQ-SUITE-1..6): the whole `testCommand` on origin's default branch, once a day, because the gates run
  * only the tests a change affects (DESIGN §6.7). Fetches origin, runs the suite on a fresh checkout of that commit,
- * prints one line, records the night, and on red files one card (or comments on the open one). Returns the exit code:
- * 0 green, 1 red, 3 no result (the machine slept through both runs, REQ-SUITE-4); a repo without a `testCommand` at origin is a UsageError. Keel schedules nothing: machine-setup does.
+ * prints one line, runs red files alone (REQ-SUITE-5) and bisects confirmed ones (REQ-SUITE-6), records the night, and
+ * on red files one card (or comments on the open one). Returns the exit code: 0 green or flaky, 1 red, 3 no result (the machine slept through both runs, REQ-SUITE-4); a repo without a `testCommand` at origin is a UsageError. Keel schedules nothing: machine-setup does.
  * `client` and `slotOptions` are injected by tests; `out` takes each printed line, `log` the slot wait.
  */
 export async function nightly({
@@ -120,8 +220,14 @@ export async function nightly({
     ...(config.gateCores ? { coresPerGate: config.gateCores } : {}),
     ...slotOptions,
   };
-  const run = runSuite({ repo, sha, config, slot, log, suspended });
+  const ctx = { repo, config, log, suspended };
   const prior = readJsonl(nightlyFile()).filter((p) => p.repo === resolve(repo));
+  const green = prior.findLast((p) => p.pass);
+  // One slot holds the suite, the run alone (REQ-SUITE-5), and the bisect (REQ-SUITE-6): together they are one job's load.
+  const { run, found } = withGateSlot(slot, () => {
+    const suite = runSuite(ctx, sha);
+    return { run: suite, found: suite.confirmed && green ? bisect(ctx, green.sha, sha, suite.files) : null };
+  });
   appendJsonl(nightlyFile(), {
     repo: resolve(repo),
     sha,
@@ -129,6 +235,8 @@ export async function nightly({
     pass: run.pass,
     ms: run.ms,
     files: run.files,
+    ...(run.flaky ? { flaky: run.flaky } : {}),
+    ...bisectFields(found),
     at: new Date().toISOString(),
   });
   const state = run.pass ? 'pass' : run.slept ? 'no result' : 'red';
@@ -141,6 +249,13 @@ export async function nightly({
     );
     return 3;
   }
+  if (run.flaky) {
+    // The red files all passed alone on the same checkout (REQ-SUITE-5): recorded, never filed; quarantine is another card's work.
+    out(`keel nightly: ${basename(resolve(repo))} ${sha.slice(0, 7)} flaky: ${run.flaky.join(', ')}`);
+    return 0;
+  }
+  if (found)
+    out(`keel nightly: ${found.stopped ? `bisect stopped: ${found.stopped}` : `firstBad ${found.sha.slice(0, 7)} ${found.subject}`}`);
   const { missing, project } = filingTarget(config, env);
   if (missing.length) {
     out(`keel nightly: not filed: ${missing.join(' and ')}`);
@@ -150,7 +265,7 @@ export async function nightly({
     const issue = await file({
       client: client ?? linearHttpClient(),
       project,
-      night: { sha, branch, files: run.files, output: run.output },
+      night: { sha, branch, files: run.files, output: run.output, found },
       prior,
       ms: run.ms,
     });
