@@ -102,7 +102,7 @@ test('REQ-RUN-23 with --pr, keel run posts a keel/gate success status on the cer
   assert.ok(post.includes(`repos/{owner}/{repo}/statuses/${r.receipt.head}`));
   assert.equal(field(post, 'state'), 'success');
   assert.equal(field(post, 'context'), 'keel/gate');
-  assert.match(field(post, 'description'), /^passed; review by exec\/exec-review\/high$/);
+  assert.match(field(post, 'description'), /^passed; scope: full \(no-files-command\); review by exec\/exec-review\/high$/);
   const merge = calls.findIndex((a) => a[0] === 'pr' && a[1] === 'merge');
   assert.ok(calls.indexOf(post) < merge, 'status before auto-merge');
 });
@@ -130,7 +130,7 @@ test('REQ-RUN-23 with --pr and review off, the status says review is off', () =>
   const gh = fakeGh();
   const r = withPath(gh.bin, () => run({ repo: repoWithRemote(), card: card(), config: fixtureConfig({ tiers: [builder] }), pr: true }));
   assert.equal(r.pass, true, r.failure);
-  assert.equal(field(statusCalls(gh.calls())[0], 'description'), 'passed; review off in keel.json');
+  assert.equal(field(statusCalls(gh.calls())[0], 'description'), 'passed; scope: full (no-files-command); review off in keel.json');
 });
 
 const CONFIG = JSON.stringify({ checks: { test: FIXTURE_TEST }, testCommand: FIXTURE_TEST, review: false });
