@@ -240,9 +240,7 @@ if (shipArgs) {
     for (const o of ['k', 'tier', 'only', 'dry-run'])
       if (values[o] !== undefined && command !== 'bench') throw new UsageError(`--${o} is an option of bench only`);
     if (values.days !== undefined && !(command === 'report' && (values.value || values.scope)))
-      throw new UsageError(
-        'For test scope, use keel report --scope --days N. Otherwise:\nkeel: --days is an option of report --value only',
-      );
+      throw new UsageError('--days is an option of report --value or --scope only');
     const waitReviewHours = values['wait-review'] === undefined ? 0 : Number(values['wait-review']);
     if (!(waitReviewHours >= 0) || (values['wait-review'] !== undefined && !(waitReviewHours > 0)))
       throw new UsageError('--wait-review must be a positive number of hours');

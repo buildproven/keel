@@ -256,7 +256,7 @@ test('REQ-REPORT-13 report --scope --days widens the window; --days alone is sti
   assert.match(bad.stderr, /^keel: --days must be a positive integer$/m);
   const none = keel('report', '--days', '7');
   assert.equal(none.status, 2);
-  assert.match(none.stderr, /^keel: For test scope, use keel report --scope --days N\. Otherwise:/m);
+  assert.match(none.stderr, /^keel: --days is an option of report --value or --scope only$/m);
 });
 
 test('REQ-REPORT-13 report --scope with no gate or nightly rows says so', () => {
