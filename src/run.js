@@ -8,6 +8,7 @@ import {
   cardFolders,
   failureSummary,
   gate,
+  gateCommands,
   hangsOnBase,
   heldOutAuthorLimitSec,
   heldOutBaseLimitSec,
@@ -20,6 +21,7 @@ import {
   loadFlakyNote,
   prepareCheckout,
   repairLines,
+  runnerFiles,
   shell,
   staticStage,
 } from './gate.js';
@@ -33,7 +35,7 @@ import { linearKey } from './env.js';
 import { linearHttpClient } from './linear-http.js';
 import { approveEdits, judgeHeldOut, reviewerFor } from './review.js';
 import { spendFile } from './window.js';
-import { matchesAny, outOfCardScope } from './scan.js';
+import { fold, locksAny, matchesAny, outOfCardScope } from './scan.js';
 import { addUsage, runWorker } from './workers.js';
 import { acquireRunLock, runLockHeld } from './run-lock.js';
 
@@ -163,8 +165,8 @@ export function buildPrompt(card, config, failure, commits = '', carried = '') {
         ]
       : []),
     // One allowEdits round per file stalled BUI-2095 three times and shipped nothing (REQ-RUN-72). A request of only
-    // existing test files goes to another model (REQ-RUN-30); any other file makes it a human's, so ask once for the set.
-    `First list every file you expect to change before you edit any: code, tests, docs, and config such as \`package.json\` scripts. If any of them is locked or outside the card's paths (locked: an existing test or a verification file the card's allowEdits does not name), write all of those files (never one the card already allows) in one ${BLOCKED_FILE}, one \`allowEdits: <path>\` line each, with the reason, and stop; do not ask for them one round at a time. When every one is an existing test file, another model may approve them and you continue; when any is not (\`package.json\`, a verification file, a source file outside the paths), a human must grant the set, so still list all of them at once.`,
+    // existing test files and ordinary files goes to another model (REQ-RUN-30, REQ-RUN-104); any other makes it a human's.
+    `First list every file you expect to change before you edit any: code, tests, docs, and config such as \`package.json\` scripts. If any of them is locked or outside the card's paths (locked: an existing test or a verification file the card's allowEdits does not name), write all of those files (never one the card already allows) in one ${BLOCKED_FILE}, one \`allowEdits: <path>\` line each, with the reason, and stop; do not ask for them one round at a time. When every one is an existing test file, another model may approve them and you continue, and the same holds for an existing source or docs file outside the paths that a requirement cannot be met without; when any is not one of these (\`package.json\`, a verification or protected file, a new file), a human must grant the set, so still list all of them at once.`,
     // BSD sed on macOS broke files outside the card in BUI-2095 (REQ-RUN-73).
     'Change files with your edit tool, not `sed -i` or other in-place shell rewrites, and re-read the file after each replace to confirm only the intended lines changed.',
     'Never delete, skip, or weaken existing tests. Never add lint, type, or hook bypasses. No TODO placeholders.',
@@ -738,18 +740,23 @@ export function requestedEdits(reason) {
 }
 
 /**
- * The existing test files a blocked worker asks to edit (`allowEdits: <path>` lines, REQ-RUN-30). Every path must be a
- * test file that exists at base, is not a verification file (keel.json, runner configs), and is not allowed yet;
- * otherwise nothing is asked, so policy files never reach approval.
+ * The existing files a blocked worker asks to edit (`allowEdits: <path>` lines) that another family may approve. Every
+ * path must exist at base, not be a verification file (keel.json, runner configs), and not be allowed yet; it is a test
+ * file (REQ-RUN-30), or a file outside the card's `paths` that is not protected, a dependency manifest, or a file the
+ * gate's commands run (REQ-RUN-104). Otherwise nothing is asked, so policy files never reach approval.
  */
 function editRequest(reason, card, config, baseSha, wt) {
   const paths = requestedEdits(reason);
+  if (!paths.length) return [];
+  const runners = runnerFiles(wt, [baseSha], gateCommands(config));
+  const human = [...config.protected, ...config.fullSuitePaths];
+  const widens = (p) => !locksAny(p, human) && !runners.has(fold(p)) && outOfCardScope([p], card, config.generated).length > 0;
   const ok = (p) =>
     exec('git', ['cat-file', '-e', `${baseSha}:${p}`], wt).status === 0 &&
-    matchesAny(p, config.testGlobs) &&
-    !matchesAny(p, config.verificationPaths) &&
-    !matchesAny(p, card.allowEdits);
-  return paths.length && paths.every(ok) ? [...new Set(paths)] : [];
+    !locksAny(p, config.verificationPaths) &&
+    !matchesAny(p, card.allowEdits) &&
+    (matchesAny(p, config.testGlobs) || widens(p));
+  return paths.every(ok) ? [...new Set(paths)] : [];
 }
 
 /**
@@ -1688,7 +1695,7 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
       if (blocked !== null) {
         w = { ...w, status: 'blocked', output: blocked };
         row.blockedReason = blocked;
-        // A block that only asks to edit locked test files goes to the other family, not to a human (REQ-RUN-30).
+        // A block that only asks for test files or ordinary files outside the paths goes to the other family, not to a human (REQ-RUN-30, REQ-RUN-104).
         const paths = config.approveAllowEdits ? editRequest(blocked, card, config, baseSha, wt) : [];
         const verdict = paths.length ? approveEdits({ config, builder: t, card, request: blocked, paths, cwd: wt }) : null;
         if (verdict) {
@@ -1698,7 +1705,7 @@ function runLocked({ repo, card, config, baseSha, baseBranch, branch, wt, pr, me
             card = { ...card, allowEdits: [...card.allowEdits, ...paths], approvedEdits: [...(card.approvedEdits ?? []), ...paths] };
             approvedEdits.push({ paths, by: verdict.by, reason: verdict.reason });
             row.allowEditsApproved = { paths, by: verdict.by, reason: verdict.reason };
-            failure = `Keel approved allowEdits for ${paths.join(', ')} (${verdict.by}: ${verdict.reason}). Continue the card; change those tests only as the card requires.`;
+            failure = `Keel approved allowEdits for ${paths.join(', ')} (${verdict.by}: ${verdict.reason}). Continue the card; change those ${paths.every((p) => matchesAny(p, config.testGlobs)) ? 'tests' : 'files'} only as the card requires.`;
             log(`allowEdits approved by ${verdict.by} for ${paths.join(', ')}: ${verdict.reason}`);
             w = { ...w, status: 'approved' };
           } else {

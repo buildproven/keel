@@ -1,7 +1,7 @@
 import { extname } from 'node:path';
 import { builderText, SEVERITIES } from './config.js';
 import { git, withTempWorktree } from './git.js';
-import { PROSE } from './scan.js';
+import { PROSE, matchesAny } from './scan.js';
 import { UsageError } from './usage.js';
 import { learnLimit, nearlyUsed, recordReviewSpend, windowUse } from './window.js';
 import { signInFix } from './env.js';
@@ -480,11 +480,12 @@ function missedLine(missed, words) {
 const allOut = (missed) => missed.length > 0 && missed.every((m) => m.status === 'quota' || m.status === 'auth');
 
 /**
- * Ask the other family whether a builder may edit existing test files it asked for (REQ-RUN-30). The tiers are tried
+ * Ask the other family whether a builder may edit the existing files it asked for (REQ-RUN-30, REQ-RUN-104). The tiers are tried
  * like reviewers (REQ-GATE-22): the cross-family reviewer first, then the fallbacks. Returns { approved, by, reason, cost, usage, unpriced? }
  * from the first that answers APPROVE or DENY, or null when none does.
  */
 export function approveEdits({ config, builder, card, request, paths, cwd }) {
+  const widens = paths.some((p) => !matchesAny(p, config.testGlobs));
   const first = reviewerFor(config, builder);
   if (!first) return null;
   const prompt = (json) =>
@@ -492,6 +493,11 @@ export function approveEdits({ config, builder, card, request, paths, cwd }) {
       'A builder working on the card below asks to edit existing test files that Keel locks. Do not edit files.',
       "Approve only if the card's requirements make what a test currently asserts wrong, so the test must change with the fix.",
       'Deny a request that would weaken, skip, or delete a check to make a failing test pass, or that the card does not need.',
+      ...(widens
+        ? [
+            "Some files below are not tests: they are outside the card's paths. Approve such a file only if a requirement of the card cannot be met without changing it, and read the code to check that claim. Deny it when the card can be met inside its paths, or when the change is other work.",
+          ]
+        : []),
       askFor(APPROVAL, ['<the requirement that makes the test wrong>', '<why>'], json),
       '',
       '# Card',
