@@ -35,11 +35,13 @@ export function gateDescription(receipt, config) {
     : config.review
       ? ''
       : '; review off in keel.json';
+  // REQ-CLI-29: a gate of the commit that adds the first keel.json says so, before the scope and reviewer text.
+  const passed = receipt.bootstrap ? 'passed; bootstrap: first keel.json' : 'passed';
   const scope = receipt.results.find((r) => r.scope?.mode)?.scope;
-  if (!scope) return `passed${rest}`.slice(0, 140);
+  if (!scope) return `${passed}${rest}`.slice(0, 140);
   // REQ-GATE-106: CI reads `scope: <mode>` (machine-setup REQ-CISCOPE-12), so a long path is cut first, then the
   // reviewer text, and the mode always stays.
-  const text = (path) => `passed; scope: ${scopeText(scope, path)}${rest}`;
+  const text = (path) => `${passed}; scope: ${scopeText(scope, path)}${rest}`;
   let line = text(scope.path);
   if (line.length > MAX && scope.path !== undefined) {
     const room = scope.path.length - (line.length - MAX) - 1;
