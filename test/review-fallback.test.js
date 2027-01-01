@@ -62,7 +62,7 @@ test('REQ-GATE-22 with reviewFallback false, or no tier of another family, an un
 test('REQ-GATE-22 the fallback is the strongest tier whose family differs from the unavailable reviewer, and reviewFallback defaults on', () => {
   assert.equal(DEFAULTS.reviewFallback, true);
   const codex = DEFAULTS.tiers.find((t) => t.provider === 'codex');
-  assert.equal(fallbackReviewer(DEFAULTS, codex).model, 'claude-opus-5-5');
+  assert.equal(fallbackReviewer(DEFAULTS, codex).model, 'claude-opus-5-6');
   assert.equal(fallbackReviewer(DEFAULTS, DEFAULTS.tiers[1]).provider, 'codex');
 });
 
