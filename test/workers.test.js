@@ -18,6 +18,8 @@ test('REQ-RUN-2 claude tier passes model, effort, and permission mode', () => {
     'auto',
     '--strict-mcp-config',
     '--disable-slash-commands',
+    '--tools',
+    'Bash,Read,Edit,Write,WebFetch,WebSearch',
   ]);
 });
 
