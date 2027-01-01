@@ -1467,8 +1467,9 @@ function overlayResult(ctx, r, proof, again) {
     const hint = unseen ? { hint: 'no new test file appears in the test output: the test command may not run them' } : {};
     // A diff of only test files carries its fix onto base with the tests, so no test of it can fail there (REQ-GATE-3):
     // the card's kind is wrong, which no stronger model can fix (machine-setup PR #261, 2026-12-21). Prose is not
-    // overlaid, so a prose change counts as code here.
-    const testOnly = (ctx.changed ?? []).every((f) => matchesAny(f.path, config.testGlobs));
+    // overlaid, yet the tests passed on base without it, so no test reads the prose change: a diff of test files and
+    // prose is test-only too (BUI-2826, BUI-2595). Any other file counts as code.
+    const testOnly = (ctx.changed ?? []).every((f) => matchesAny(f.path, config.testGlobs) || PROSE.has(extname(f.path)));
     const detail = { files: proof, ...hint, ...(testOnly ? { testOnly: true } : {}), ...flaky };
     return { ...fail('red-proof', 'test-passes-on-base', detail), output };
   }
@@ -2184,7 +2185,7 @@ const REPAIR = {
     p.flaky
       ? 'Fix: the new test failed on the old code once and then passed (REQ-GATE-121), so it is flaky and proves nothing; make it fail every time on the missing behavior and pass every time with your change.'
       : p.testOnly
-        ? 'Fix: the change is in test files only, so overlaying them on base carries it and no new test can fail there. If the card asks for a fix in the tests only, its kind is wrong: write KEEL_BLOCKED saying it needs `kind: chore` (or infra) with each edited existing test in allowEdits. Else change the code the card names and assert that behavior.'
+        ? 'Fix: the change is in test files only (or test files and docs, which the overlay leaves on base while the tests still pass), so overlaying the tests on base carries it and no new test can fail there. If the card asks for a fix in the tests only, its kind is wrong: write KEEL_BLOCKED saying it needs `kind: chore` (or infra) with each edited existing test in allowEdits. Else change the code the card names and assert that behavior.'
         : 'Fix: the new test passes on the old code too, so it proves nothing; assert the behavior the card changes.',
   'failure-not-in-new-tests': () =>
     'Fix: on the old code the failure must come from your new tests; make them run and fail on the missing behavior.',
