@@ -1,4 +1,4 @@
-// keel ship: merge ready branches through a per-repo merge train around `keel gate --status` (DESIGN REQ-SHIP-1..25, 30, 31, 42, 44).
+// keel ship: merge ready branches through a per-repo merge train around `keel gate --status` (DESIGN REQ-SHIP-1..25, 30, 31, 42, 44, 46).
 //   keel ship <repo-dir> [<branch>...]                               one train: every queued branch and every local branch
 //                                                                     with an open PR (or only the named branches), ONE gate, ONE PR
 //   keel ship --red-main <repo-dir> [<branch>...]                    the same while the main nightly is red (REQ-SHIP-44)
@@ -1005,6 +1005,7 @@ function openThreads(cwd, pr) {
  * Wait until GitHub can merge the train PR at the gated head `sha`. Returns `'merged'` when GitHub merged it at that
  * head meanwhile (its auto-merge fired, REQ-SHIP-33); a PR closed or merged at another head stops ship (REQ-SHIP-34).
  * A PR BLOCKED with every check passed and an unresolved review thread stops ship at once (REQ-SHIP-39).
+ * Returns `'behind'` when GitHub calls the PR BEHIND its base and no check of it failed (REQ-SHIP-46).
  */
 async function waitChecks(cwd, pr, sha) {
   let unregistered = 0;
@@ -1033,6 +1034,8 @@ async function waitChecks(cwd, pr, sha) {
         );
     }
     const nothingFailed = r.status === 0 || /no checks reported/i.test(out);
+    // REQ-SHIP-46: BEHIND is main moved after the train was built, which no wait cures; gh exits 8 while checks are pending.
+    if (state === 'BEHIND' && (nothingFailed || r.status === 8)) return 'behind';
     if (!WAITING_STATES.has(state) || !nothingFailed) {
       throw new ShipError(
         `required checks failed on ${pr} (merge state ${state}); the train PR stays open:\n${out.trim().split('\n').slice(-10).join('\n')}`,
@@ -1103,9 +1106,26 @@ async function deliver(ctx, wt, members, id, branch) {
     head: sha,
     step: 'checks',
   });
-  const merged = (await waitChecks(ctx.primary, url, sha)) === 'merged';
-  finish(ctx, id, members, url, sha, merged);
+  const end = await waitChecks(ctx.primary, url, sha);
+  if (end === 'behind') {
+    closeMoved(ctx, id, url, branch);
+    return { pr: url, sha, behind: true };
+  }
+  finish(ctx, id, members, url, sha, end === 'merged');
   return { pr: url, sha };
+}
+
+/**
+ * REQ-SHIP-46: GitHub cannot merge the gated head of a train PR that is BEHIND its base, so close the PR with a comment
+ * that main moved and delete its train branch; its members stay queued for a train on the new base.
+ */
+function closeMoved(ctx, id, url, branch) {
+  const why = `origin/${ctx.base} moved while train ${id} gated (merge state BEHIND)`;
+  const comment = `Closed by ship: ${why}, so GitHub cannot merge this gated head. Its members stay queued for a train on the new ${ctx.base}.`;
+  run('gh', ['pr', 'close', url, '--comment', comment], { cwd: ctx.primary });
+  run('git', ['push', '-q', 'origin', '--delete', branch], { cwd: ctx.primary, allowFail: true });
+  dropState(ctx);
+  log(`closed train PR ${url}: ${why}`);
 }
 
 /**
@@ -1255,6 +1275,7 @@ async function ship(repoDir, named, { redMainOk = false } = {}) {
       process.stderr.write(`${held}\n`);
       return 4;
     }
+    let moved = 0; // trains closed because main moved while they gated (REQ-SHIP-46)
     while (members.length) {
       await checkpoint(); // a signal during a sync step: push and gate no train (REQ-SHIP-42)
       const id = trainId(info.primary, info.name);
@@ -1307,6 +1328,23 @@ async function ship(repoDir, named, { redMainOk = false } = {}) {
               error: e.message.split('\n')[0],
             });
             throw e;
+          }
+          if (done.behind) {
+            const closed = { train: id, outcome: 'closed: main moved', members: memberList(merged), pr: done.pr, sha: done.sha };
+            record(ctx, { ...closed, skipped: conflicts });
+            // REQ-SHIP-46: main moved twice while a train gated: it is busy, so stop instead of racing it; nobody is blamed.
+            if (++moved > 1) {
+              const why = `train ${id}: main moved twice while the train gated (merge state BEHIND): ship again; nobody is blamed and every member stays queued`;
+              log(why);
+              report.blocked = why;
+              record(ctx, { train: id, outcome: 'blocked', members: memberList(merged), reason: 'main moved twice', skipped: conflicts });
+              break;
+            }
+            log(`train ${id}: origin/${base} moved while it gated; building the train again on the new origin/${base}`);
+            git(info.primary, 'fetch', '-q', '--prune', 'origin');
+            ctx.config = keelConfig(info.primary, base); // the policy at the new base, as the gate reads it
+            members = merged;
+            continue;
           }
           report.merged.push(...merged.map((m) => m.branch));
           report.prs.push(done.pr);
