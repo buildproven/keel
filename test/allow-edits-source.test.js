@@ -1,7 +1,7 @@
 // REQ-RUN-104: another family may approve an ordinary file outside the card's paths, never a policy file.
 // REQ-RUN-105: a Claude worker loads only the tools it uses.
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { beforeEach, test } from 'node:test';
 import { DEFAULTS, parseCard } from '../src/config.js';
@@ -98,6 +98,18 @@ test('REQ-RUN-104 a protected, policy, manifest, runner or missing file leaves t
     const a = approver();
     const r = go(dir, ['src/add.js', path], a, { checks: { c: 'npm run check' } });
     assert.equal(r.stopped, 'blocked', path);
+    assert.equal(a.asked(), '', path);
+  }
+});
+
+test('REQ-RUN-104 a folder, a link, or another spelling of a path leaves the request for a human', () => {
+  for (const path of ['src', 'src/', './src/add.js', 'test', 'link.js']) {
+    const { dir } = fixtureRepo({ ...BUGGY, 'src/auth/login.js': 'export {};\n' });
+    symlinkSync('src/auth/login.js', join(dir, 'link.js'));
+    g(dir, 'add', 'link.js');
+    g(dir, 'commit', '-qm', 'link');
+    const a = approver();
+    assert.equal(go(dir, [path], a).stopped, 'blocked', path);
     assert.equal(a.asked(), '', path);
   }
 });

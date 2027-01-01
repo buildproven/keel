@@ -741,7 +741,7 @@ export function requestedEdits(reason) {
 
 /**
  * The existing files a blocked worker asks to edit (`allowEdits: <path>` lines) that another family may approve. Every
- * path must exist at base, not be a verification file (keel.json, runner configs), and not be allowed yet; it is a test
+ * path must be one regular file at base (never a folder or a link), not be a verification file (keel.json, runner configs), and not be allowed yet; it is a test
  * file (REQ-RUN-30), or a file outside the card's `paths` that is not protected, a dependency manifest, or a file the
  * gate's commands run (REQ-RUN-104). Otherwise nothing is asked, so policy files never reach approval.
  */
@@ -751,8 +751,13 @@ function editRequest(reason, card, config, baseSha, wt) {
   const runners = runnerFiles(wt, [baseSha], gateCommands(config));
   const human = [...config.protected, ...config.fullSuitePaths];
   const widens = (p) => !locksAny(p, human) && !runners.has(fold(p)) && outOfCardScope([p], card, config.generated).length > 0;
+  // One regular file, by its exact name: an approved folder would open every file in it, the protected ones too.
+  const isFile = (p) => {
+    const entry = exec('git', ['ls-tree', '-z', '--full-tree', baseSha, '--', p], wt).stdout ?? '';
+    return /^100\d{3} blob /.test(entry) && entry.slice(entry.indexOf('\t') + 1) === `${p}\0`;
+  };
   const ok = (p) =>
-    exec('git', ['cat-file', '-e', `${baseSha}:${p}`], wt).status === 0 &&
+    isFile(p) &&
     !locksAny(p, config.verificationPaths) &&
     !matchesAny(p, card.allowEdits) &&
     (matchesAny(p, config.testGlobs) || widens(p));
