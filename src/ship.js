@@ -390,11 +390,12 @@ export function mergeHeldOut(sources, dest) {
 
 /**
  * One card for the train (REQ-SHIP-4): the most demanding kind, the largest size, the union of paths (unscoped when any
- * member is unscoped), allowEdits, approvedEdits (REQ-SHIP-32) and acceptance, `testScope: full` when the train has two
- * or more members (REQ-SHIP-41: each was gated on its own affected tests only) or any member has it (REQ-CFG-3), and every
- * member's held-out tests merged into one directory.
+ * member is unscoped), allowEdits, approvedEdits (REQ-SHIP-32) and acceptance, `testScope: full` when any member has it
+ * (REQ-CFG-3) or the train has two or more members (REQ-SHIP-41: each was gated on its own affected tests only), except
+ * with `repoTestScope` (the base keel.json `testScope`) "runner", and every member's held-out tests merged into one
+ * directory.
  */
-export function combinedCard(id, members, heldOutDir, heldOutRequired) {
+export function combinedCard(id, members, heldOutDir, heldOutRequired, repoTestScope = null) {
   const cards = members.map((m) => m.card);
   const kind = KINDS.find((k) => cards.some((c) => c.kind === k));
   const largest = (cs) => SIZES[Math.max(...cs.map((c) => SIZES.indexOf(c.size)))];
@@ -423,7 +424,7 @@ export function combinedCard(id, members, heldOutDir, heldOutRequired) {
     ...(approvedEdits.length ? [`approvedEdits: ${approvedEdits.join(', ')}`] : []),
     ...(acceptance.length ? [`acceptance: ${acceptance.join(', ')}`] : []),
     ...(held.length ? [`heldOut: ${heldOutDir}`] : []),
-    ...(cards.length > 1 || cards.some((c) => c.testScope === 'full') ? ['testScope: full'] : []),
+    ...((cards.length > 1 && repoTestScope !== 'runner') || cards.some((c) => c.testScope === 'full') ? ['testScope: full'] : []),
   ];
   // Member text without its header lines or keel blocks: the train's header is the only scope (a block left in the text
   // would give keel a field twice, REQ-SHIP-21), and held-out paths stay out of the text.
@@ -839,7 +840,7 @@ async function gate(ctx, wt, members, id, status) {
   const dir = mkdtempSync(join(ctx.scratch, 'card-'));
   const heldOut = join(dir, 'heldout');
   const card = join(dir, `train-${id}.md`);
-  writeFileSync(card, combinedCard(id, members, heldOut, ctx.config.heldOutRequired ?? ['M', 'L']));
+  writeFileSync(card, combinedCard(id, members, heldOut, ctx.config.heldOutRequired ?? ['M', 'L'], ctx.config.testScope));
   const args = ['gate', '--base', `origin/${ctx.base}`, '--card', card, '--repo', wt, ...(status ? ['--status'] : [])];
   const anyway = ctx.redMain ? `; --red-main: main red since ${ctx.redMain.sha.slice(0, 7)} (${ctx.redMain.issue})` : ''; // REQ-SHIP-44
   log(`gate ${id}: keel ${args.join(' ')} (${members.length} branch${members.length === 1 ? '' : 'es'}${anyway})`);
