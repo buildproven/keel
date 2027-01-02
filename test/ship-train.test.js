@@ -219,6 +219,26 @@ test('REQ-SHIP-1 add queues a branch with its card and body; a run takes queued 
   assert.deepEqual(readdirSync(join(w.stateDir, 'queue')), [], 'merged branches leave the queue');
 });
 
+test('REQ-SHIP-41 ship reads testScope from the base keel.json: a "runner" train does not ask for the full suite', () => {
+  const gateCard = (config) => {
+    const w = world();
+    if (config) {
+      writeFileSync(join(w.primary, 'keel.json'), JSON.stringify(config));
+      w.g(w.primary, 'add', '-A');
+      w.g(w.primary, 'commit', '-q', '-m', 'chore: config');
+      w.g(w.primary, 'push', '-q', 'origin', 'HEAD:main');
+    }
+    w.branch('feat/a', { 'a.txt': 'a\n' }, { pr: { number: 1, title: 'feat: a', body: '' } });
+    w.branch('feat/b', { 'b.txt': 'b\n' }, { pr: { number: 2, title: 'feat: b', body: '' } });
+    const r = w.ship(w.primary);
+    assert.equal(r.status, 0, out(r));
+    assert.match(w.gates()[0].card, /- feat\/a\n- feat\/b/);
+    return w.gates()[0].card;
+  };
+  assert.doesNotMatch(gateCard({ testScope: 'runner' }), /^testScope:/m);
+  assert.match(gateCard(null), /^testScope: full$/m);
+});
+
 test('REQ-SHIP-2 a live lock makes ship exit 3; a lock whose pid is gone is taken over', async () => {
   const w = world();
   w.branch('feat/a', { 'a.txt': 'a\n' }, { pr: { number: 1, title: 'feat: a', body: '' } });

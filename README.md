@@ -162,7 +162,7 @@ When no full-suite trigger holds, every gate run of `testCommand` or `testFilesC
 
 `keel doctor` prints the scope the repo's gates use, with the reason: `INFO test scope: full (no testFilesCommand)`, `runner (…)`, or `affected (…)`.
 
-A `keel ship` train of two or more branches asks for the full suite (`testScope: full` on its card): each branch passed its gate on its own affected tests only.
+A `keel ship` train of two or more branches asks for the full suite (`testScope: full` on its card): each branch passed its gate on its own affected tests only. With `testScope: "runner"` it does not: the repo's runner scopes the train by every path its branches change.
 
 While the newest `keel nightly` of a repo is red and names its fix card, the repo's queue waits for that fix: `keel poll` builds only the fix card (and the issues it waits on) and prints `keel poll: held: …`; `keel ship` exits 4 unless the train is only the fix branch `keel/<ID>`. `keel ship --red-main <repo>` ships anyway. A green night, or the fix card closed (for the poll), ends the hold.
 
