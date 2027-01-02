@@ -224,8 +224,8 @@ function pairRenames(missing, left, renames) {
  */
 function shapeBlocker(f, { repo, from, head }, needTests, renames = null, renamed = []) {
   if (f.status !== 'M') return 'only a modified test file can be proved; a deleted, renamed, or type-changed one cannot';
-  const before = testShape(showFile(from, f.path, repo) ?? '');
-  const after = testShape(showFile(head, f.path, repo) ?? '');
+  const before = testShape(showFile(from, f.path, repo) ?? '', f.path);
+  const after = testShape(showFile(head, f.path, repo) ?? '', f.path);
   if (needTests && !before.tests.length) return 'no test found in the base file to compare';
   const left = [...after.tests];
   const missing = [];
