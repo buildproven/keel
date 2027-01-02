@@ -3,6 +3,7 @@ import { readJsonl } from './ledger.js';
 import { SELF_MERGE_ROWS, pollLedgerFile, recordPollAttempt } from './linear.js';
 import { networkFailure } from './network.js';
 import { GATE_CONTEXT } from './status.js';
+import { openThreads } from './threads.js';
 
 const OK_CONCLUSIONS = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
 const MERGEABLE_STATES = new Set(['CLEAN', 'HAS_HOOKS']);
@@ -90,10 +91,10 @@ function prAfterMerge(repo, pr) {
 }
 
 /**
- * What to do with one pending self-merge now (REQ-MERGE-2..7): `{ act: 'merge' }`, `{ act: 'wait', why }`,
- * `{ act: 'rerun', ids, why }`, `{ act: 'fail', reason }`, `{ act: 'settle', outcome }`, or `{ act: 'skip', why }`.
+ * What to do with one pending self-merge now (REQ-MERGE-2..7, -12): `{ act: 'merge' }`, `{ act: 'wait', why }`,
+ * `{ act: 'rerun', ids, why }`, `{ act: 'fail', reason, threads? }`, `{ act: 'settle', outcome }`, or `{ act: 'skip', why }`.
  */
-function decide(repo, p, timeoutMinutes, now) {
+function decide(repo, p, timeoutMinutes, now, log) {
   const view = exec(
     'gh',
     ['pr', 'view', p.pr, '--json', 'state,isDraft,headRefOid,mergeable,mergeStateStatus,statusCheckRollup,autoMergeRequest'],
@@ -129,6 +130,13 @@ function decide(repo, p, timeoutMinutes, now) {
       ? { act: 'skip', why: 'is behind its base with auto-merge on; left to the branch update' }
       : { act: 'fail', reason: 'the branch is behind its base, and Keel never changes the certified head' };
   if (waiting.length) return wait(waiting.join(', '), !autoMerge);
+  // Branch protection's conversation rule blocks a PR with an open thread, and no check names it: neither GitHub
+  // auto-merge nor the poll can merge it until someone resolves it (REQ-MERGE-12).
+  if (pr.mergeStateStatus === 'BLOCKED') {
+    const { threads, error } = openThreads(p.pr, (args) => exec('gh', args, repo));
+    if (error) log(`${p.issue ?? p.pr}: could not read the review threads of ${p.pr}: ${error}`); // REQ-MERGE-13
+    if (threads?.length) return { act: 'fail', reason: `blocked by ${threads.length} unresolved review thread(s)`, threads };
+  }
   if (!MERGEABLE_STATES.has(pr.mergeStateStatus)) return wait(`merge state ${pr.mergeStateStatus}`, !autoMerge);
   return { act: 'merge' };
 }
@@ -169,7 +177,7 @@ export async function finishSelfMerges({ repo, config, client, log, now = Date.n
   const results = [];
   for (const p of pendingSelfMerges(repo)) {
     const label = p.issue ?? p.pr;
-    let d = decide(repo, p, config.selfMergeTimeoutMinutes, now);
+    let d = decide(repo, p, config.selfMergeTimeoutMinutes, now, log);
     if (d.act === 'merge') {
       const m = exec('gh', ['pr', 'merge', p.pr, '--squash', '--match-head-commit', p.sha], repo);
       if (m.status === 0) d = { act: 'settle', outcome: 'self-merged', merged: true };
@@ -206,7 +214,9 @@ export async function finishSelfMerges({ repo, config, client, log, now = Date.n
     } else {
       // Recorded first, so a comment error cannot make the next poll report it again (REQ-MERGE-3).
       recordPollAttempt(repo, { issue: p.issue, outcome: 'self-merge-failed', detail: { pr: p.pr, sha: p.sha, reason: d.reason } });
-      const body = `keel: not merged: ${d.reason}. The PR stays open for a human.`;
+      // A code block: a review comment's first line posted as text could mention a person or summon a bot (REQ-MERGE-12).
+      const threads = d.threads ? `\n\n\`\`\`\n${d.threads.join('\n')}\n\`\`\`` : '';
+      const body = `keel: not merged: ${d.reason}. The PR stays open for a human.${threads}`;
       log(`${label}: ${body}`);
       const c = exec('gh', ['pr', 'comment', p.pr, '--body', body], repo);
       if (c.status !== 0) log(`${label}: PR comment failed: ${out(c)}`);
