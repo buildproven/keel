@@ -18,8 +18,6 @@ export const locksAny = (path, globs) => globs.some((g) => globMatches(fold(path
 // Covers JS/TS, Python, Go, Rust, Ruby, Java/Kotlin, C#, PHP (REQ-PROJ-3).
 const SKIP_MARKERS = [
   /\b(?:it|test|describe|context|suite)\.(?:skip|only|todo)\b/, // JS/TS
-  /\bx(?:it|describe|test)\s*\(/, // JS/TS (xit/xdescribe)
-  /\bf(?:it|describe)\s*\(/, // JS/TS (fit/fdescribe)
   /@pytest\.mark\.(?:skip|skipif|xfail)\b/, // Python (pytest)
   /@unittest\.(?:skip|expectedFailure)\b/, // Python (unittest)
   /\{\s*skip\s*:\s*true/, // generic config object
@@ -29,6 +27,13 @@ const SKIP_MARKERS = [
   /@(?:Disabled|Ignore)\b/, // Java/JUnit, Kotlin
   /\[Ignore(?:\(|\b)/, // C# (NUnit/MSTest)
   /->\s*markTestSkipped\s*\(/, // PHP (PHPUnit)
+];
+
+// Skip and focus calls, which a JS/TS comment may name without making one (REQ-GATE-125). A receiver does not exempt a
+// call: `RSpec.fdescribe(`, `globalThis.fit(` and `jasmine.getEnv().fit(` all focus.
+const CALL_MARKERS = [
+  /\bx(?:it|describe|test)\s*\(/, // JS/TS (xit/xdescribe)
+  /\bf(?:it|describe)\s*\(/, // JS/TS (fit/fdescribe)
 ];
 
 const BYPASS_MARKERS = [
@@ -88,6 +93,8 @@ export function codeOf(text) {
     } else if (c === '"' || c === "'" || c === '`') {
       quote = c;
       out += c;
+    } else if (c === '\\') {
+      out += c + (s[++i] ?? ''); // in a regex literal, `\/\/` opens no comment
     } else if (c === '/' && s[i + 1] === '/') {
       break; // a line comment runs to the end
     } else if (c === '/' && s[i + 1] === '*') {
@@ -102,7 +109,12 @@ export function codeOf(text) {
 const anyType = ({ path, text }) => JS_TS.test(path) && ANY_TYPE.test(codeOf(text));
 const bypass = matches(BYPASS_MARKERS);
 
-export const findSkipMarkers = (lines) => hits(lines, matches(SKIP_MARKERS), 'skip-marker');
+const skip = matches(SKIP_MARKERS);
+const call = matches(CALL_MARKERS);
+// Comments are removed only in JS/TS, whose syntax `codeOf` reads; other languages are read whole (REQ-GATE-125).
+const skipCall = ({ path, text }) => call({ text: JS_TS.test(path) ? codeOf(text) : text });
+
+export const findSkipMarkers = (lines) => hits(lines, (l) => skip(l) || skipCall(l), 'skip-marker');
 export const findBypassMarkers = (lines) => hits(lines, (l) => bypass(l) || anyType(l), 'bypass-marker');
 
 /**
@@ -599,10 +611,10 @@ function masked(text) {
 const count = (text, patterns) => patterns.reduce((n, p) => n + [...text.matchAll(p)].length, 0);
 
 /** What an existing test file checks (REQ-GATE-44): its test names (unnamed ones as `#unnamed`), assertion count, and skip markers. */
-export function testShape(text) {
+export function testShape(text, path = '') {
   const code = masked(text);
   const tests = NAMED_TESTS.flatMap((p) => [...code.matchAll(p)].map((m) => text.slice(...m.indices[2])));
   for (let n = count(code, UNNAMED_TESTS); n > 0; n--) tests.push('#unnamed');
-  const lines = text.split('\n').map((t, k) => ({ path: '', line: k + 1, text: t }));
+  const lines = text.split('\n').map((t, k) => ({ path, line: k + 1, text: t }));
   return { tests, assertions: count(code, ASSERTIONS), skips: findSkipMarkers(lines).length };
 }
